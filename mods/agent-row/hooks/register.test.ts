@@ -243,3 +243,71 @@ test('waiting status is treated as live and durations >=24h format as XdYh', asy
   expect(text).toContain('1d1h')
   expect(text).toContain('[waiting]')
 })
+
+// 假时钟 + 把 body 画成一格文字的假引擎；返回 [推进时钟, 渲染]
+function clocked($: any, on: any, start: number) {
+  let now = start
+  on('clock.now', () => ({ value: now }))
+  on('ui.render', ($: any, e: any) => {
+    const { Text } = $.ui.resolve(e)
+
+    return Text({ children: String(e.props.body ?? '') })
+  })
+  const render = async (over: Record<string, unknown>) => {
+    const ui = await $.ui.mount({ ...row(over), surface: 'terminal' })
+    const text = (await ui.find({ type: 'Text' }))?.text ?? ''
+    await ui.unmount()
+
+    return text
+  }
+
+  return [(ms: number) => { now += ms }, render] as const
+}
+
+test('a row asked more often than its tokens are read never inflates the rate', async ($, on) => {
+  // 引擎约 5 秒读一次 tokenCount，同一行却会因 label / rowIds 变化被多次询问。真实速率
+  // 1000 tok/s、每秒问一次：基线若按「被问到的时刻」推进，5 秒的增量会算进 1 秒里（↑5.0k/s）。
+  const [tick, render] = clocked($, on, 1_700_000_200_000)
+  const shown: string[] = []
+  for (let s = 0; s <= 16; s++) {
+    const text = await render({ id: 'poll', tokenCount: 100_000 + Math.floor(s / 5) * 5000 })
+    const m = text.match(/↑\S+/)
+    if (m) shown.push(m[0])
+    tick(1000)
+  }
+  expect(shown.length).toBeGreaterThan(8)          // 两次读数之间沿用上一段速率，不闪烁
+  expect(new Set(shown)).toEqual(new Set(['↑1.0k/s']))
+})
+
+test('a rate is dropped once the reading stops changing, and compaction resets it', async ($, on) => {
+  const [tick, render] = clocked($, on, 1_700_000_300_000)
+  await render({ id: 'hold', tokenCount: 100_000 })
+  tick(5000)
+  expect(await render({ id: 'hold', tokenCount: 110_000 })).toContain('↑2.0k/s')
+  tick(9000)
+  expect(await render({ id: 'hold', tokenCount: 110_000 })).toContain('↑2.0k/s')
+  tick(1000)                                        // 10 秒没有新读数：不再冒充当前速率
+  expect(await render({ id: 'hold', tokenCount: 110_000 })).not.toContain('↑')
+  tick(5000)                                        // 读数回落（压缩后）：不出负速率，从这里重新起算
+  expect(await render({ id: 'hold', tokenCount: 40_000 })).not.toContain('↑')
+  tick(5000)
+  expect(await render({ id: 'hold', tokenCount: 45_000 })).toContain('↑1.0k/s')
+})
+
+test('a budget of two or three columns drops the description instead of a stub', async ($, on) => {
+  const body = harness($, on)
+  const bare = { tokenCount: 0, contextWindowSize: undefined, effort: undefined, startTime: undefined }
+  // 尾巴 "  — opus-5" 占 11 列（— 按 2 列算）：14 列时预算 3，不放描述；15 列时预算 4，放「rev…」
+  expect(await body({ ...bare, model: 'opus-5', description: 'review the write path', columns: 14 }))
+    .toBe('opus-5')
+  expect(await body({ ...bare, model: 'opus-5', description: 'review the write path', columns: 15 }))
+    .toBe('rev…  — opus-5')
+  // 状态标签也占预算：同样 15 列，带 [failed] 就放不下描述
+  expect(await body({ ...bare, model: 'opus-5', description: 'review the write path', columns: 15,
+    status: 'failed' })).toBe('opus-5 [failed]')
+})
+
+test('whitespace is folded the way the bash panel folds it', async ($, on) => {
+  const text = await harness($, on)({ description: '  a   b\t\tc d\n ', label: '' })
+  expect(text.startsWith('a   b c d  — ')).toBe(true)
+})

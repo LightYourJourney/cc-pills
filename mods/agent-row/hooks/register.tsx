@@ -7,7 +7,10 @@
 // 3 字节符号除外）——与 statusline-command.sh 的 dw() 同一模型。`columns` 由面板实测。
 //
 // 速率不用 tokenSamples：文档只说「约五秒一次」，换算成每秒要假设间隔，违背「不显示
-// 推算值」的原则。改为本模块自己记上次的（时刻, tokenCount），两次实测求差。
+// 推算值」的原则。改为本模块自己记 tokenCount 上次「变化」的（时刻, 读数），两个变化点
+// 之间求差。基线不能按「上次被问到的时刻」推进：引擎约 5 秒才读一次 tokenCount，而同一行
+// 会因 label / rowIds / 状态变化被多次询问，读数没变就挪基线，下一次读数到来时 5 秒的
+// 增量会被算进 1–3 秒里（实测偏高 2–5 倍）。
 
 import type { Register } from 'claude-code'
 
@@ -66,18 +69,21 @@ function num(v: unknown): number | null {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null
 }
 
-// 折叠空白并剔除 C0/C1 控制字符（含 ESC \x1b）：AgentRow 的 body 会解析 ANSI，不能透传外部转义
+// 换行 / 制表折成一个空格，再剔除 C0/C1 控制字符（含 ESC \x1b）：AgentRow 的 body 会解析
+// ANSI，不能透传外部转义。口径与 bash 面板的 clean 逐字相同（连续空格、NBSP 等原样保留）。
 function oneLine(v: unknown): string {
   return typeof v === 'string'
-    ? v.replace(/\s+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim()
+    ? v.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '').replace(/^ +| +$/g, '')
     : ''
 }
 
 const LIVE = new Set(['pending', 'running', 'waiting'])
+const RATE_HOLD = 10_000   // 读数不再变化后，上一段速率最多再显示这么久（毫秒）
 
 export const register: Register = on => {
-  // 每行的速率基线：上次渲染的（时刻, tokenCount）。模块变量随重载清零，最多丢一帧速率。
-  const seen = new Map<string, { t: number; k: number }>()
+  // 每行的速率基线：tokenCount 上次变化的（时刻, 读数）与那一段算出的速率。
+  // 模块变量随重载清零，最多丢一段速率。
+  const seen = new Map<string, { t: number; k: number; r: number | null }>()
 
   on('ui.render', { component: 'AgentRow' }, async ($, e, next) => {
     const p = e.props
@@ -88,7 +94,7 @@ export const register: Register = on => {
     const tokens = num(p.tokenCount)
     const windowSize = num(p.contextWindowSize)
 
-    // ── 速率：两次实测求差（间隔 ≥1 s、增量非负、≥1 tok/s 才显示）──
+    // ── 速率：两个读数变化点之间求差（间隔 ≥1 s 且 <600 s、读数增加、≥1 tok/s 才显示）──
     const id = typeof p.id === 'string' && p.id !== '' ? p.id : null
     let rate: number | null = null
     if (id !== null) {
@@ -96,16 +102,23 @@ export const register: Register = on => {
         seen.delete(id)
       } else if (tokens !== null) {
         const prev = seen.get(id)
-        if (prev && now - prev.t >= 1000 && now - prev.t < 600_000 && tokens - prev.k >= 0) {
-          rate = (tokens - prev.k) / ((now - prev.t) / 1000)
-        }
-        if (!prev || now < prev.t || now - prev.t >= 2000) {
-          seen.set(id, { t: now, k: tokens })
+        const dt = prev ? now - prev.t : 0
+        if (!prev || dt < 0) {
+          // 首次见到，或时钟回拨：从这里起算
+          seen.set(id, { t: now, k: tokens, r: null })
           if (seen.size > 256) {
             for (const [k, v] of seen) {
               if (v.t > now || now - v.t > 600_000) seen.delete(k)
             }
           }
+        } else if (tokens !== prev.k && dt >= 1000) {
+          // 读数变了：这一段的速率 = 增量 / 距上个变化点的时间；读数回落（压缩）或隔太久不算
+          const r = tokens > prev.k && dt < 600_000 ? (tokens - prev.k) / (dt / 1000) : null
+          seen.set(id, { t: now, k: tokens, r })
+          rate = r
+        } else if (prev.r !== null && dt < RATE_HOLD) {
+          // 读数没变（或距上次变化不足 1 s，不推进基线）：沿用上一段的速率，过期就隐藏
+          rate = prev.r
         }
       }
     }
@@ -151,7 +164,9 @@ export const register: Register = on => {
     const rawCols = num(p.columns)
     const cols = rawCols !== null && rawCols > 0 ? rawCols : 120
     const sepTail = tail ? `  — ${tail}` : ''
-    const desc2 = desc ? cut(desc, cols - dw(sepTail) - dw(tag)) : ''
+    // 预算不足 4 列就不放描述（与 bash 面板同阈值）：剩 2–3 列只能挤出「r…」这样的残片
+    const budget = cols - dw(sepTail) - dw(tag)
+    const desc2 = desc && budget >= 4 ? cut(desc, budget) : ''
     // 描述放不下时不留一个孤零零的分隔符
     const body = (desc2 ? desc2 + sepTail : tail) + tag
 

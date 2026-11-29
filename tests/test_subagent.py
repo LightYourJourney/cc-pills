@@ -183,20 +183,88 @@ class SubagentState(unittest.TestCase):
             d = json.load(f)
         self.assertEqual(sorted(d), ['a', 'recent'], '700 秒前的条目没有被剪掉（或 500 秒前的被误剪）')
 
-    def test_entry_is_not_refreshed_within_2s(self):
-        """同一条目 2 秒内再次写回不改 t / k：事件驱动的密集重跑不能冲掉速率基线；满 2 秒才更新。"""
+    def test_baseline_moves_only_when_the_reading_changes(self):
+        """速率基线是 tokenCount 上次「变化」的 (t, k)：读数没变就不动，哪怕已经过了好几秒。
+        面板约 5 秒才读一次 tokenCount，事件驱动的重跑若挪了基线，下一次读数到来时 5 秒的
+        增量会被算进 1–3 秒里（此前按「满 2 秒就刷新」，实测速率偏高 2–5 倍）。"""
         st = os.path.join(self.d, 's.json')
         now = time.time()
         with open(st, 'w') as f:
-            json.dump({'a': {'t': now, 'k': 7}, 'b': {'t': now - 3, 'k': 7}}, f)
-        self.spawn(st, 'a').wait(timeout=60)
-        self.spawn(st, 'b').wait(timeout=60)
+            json.dump({'a': {'t': now - 3, 'k': 1000, 'r': 42},     # 读数没变（task() 给的是 1000）
+                       'c': {'t': now - 4, 'k': 600}}, f)          # 变了，且够久
+        for i in 'ac':
+            self.spawn(st, i).wait(timeout=60)
         with open(st) as f:
             d = json.load(f)
-        self.assertEqual(d['a']['k'], 7, '2 秒内的再次写回改了速率基线的 k')
-        self.assertAlmostEqual(d['a']['t'], now, places=3)
-        self.assertEqual(d['b']['k'], 1000, '满 2 秒的条目没有更新')
-        self.assertGreater(d['b']['t'], now - 1)
+        self.assertEqual(d['a'], {'t': now - 3, 'k': 1000, 'r': 42}, '读数没变却挪了速率基线')
+        self.assertEqual(d['c']['k'], 1000, '读数变了，基线没有推进')
+        self.assertGreater(d['c']['t'], now - 1)
+        # 这一段的速率 = 400 tok /（4 s + 到 c 实际运行为止的耗时）；慢机器上耗时不定，按区间判
+        slowest = 400 / (time.time() - now + 4)
+        self.assertTrue(slowest - 1 <= d['c']['r'] <= 101, f"这一段的速率记成了 {d['c']['r']}")
+
+    def test_change_within_a_second_does_not_move_the_baseline(self):
+        """读数变了、但距上个变化点不足 1 秒：不推进基线（太短的间隔算不出可信的速率，下一次
+        从原来的变化点起算）。判据本身是墙钟时间：机器忙到一次运行超过 0.8 秒时这轮不做断言，
+        最多重试 5 次。"""
+        st = os.path.join(self.d, 's.json')
+        for _ in range(5):
+            t0 = time.time()
+            with open(st, 'w') as f:
+                json.dump({'b': {'t': t0, 'k': 7}}, f)
+            self.spawn(st, 'b').wait(timeout=60)
+            if time.time() - t0 < 0.8:
+                with open(st) as f:
+                    self.assertEqual(json.load(f)['b'], {'t': t0, 'k': 7}, '不足 1 秒就推进了基线')
+                return
+        self.skipTest('机器太忙：5 次运行都超过 0.8 秒，无法判定「不足 1 秒」')
+
+    def test_held_rate_is_shown_until_the_reading_goes_stale(self):
+        """读数没变时沿用上一段的速率，10 秒没有新读数就隐藏；读数回落（压缩后）不出速率。"""
+        st = os.path.join(self.d, 'h.json')
+        row = {'id': 'h', 'status': 'running', 'description': 'work', 'tokenCount': 250000}
+        for age, rest, want in ((3, {'k': 250000, 'r': 1500}, r'↑1\.5k/s'),
+                                (11, {'k': 250000, 'r': 1500}, None),
+                                (3, {'k': 250000}, None),              # 旧版状态没有 r
+                                (5, {'k': 900000, 'r': 1500}, None),    # 读数回落
+                                (50, {'k': 150000, 'r': 9}, r'↑(1\.9|2\.0)k/s')):   # 10 万 / 约 50 s
+            entry = dict(rest, t=time.time() - age)
+            with open(st, 'w') as f:
+                json.dump({'h': entry}, f)
+            content = self.panel({'columns': 120, 'tasks': [row]}, st)[0]['content']
+            if want is None:
+                self.assertNotIn('↑', content, f'{entry}: 不该有速率')
+            else:
+                self.assertRegex(content, want, str(entry))
+
+    def test_stale_lock_past_60s_is_reclaimed_despite_live_pid(self):
+        """SIGKILL 留下的锁，其 PID 被无关的长寿进程复用后：不能永远等它——所有会话的写回都会
+        失败、每轮白等 1 秒。合法持有者只持锁几十毫秒，超过 60 秒的锁不再看 PID。"""
+        st = self.seeded()
+        lock = self.hold_lock(st)                 # owner 是本测试进程（活着）
+        old = time.time() - 120
+        os.utime(lock, (old, old))
+        self.spawn(st, 'a').wait(timeout=60)
+        self.assertFalse(os.path.exists(lock), '超过 60 秒的残锁没有被回收')
+        with open(st) as f:
+            self.assertIn('a', json.load(f))
+        self.assertFalse(os.path.lexists(st + '.fail'))
+
+    def test_garbage_stdin_is_silent_and_not_a_write_failure(self):
+        """stdin 不是单个 JSON 对象是输入违约，不是写回失败；原始 NUL 字节也不能让 bash 往
+        stderr 写「忽略 null 字节」的警告。"""
+        st = self.seeded()
+        e = dict(self.env, CLAUDE_SUBAGENT_SL_STATE=st)
+        for raw in (b'not json', b'[]', b'"x"', b'{"tasks":"abc"}', b'{} {}',
+                    b'{"tasks":[{"id":"a","description":"x\0y"}]}'):
+            r = subprocess.run(['bash', SCRIPT], input=raw, capture_output=True, env=e, timeout=60)
+            self.assertEqual((r.returncode, r.stderr), (0, b''), raw)
+            self.assertFalse(os.path.lexists(st + '.fail'), f'{raw!r} 被记成了写回失败')
+
+    def test_row_with_nothing_to_show_is_left_to_the_default_rendering(self):
+        """没有任何可显示的段时不输出这一行（content 为空串会把行画成空白）。"""
+        st = os.path.join(self.d, 'n.json')
+        self.assertEqual(self.panel({'columns': 120, 'tasks': [{'id': 'n', 'description': ''}]}, st), [])
 
     def test_write_back_keeps_running_pending_and_empty_status_only(self):
         """写回只收运行中的行：running、pending、空串、缺 status（按 running）；已结束的不记
@@ -220,7 +288,9 @@ class SubagentState(unittest.TestCase):
     def test_write_failures_record_their_reason(self):
         """合并 / 建临时文件 / 写入 / 替换失败各落自己的原因码（假命令制造失败点）。"""
         cases = {
-            'merge': dict(stdin='not json'),
+            # 合并那一次 jq 失败（stdin 合法）；stdin 本身不是 JSON 对象属于输入违约，不记账
+            'merge': dict(env=self.shim(
+                'jq', 'case "$*" in *with_entries*) exit 1 ;; esac; exec "$REAL" "$@"')),
             'tmp': dict(env=self.shim(
                 'mktemp', 'case "$1" in *.claude-sl-panel.*) exit 1 ;; esac; exec "$REAL" "$@"')),
             # 临时文件「建成」了却是个目录：重定向写入必然失败（root 也一样）
