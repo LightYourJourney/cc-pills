@@ -13,6 +13,7 @@ import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALL = os.path.join(REPO, 'install.sh')
+VERSION_LIB = os.path.join(REPO, 'tools', 'lib', 'version.sh')
 
 
 class Install(unittest.TestCase):
@@ -36,6 +37,21 @@ class Install(unittest.TestCase):
                 json.dump(settings, f)
         return subprocess.run(['bash', INSTALL, *args], capture_output=True,
                               text=True, env=e, timeout=60)
+
+    def minimal_path(self, omit=()):
+        """只含安装器需要的工具的临时 bin：用来模拟缺 git 之类的依赖。"""
+        b = os.path.join(self.d, 'bin')
+        os.makedirs(b, exist_ok=True)
+        for n in ('bash', 'sh', 'jq', 'python3', 'env', 'uname', 'sw_vers', 'stat',
+                  'mktemp', 'rm', 'mv', 'mkdir', 'rmdir', 'chmod', 'cmp', 'cp', 'sed',
+                  'grep', 'tr', 'cut', 'head', 'tail', 'sort', 'date', 'id', 'basename',
+                  'dirname', 'cat', 'find', 'readlink', 'sleep', 'awk', 'wc', 'tput', 'git'):
+            if n in omit:
+                continue
+            p = shutil.which(n)
+            if p and not os.path.exists(os.path.join(b, n)):
+                os.symlink(p, os.path.join(b, n))
+        return b
 
     def cmds(self, sub=True):
         out = {'statusLine': {'type': 'command',
@@ -343,6 +359,26 @@ class Install(unittest.TestCase):
         self.assertEqual(self.points_to(f'bash {self.dest}/statusline-command.sh/other.sh', self.dest), 1)
         self.assertEqual(self.points_to(f'bash /tmp/backup{self.dest}/statusline-command.sh', self.dest), 2)
         self.assertEqual(self.points_to('bash /backup${CLAUDE_CONFIG_DIR}/statusline-command.sh', self.dest), 2)
+        # 引号归一化只合并同一个路径段，不能被 /x- 前缀或子目录骗过
+        self.assertEqual(self.points_to(f'bash "{self.dest}/x-statusline-command.sh"', self.dest), 2)
+        self.assertEqual(self.points_to(f'bash "{self.dest}/sub"/statusline-command.sh', self.dest), 2)
+
+    def test_points_to_accepts_quoted_and_redundant_path_forms(self):
+        """shell 里等价的写法（引号、//、/./、嵌套花括号）都要判成指向已安装副本。"""
+        dest = self.dest
+        for cmd in (f'bash "{dest}"/statusline-command.sh',
+                    f'bash "{os.path.join(self.d, "claude")}"/statusline-command.sh',
+                    f'bash {dest}//statusline-command.sh',
+                    f'bash {dest}/./statusline-command.sh',
+                    'bash "$CLAUDE_CONFIG_DIR"/statusline-command.sh',
+                    'bash "${CLAUDE_CONFIG_DIR:-${HOME}/.claude}/statusline-command.sh"'):
+            self.assertEqual(self.points_to(cmd, dest), 0, cmd)
+        # 目标目录自己带 // 或 /./（CLAUDE_CONFIG_DIR="$TMPDIR/x"，而 macOS 的 TMPDIR 以 / 结尾）：
+        # 只折叠命令那一侧的话，原样照抄的命令反而对不上
+        for odd in (dest.replace('/claude', '//claude'), dest.replace('/claude', '/./claude')):
+            self.assertNotEqual(odd, dest)
+            self.assertEqual(self.points_to(f'bash {odd}/statusline-command.sh', odd), 0, odd)
+            self.assertEqual(self.points_to(f'bash {dest}/statusline-command.sh', odd), 0, odd)
 
     def test_install_refuses_directory_target_and_check_handles_missing_jq(self):
         """目标位置是目录时拒绝覆盖；缺少 jq 时 --check 报缺依赖而不是误报 JSON 语法错误。"""
@@ -362,6 +398,126 @@ class Install(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn('缺少依赖 jq', r.stdout)
         self.assertNotIn('不是合法 JSON', r.stdout)
+
+    def test_check_scrubs_credentials_from_settings_command(self):
+        """--check 会把 settings 里的命令行打给用户照着修；命令里写着 ANTHROPIC_API_KEY=…
+        时不能把密钥原样贴出来（doctor 对同一行会抹成 ***）。"""
+        self.assertEqual(self.run_sh().returncode, 0)
+        secret = 'sk-ant-api03-SECRETabcdef123456'
+        s = self.cmds(sub=False)
+        s['statusLine']['command'] = f'ANTHROPIC_API_KEY={secret} bash {self.dest}/statusline-command.sh'
+        r = self.run_sh('--check', settings=s)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn(secret, r.stdout + r.stderr)
+        self.assertIn('ANTHROPIC_API_KEY=***', r.stdout)
+        # 安装模式同样会打印同一行
+        r = self.run_sh(settings=s)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn(secret, r.stdout + r.stderr)
+        self.assertIn('ANTHROPIC_API_KEY=***', r.stdout)
+
+    def test_uninstall_scrubs_credentials_from_settings_command(self):
+        """卸载提示里也会带出「路径不是安装副本」的命令行：同样要先抹凭据。"""
+        self.assertEqual(self.run_sh().returncode, 0)
+        secret = 'sk-ant-api03-SECRETabcdef123456'
+        s = self.cmds(sub=False)
+        s['statusLine']['command'] = f'ANTHROPIC_API_KEY={secret} bash statusline-command.sh'
+        r = self.run_sh('--uninstall', settings=s)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(secret, r.stdout + r.stderr)
+        self.assertIn('ANTHROPIC_API_KEY=***', r.stderr)
+
+    def test_check_and_uninstall_are_mutually_exclusive(self):
+        """--check 承诺不改任何文件；与 --uninstall 同时给出时必须拒绝（退出 2），
+        结果不能取决于哪个参数排在最后。"""
+        self.assertEqual(self.run_sh().returncode, 0)
+        installed = os.path.join(self.dest, 'statusline-command.sh')
+        for args in (('--check', '--uninstall'), ('--uninstall', '--check')):
+            with self.subTest(args=args):
+                r = self.run_sh(*args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn('互斥', r.stderr)
+                self.assertTrue(os.path.exists(installed), f'{args} 把已安装副本删了')
+
+    def test_missing_source_file_refuses_before_touching_installed_copies(self):
+        """src/ 缺文件时不能半装：cmp -s 对缺失的源返回 2（被当成「不同」），会先备份、
+        再 cp 失败，留下半装状态和一个多余的 .bak。现在循环开始前整体拒绝、退出 1。"""
+        repo = os.path.join(self.d, 'repo')
+        os.makedirs(os.path.join(repo, 'src'))
+        os.makedirs(os.path.join(repo, 'tools', 'lib'))
+        shutil.copy(INSTALL, os.path.join(repo, 'install.sh'))
+        for lib in ('version.sh', 'points_to.sh', 'scrub.sh'):
+            shutil.copy(os.path.join(REPO, 'tools', 'lib', lib),
+                        os.path.join(repo, 'tools', 'lib', lib))
+        for f in ('statusline-command.sh', 'statusline-tokens.py'):   # 故意缺 statusline-theme.py
+            shutil.copy(os.path.join(REPO, 'src', f), os.path.join(repo, 'src', f))
+        dst = os.path.join(self.dest, 'statusline-command.sh')
+        with open(dst, 'w') as f:
+            f.write('OLD-COPY\n')
+        r = subprocess.run(['bash', os.path.join(repo, 'install.sh')], capture_output=True,
+                           text=True, env=self.env, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('缺少源文件', r.stderr)
+        self.assertIn('statusline-theme.py', r.stderr)
+        with open(dst) as f:
+            self.assertEqual(f.read(), 'OLD-COPY\n', '缺源文件时改动了已安装副本')
+        self.assertFalse([n for n in os.listdir(self.dest)
+                          if n.startswith('statusline-command.sh.bak.')],
+                         '缺源文件时留下了备份')
+        self.assertFalse(os.path.exists(os.path.join(self.dest, 'statusline-theme.py')))
+
+    def test_installed_files_are_executable(self):
+        """安装副本要能直接执行；漏掉 chmod 时两个 .py 助手会保持源码的 0644。"""
+        self.assertEqual(self.run_sh('--with-subagent').returncode, 0)
+        for f in ('statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py',
+                  'subagent-statusline.sh'):
+            p = os.path.join(self.dest, f)
+            self.assertTrue(os.stat(p).st_mode & 0o111, f'{f} 没有执行位')
+
+    def test_missing_git_warns_but_does_not_block_install(self):
+        """git 只影响分支 / 目录状态项：缺了提示一句照常安装、退出 0，与 doctor 的 WARN 一致。"""
+        r = self.run_sh(env=dict(self.env, PATH=self.minimal_path(omit=('git',))))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('未找到 git', r.stderr)
+        for f in ('statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py'):
+            self.assertTrue(os.path.isfile(os.path.join(self.dest, f)), f)
+
+    def test_check_does_not_dump_non_string_command(self):
+        """statusLine.command 是数组 / 对象时 jq -r 会打印多行 JSON；提示里不能出现这堆垃圾。"""
+        self.assertEqual(self.run_sh().returncode, 0)
+        s = self.cmds(sub=False)
+        s['statusLine']['command'] = ['bash', f'{self.dest}/statusline-command.sh']
+        r = self.run_sh('--check', settings=s)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn('"bash",', r.stdout)
+        self.assertNotIn('\n  "', r.stdout)
+
+
+class VerGe(unittest.TestCase):
+    """tools/lib/version.sh 的直接单元测试（安装器与 doctor 共用）。"""
+
+    CASES = [
+        ('1.6', '1.6', True),              # 相等也必须通过（次级比较写成 -gt 会在这里挂）
+        ('1.5', '1.6', False),
+        ('1.6.1', '1.6', True),
+        ('jq-1.8.1-dirty', '1.6', True),
+        ('1.7rc1', '1.6', True),           # jq 真发布过预发布版，不能拒
+        ('1.7rc2', '1.7', True),
+        ('10.0', '9.9', True),             # 按数值而不是字典序
+        ('', '1.6', False),
+    ]
+
+    def test_matrix_under_shipped_and_system_bash(self):
+        shells = ['bash']
+        if os.path.exists('/bin/bash'):
+            shells.append('/bin/bash')     # macOS 自带 3.2：同一份脚本要能跑
+        for sh in shells:
+            for a, b, want in self.CASES:
+                with self.subTest(shell=sh, a=a, b=b):
+                    r = subprocess.run([sh, '-c', '. "$1"; ver_ge "$2" "$3"',
+                                        '_', VERSION_LIB, a, b],
+                                       capture_output=True, text=True, timeout=60)
+                    self.assertEqual(r.returncode, 0 if want else 1, r.stderr)
 
 
 if __name__ == '__main__':

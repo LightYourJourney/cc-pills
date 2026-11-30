@@ -3,6 +3,8 @@
 sec 安装一致性
 if [ -d "$DEST" ]; then
   res PASS 安装/目录 "$DEST${CLAUDE_CONFIG_DIR:+（来自 CLAUDE_CONFIG_DIR）}"
+elif [ -e "$DEST" ] || [ -L "$DEST" ]; then
+  res FAIL 安装/目录 "$DEST 不是目录（是文件或悬空符号链接）" "移走该路径后重新运行 bash install.sh"
 else
   res FAIL 安装/目录 "$DEST 不存在" "bash install.sh"
 fi
@@ -32,6 +34,12 @@ fi
 keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态>
   local key=$1 f=$2 miss=$3 cmd st
   if [ "$SJ_OK" != 1 ]; then res "$SJ_STATE" "安装/$key" "settings.json 不可用，无法校验"; return; fi
+  # command 是数组 / 对象时，jq -r 会把多行 JSON 整个吐出来；Claude Code 也只执行字符串命令
+  case $(jq -r --arg k "$key" '.[$k].command | type' "$sj" 2>/dev/null) in
+    array|object) res FAIL "安装/$key" "command 不是字符串（是 JSON 数组或对象），Claude Code 不会执行它" \
+                    "改成字符串：\"command\": \"bash $DEST/$f\""
+                  return ;;
+  esac
   cmd=$(jq -r --arg k "$key" '.[$k].command // empty' "$sj" 2>/dev/null)
   if [ -z "$cmd" ]; then
     res "$miss" "安装/$key" "未配置" \
@@ -43,7 +51,12 @@ keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态>
     0) if [ -f "$DEST/$f" ]; then
          res PASS "安装/$key" "指向 $DEST/$f"
        else
-         res FAIL "安装/$key" "命令指向 $DEST/${f}，但该文件不存在" "bash install.sh"
+         # 与下面「安装/副本-…」同口径：占着路径的目录 / FIFO 说「不是普通文件」，不说「不存在」
+         if [ -e "$DEST/$f" ] || [ -L "$DEST/$f" ]; then
+           res FAIL "安装/$key" "命令指向 $DEST/${f}，但它不是普通文件" "检查安装路径后重装"
+         else
+           res FAIL "安装/$key" "命令指向 $DEST/${f}，但该文件不存在" "bash install.sh"
+         fi
        fi ;;
     2) res FAIL "安装/$key" "命令里只有文件名、路径不明：$(printf '%s' "$cmd" | scrub)" "改成指向 $DEST/$f 的绝对路径" ;;
     *) res FAIL "安装/$key" "命令未指向已安装副本：$(printf '%s' "$cmd" | scrub)" "改成指向 $DEST/$f 的绝对路径" ;;

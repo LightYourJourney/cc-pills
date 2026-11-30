@@ -23,6 +23,7 @@ DOCTOR = os.path.join(REPO, 'tools', 'doctor.sh')
 DOCTOR_LIB = os.path.join(REPO, 'tools', 'doctor')
 INSTALL = os.path.join(REPO, 'install.sh')
 SRC = os.path.join(REPO, 'src')
+SCRUB_LIB = os.path.join(REPO, 'tools', 'lib', 'scrub.sh')
 
 def doctor_sources():
     """入口 + 四组检查模块：契约测试要覆盖全部源码。"""
@@ -31,6 +32,23 @@ def doctor_sources():
 BASE_BASH = os.path.realpath(shutil.which('bash') or '/bin/bash')
 BASE_PATH = os.environ.get('PATH', '/usr/bin:/bin')
 STATUS = re.compile(r'^\[(PASS|WARN|FAIL|SKIP|UNKNOWN)\] (\S+) +(.*)$', re.M)
+
+
+def run_scrub(text, bash=BASE_BASH, sed=None):
+    """直接跑 tools/lib/scrub.sh 的 scrub()。sed 给路径时用临时 bin 里的同名软链替换系统 sed。"""
+    env = dict(os.environ)
+    tmp = None
+    try:
+        if sed:
+            tmp = tempfile.mkdtemp(prefix='ccpills-sed-')
+            os.symlink(sed, os.path.join(tmp, 'sed'))
+            env['PATH'] = tmp + os.pathsep + env.get('PATH', '')
+        return subprocess.run([bash, '-c', '. "$1"; printf \'%s\' "$2" | scrub',
+                               '_', SCRUB_LIB, text],
+                              capture_output=True, text=True, env=env, timeout=60).stdout
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def read_const(name, path=os.path.join(SRC, 'statusline-command.sh')):
@@ -235,6 +253,28 @@ class Doctor(unittest.TestCase):
         self.sb = DoctorSandbox()
         self.addCleanup(self.sb.close)
 
+    # ── scrub 的直接单元测试（不经 doctor 的排版）────────────────────────
+    def scrub_variants(self):
+        """同一份 scrub 要在两种 bash、两种 sed 上给出一致结果。"""
+        out = [('新版 bash + 系统 sed', BASE_BASH, None)]
+        if os.path.exists('/bin/bash'):
+            out.append(('/bin/bash + 系统 sed', '/bin/bash', None))
+        gsed = shutil.which('gsed')
+        if gsed:
+            out.append(('新版 bash + GNU sed', BASE_BASH, gsed))
+        return out
+
+    def assert_scrub(self, text, present=(), absent=()):
+        got = {name: run_scrub(text, bash=bash, sed=sed)
+               for name, bash, sed in self.scrub_variants()}
+        values = list(got.values())
+        self.assertEqual(values, [values[0]] * len(values), f'各实现结果不一致：{got}')
+        for s in present:
+            self.assertIn(s, values[0], f'{s!r} 没有被保留：{values[0]!r}')
+        for s in absent:
+            self.assertNotIn(s, values[0], f'{s!r} 泄露了：{values[0]!r}')
+        return values[0]
+
     # ── 健康态：诊断工具首先不能误报 ────────────────────────────────────
     def test_healthy_install_has_no_fail(self):
         env = self.sb.healthy()
@@ -358,6 +398,48 @@ class Doctor(unittest.TestCase):
                                                'command': 'bash /nonexistent/statusline-command.sh'}})
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL')
+
+    def test_dest_regular_file_is_not_reported_as_missing(self):
+        """$DEST 被普通文件占住时要说「不是目录」，不能报「不存在」——后者会把人引向错的修法。"""
+        os.rmdir(self.sb.dest)
+        with open(self.sb.dest, 'w') as f:
+            f.write('x')
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '安装/目录'), 'FAIL')
+        d = self.sb.detail(r, '安装/目录')
+        self.assertIn('不是目录', d)
+        self.assertNotIn('不存在', d)
+
+    def test_script_path_not_regular_file_is_named(self):
+        """主脚本路径是目录 / FIFO 时，「安装/statusLine」与「安装/副本-…」要说同一句话。"""
+        for kind in ('dir', 'fifo'):
+            with self.subTest(kind=kind):
+                self.sb.install(subagent=False)
+                p = os.path.join(self.sb.dest, 'statusline-command.sh')
+                os.remove(p)
+                if kind == 'dir':
+                    os.makedirs(p)
+                else:
+                    os.mkfifo(p)
+                r = self.sb.run()
+                (os.rmdir if kind == 'dir' else os.unlink)(p)
+                self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL')
+                self.assertIn('不是普通文件', self.sb.detail(r, '安装/statusLine'))
+                self.assertIn('不是普通文件',
+                              self.sb.detail(r, '安装/副本-statusline-command.sh'))
+
+    def test_non_string_command_is_reported_without_json_dump(self):
+        """command 是数组 / 对象时 Claude Code 不会执行它；诊断要一句话说清，不能把 jq
+        的多行输出直接贴出来。"""
+        for value in (['bash', 'x'], {'cmd': 'bash x'}):
+            with self.subTest(value=value):
+                self.sb.install(subagent=False)
+                self.sb.write_settings({'statusLine': {'type': 'command', 'command': value}})
+                r = self.sb.run()
+                self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL')
+                self.assertIn('不是字符串', self.sb.detail(r, '安装/statusLine'))
+                self.assertNotIn('"bash",', r.stdout)
+                self.assertNotIn('\n]\n', r.stdout)
 
     def test_bare_filename_is_not_accepted(self):
         """只有文件名、路径不明：install.sh --check 也不认，两边判断必须一致。"""
@@ -1050,6 +1132,18 @@ class Doctor(unittest.TestCase):
         r = self.sb.run(env=env)
         self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'WARN')
 
+    def test_ccswitch_db_fifo_warns_without_hanging(self):
+        """库路径是 FIFO 时 -e / -r 都通过，但 python 一打开就会阻塞到有写端——诊断会永久挂住。
+        必须在读之前按普通文件判掉；这个用例的短 timeout 就是「挂住即失败」。"""
+        env = self.sb.healthy(relay=True)
+        db = os.path.join(self.sb.home, '.cc-switch', 'cc-switch.db')
+        os.makedirs(os.path.dirname(db), exist_ok=True)
+        os.mkfifo(db)
+        r = subprocess.run([BASE_BASH, DOCTOR], capture_output=True, text=True,
+                           env=dict(self.sb.env, **env), timeout=30)
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'WARN', r.stdout)
+        self.assertIn('普通文件', self.sb.detail(r, '数据/CCSwitch库'))
+
     def test_unreadable_db_warns(self):
         env = self.sb.healthy(relay=True)
         db = os.path.join(self.sb.home, '.cc-switch', 'cc-switch.db')
@@ -1156,6 +1250,24 @@ class Doctor(unittest.TestCase):
         env = self.sb.healthy()
         r = self.sb.run(env=env)
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'PASS')
+        self.assertIn('不同', self.sb.detail(r, '数据/stdin'))
+
+    def test_relative_config_dir_smoke_passes(self):
+        """CLAUDE_CONFIG_DIR 是相对路径时，冒烟会先 cd 到临时目录再执行脚本；入口必须把它
+        转成绝对路径，否则健康安装被误报冒烟失败。"""
+        rel = os.path.join('rel', 'claude')
+        dest = os.path.join(self.sb.d, rel)
+        os.makedirs(dest, exist_ok=True)
+        env = dict(self.sb.env, CLAUDE_CONFIG_DIR=rel)
+        r = subprocess.run([BASE_BASH, INSTALL], cwd=self.sb.d, env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(dest, 'settings.json'), 'w') as f:
+            json.dump({'statusLine': {'type': 'command',
+                                      'command': f'bash {dest}/statusline-command.sh'}}, f)
+        r = subprocess.run([BASE_BASH, DOCTOR], cwd=self.sb.d, env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(self.sb.status(r, '数据/stdin'), 'PASS', r.stdout)
         self.assertIn('不同', self.sb.detail(r, '数据/stdin'))
 
     def test_smoke_detects_stub_that_only_echoes_pwd(self):
@@ -1277,6 +1389,81 @@ class Doctor(unittest.TestCase):
         self.assertIn('PATH=/keep/me', r.stdout, '只抹凭据形态：PATH= 不是 PAT=')
         self.assertIn('/wrong/statusline-command.sh', r.stdout, '路径必须留下，否则无法修')
 
+    def test_scrub_keeps_paths_and_non_credential_names(self):
+        """sk- / ghp_ 要有左边界，PAT / AUTH 与 --flag 要有关键词边界：路径与普通名字不能被抹成 ***。"""
+        text = ('/Users/leo/task-runner-tool/x.sh risk-analysis disk-usage '
+                'high_ghp_abcdefghijklmnopqrst author=leo path=/x OAUTH_URL=x '
+                'COMPAT=1 EXPAT=2 --keyboard us --tokenizer x --monkey 1')
+        self.assertEqual(self.assert_scrub(text), text)
+
+    def test_scrub_variable_names_ending_with_a_long_keyword(self):
+        """名字以 KEY / TOKEN / PASSWORD / PASSWD / SECRET 结尾就抹，不要求前面有 _ / -：
+        漏抹 MYKEY= 的代价是密钥被贴出去，误抹 monkey= 只是多几个星号。"""
+        self.assert_scrub(
+            'MYKEY=k1 DBPASSWORD=p2 ACCESSTOKEN=t3 APPSECRET=s4 ROOTPASSWD=w5 privatekey = v6',
+            present=('MYKEY=***', 'DBPASSWORD=***', 'ACCESSTOKEN=***', 'APPSECRET=***',
+                     'ROOTPASSWD=***'),
+            absent=('k1', 'p2', 't3', 's4', 'w5', 'v6'))
+
+    def test_scrub_quoted_escaped_multiline_and_command_substitution(self):
+        """引号 / 转义 / 跨行 / $(…) 里都是同一个值，必须整段抹掉，不能留尾巴。"""
+        cases = [
+            ('OPENAI_API_KEY=\'q "q\'',
+             ('OPENAI_API_KEY=***',), ('q "q', "q'")),
+            ('ANTHROPIC_AUTH_TOKEN="aaa\\"bbb ccc" rest',
+             ('ANTHROPIC_AUTH_TOKEN=***', ' rest'), ('aaa', 'bbb', 'ccc')),
+            # 引号没闭合：抹到输入末尾，不能把后半截留在屏幕上
+            ("API_TOKEN='ddd eee", ('API_TOKEN=***',), ('ddd', 'eee')),
+            ('API_KEY="fff ggg', ('API_KEY=***',), ('fff', 'ggg')),
+            ('X_API_KEY=a\\ b cmd',
+             ('X_API_KEY=***', 'cmd'), (' b cmd',)),
+            ('TOKEN=$(cat /tmp/x) run',
+             ('TOKEN=***', 'run'), ('/tmp/x',)),
+            ("SECRET_KEY='abc\ndef' run",
+             ('SECRET_KEY=***', 'run'), ('abc', 'def')),
+        ]
+        for text, present, absent in cases:
+            with self.subTest(text=text):
+                out = self.assert_scrub(text, present, absent)
+                self.assertNotIn('\n', out, f'多行值留下了换行：{out!r}')
+
+    def test_scrub_expanded_variable_and_flag_forms(self):
+        """11-30 用户裁定：*PASSWD / *AUTH / bearer=、等号两边空格、-- 参数泛化。"""
+        self.assert_scrub(
+            'AUTH=abc DB_PASSWD=pw bearer=bk aws_secret_access_key = abc APIKEY=xyz MYAPIKEY=zzz',
+            present=('AUTH=***', 'DB_PASSWD=***', 'bearer=***', 'APIKEY=***', 'MYAPIKEY=***'),
+            absent=('abc', 'pw', 'bk', 'xyz', 'zzz'))
+        self.assert_scrub(
+            '--access-token A1 --client-secret=B2 --apikey C3 --api-key D4 --auth-token E5 '
+            '--token=F6 --password G7 --passwd H8 --secret I9',
+            present=('--access-token ***', '--client-secret=***', '--apikey ***', '--api-key ***',
+                     '--auth-token ***', '--token=***', '--password ***', '--passwd ***',
+                     '--secret ***'),
+            absent=('A1', 'B2', 'C3', 'D4', 'E5', 'F6', 'G7', 'H8', 'I9'))
+
+    def test_scrub_expanded_token_prefixes(self):
+        """Slack / GitLab / npm / Stripe / AWS 令牌前缀（都带左边界）。"""
+        text = ('xoxb-1234567890-abcdefghij xoxp-1234567890-abcdefghij '
+                'glpat-ABCDEFGHIJKLMNOPQRST npm_abcdefghijklmnopqrst '
+                'sk_live_abcdefghijkl sk_test_abcdefghijkl AKIAABCDEFGHIJKLMNOP')
+        self.assert_scrub(text,
+                          present=('xoxb-***', 'xoxp-***', 'glpat-***', 'npm_***',
+                                   'sk_***', 'AKIA***'),
+                          absent=('1234567890', 'ABCDEFGHIJKLMNOPQRST', 'abcdefghijklmnopqrst',
+                                  'sk_live_abcdefghijkl', 'sk_test_abcdefghijkl',
+                                  'AKIAABCDEFGHIJKLMNOP'))
+        # 只认列出的形态：别的 xox 前缀、太短的 AKIA 都不动
+        self.assertEqual(self.assert_scrub('xoxq-1234567890 AKIASHORT xoxb-'),
+                         'xoxq-1234567890 AKIASHORT xoxb-')
+
+    def test_scrub_json_fragments(self):
+        """JSON 里「键名含 key/token/secret/password + 冒号 + 带引号的值」只抹值，键名保留。"""
+        text = '{"apiKey":"abc","token": "abc123","client_secret" : "x","path":"/keep/me"}'
+        self.assert_scrub(text,
+                          present=('"apiKey":"***"', '"token": "***"',
+                                   '"client_secret" : "***"', '"path":"/keep/me"'),
+                          absent=('abc123', '"x"'))
+
     def test_no_network(self):
         self.sb.install()
         marker = os.path.join(self.sb.d, 'curl-was-called')
@@ -1352,7 +1539,8 @@ class Doctor(unittest.TestCase):
         在 zh_CN.UTF-8 + bash 3.2 上会直接 unbound variable，所以一律写 ${var}。
         install.sh 同样会被 macOS 自带的 3.2 直接运行（它负责报「需要 bash ≥ 4.2」）。"""
         bad = []
-        for p in doctor_sources() + [INSTALL]:
+        # tools/lib 由 doctor 与安装器 source，同样会跑在 3.2 上
+        for p in doctor_sources() + [INSTALL] + sorted(glob.glob(os.path.join(REPO, 'tools', 'lib', '*.sh'))):
             with open(p, encoding='utf-8') as f:
                 lines = f.read().splitlines()
             bad += [f'{os.path.basename(p)}:{i}: {l.strip()}' for i, l in enumerate(lines, 1)
@@ -1366,13 +1554,14 @@ class Doctor(unittest.TestCase):
         实测 4.2.0：`v=-; printf -v v ''` 之后 v 仍是 `-`，占位符不会被清掉，状态栏
         会多出「5h -%」「out -」「hit -%」。"""
         bad = []
-        for base in (SRC, os.path.join(REPO, 'tools'), os.path.join(REPO, 'tools', 'doctor')):
+        for base in (SRC, REPO, os.path.join(REPO, 'tools'), os.path.join(REPO, 'tools', 'doctor'),
+                     os.path.join(REPO, 'tools', 'lib')):
             for p in sorted(glob.glob(os.path.join(base, '*.sh'))):
                 with open(p, encoding='utf-8') as f:
                     lines = f.read().splitlines()
                 bad += [f'{os.path.basename(p)}:{i}: {l.strip()}' for i, l in enumerate(lines, 1)
                         if not l.lstrip().startswith('#')
-                        and re.search(r"printf -v \S+ (''|\"\")(\s|$)", l)]
+                        and re.search(r"printf -v \S+ (''|\"\")(\s|;|$)", l)]
         self.assertEqual(bad, [], "printf -v 的格式不能是空串（bash 4.2 不赋值）")
 
     def test_runs_under_system_bash(self):
@@ -1404,11 +1593,26 @@ class Doctor(unittest.TestCase):
         """doctor 与 install.sh --check 共用 tools/lib/points_to.sh，对同一组命令写法必须给出同一结论。"""
         self.sb.install(subagent=False, settings=False)
         dest = self.sb.dest
+        home = self.sb.env['HOME']
         forms = [
             f'bash {dest}/statusline-command.sh',
             'bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"',
             'bash "$HOME/.claude/statusline-command.sh"',
             'bash "~/.claude/statusline-command.sh"',
+            # 带引号的变量 / 路径段后接路径，在 shell 里完全正常，不能判成「路径不明」
+            f'bash "$HOME"/.claude/statusline-command.sh',
+            f'bash "${{HOME}}"/.claude/statusline-command.sh',
+            'bash "$CLAUDE_CONFIG_DIR"/statusline-command.sh',
+            'bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/statusline-command.sh',
+            f'bash "{dest}"/statusline-command.sh',
+            f'bash "{home}"/.claude/statusline-command.sh',
+            'bash "${CLAUDE_CONFIG_DIR:-${HOME}/.claude}/statusline-command.sh"',
+            f'bash {dest}//statusline-command.sh',
+            f'bash {dest}/./statusline-command.sh',
+            f'bash {dest}//./statusline-command.sh',
+            # 归一化不能放宽到别的文件 / 别的目录
+            f'bash "{dest}/x-statusline-command.sh"',
+            f'bash "{dest}/sub"/statusline-command.sh',
             'bash /elsewhere/statusline-command.sh',
             'statusline-command.sh',
             f'bash {dest}/statusline-command.sh.bak',

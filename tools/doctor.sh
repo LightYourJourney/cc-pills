@@ -19,9 +19,10 @@
 #   且只在中转站模式下打开。WAL 模式的库即使只读打开，SQLite 也可能在库旁建 -wal / -shm
 #   旁文件——生产脚本是同样的访问方式，诊断不额外写库内容。
 # - 不打印环境变量全集；中转站备注里的 ANTHROPIC_BASE_URL 只给 host（连 user:pass@ 一并去掉）；
-#   settings 里的命令行经 scrub() 抹掉 sk-… / ghp_… / *_KEY=… / *_TOKEN=… / *PASSWORD=… /
-#   *SECRET=… / *PAT=… / --api-key|--token|--password|--secret / URL 凭据与 query 参数 /
-#   API-key 与 Authorization 请求头 / Bearer … 后显示。
+#   settings 里的命令行经 scrub()（tools/lib/scrub.sh，与安装器共用）抹掉凭据后显示：令牌前缀
+#   （sk-… / ghp_… / xoxb-… / glpat-… / npm_… / AKIA…）、名字以 KEY / TOKEN / PASSWORD / PASSWD /
+#   SECRET 结尾的变量与 PAT / AUTH / BEARER、--token / --client-secret 这类参数、JSON 片段里的
+#   apiKey / token、URL 凭据与 query 参数、API-key 与 Authorization 请求头、Bearer …。
 # - 正常渲染路径不调用本脚本（statusline-command.sh 与 subagent-statusline.sh 都不引用它，
 #   由 tests/test_doctor.py 的契约测试守护）。
 #
@@ -38,6 +39,8 @@ set -u
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 DEST=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+# 相对路径转绝对：冒烟会先 cd 到临时目录再执行 $DEST 里的脚本，相对路径到那里就找不到了
+case "$DEST" in /*) ;; *) DEST=$PWD/$DEST ;; esac
 
 # 诊断自己的阈值（渲染侧没有对应常量）
 PANEL_FAIL_STALE=86400  # 面板写回失败标记超过此秒数视为「此后没有写回尝试」
@@ -69,24 +72,6 @@ res() {  # res <状态> <分组/项> [说明] [修复建议]
   return 0
 }
 sec() { printf '\n── %s ──\n' "$1"; }
-
-# 凭据形态从要显示的任何字符串里抹掉；其余内容原样保留（否则用户没法照着修）。
-# 认的形态见 docs/DECISIONS.md「凭据过滤在显示层」。*_KEY= / *_TOKEN= 等的值到空白、; " ' & 为止（& 在 shell 里结束这个词、在 URL 里是下一个参数，
-# 要留下结构）；# 在词中间是字面字符，不能截断。Authorization 的 scheme 可有可无
-scrub() {
-  sed -E \
-    -e 's/sk-[A-Za-z0-9_-]{8,}/sk-***/g' \
-    -e 's/(gh[opusr])_[A-Za-z0-9]{16,}/\1_***/g' -e 's/github_pat_[A-Za-z0-9_]{16,}/github_pat_***/g' \
-    -e "s/([A-Za-z0-9_]*([Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt])=)([\"'][^\"']*[\"']|[^ ;\"&']+)/\\1***/g" \
-    -e "s/((^|[ ;\"'&_-])[Pp][Aa][Tt]=)([\"'][^\"']*[\"']|[^ ;\"&']+)/\\1***/g" \
-    -e "s/(--(api-key|token|password|secret)[ =])([\"'][^\"']*[\"']|[^ ;\"']+)/\\1***/g" \
-    -e "s#//[^ \"';]+@#//***@#g" \
-    -e "s/([Xx]-[Aa][Pp][Ii]-[Kk][Ee][Yy][ ]*:?[ ]*)([\"'][^\"']*[\"']|[^ \";']+)/\\1***/g" \
-    -e "s/(([Aa][Pp][Ii]-[Kk][Ee][Yy]|[Xx]-[Aa][Uu][Tt][Hh]-[Tt][Oo][Kk][Ee][Nn])[ ]*:[ ]*)([\"'][^\"']*[\"']|[^ \";']+)/\\1***/g" \
-    -e "s/([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][ ]*:[ ]*([A-Za-z]+[ ]+)?)([\"'][^\"']*[\"']|[^ \";']+)/\\1***/g" \
-    -e "s/([Bb][Ee][Aa][Rr][Ee][Rr] )([\"'][^\"']*[\"']|[^ \"';]+)/\\1***/g" \
-    -e "s/([?&#])([A-Za-z0-9_.-]+)=[^ ;\"&#']+/\\1\\2=***/g"
-}
 
 if [ "${OSTYPE#darwin}" != "$OSTYPE" ] && [ -x /usr/bin/stat ]; then
   mtime() { /usr/bin/stat -f %m "$1" 2>/dev/null; }
@@ -191,6 +176,7 @@ CFG_BAD=${F_conf_bad:+ $F_conf_bad}; CFG_UNKNOWN=${F_conf_unknown:+ $F_conf_unkn
 
 . "$REPO/tools/lib/version.sh" || exit 1
 . "$REPO/tools/lib/points_to.sh" || { echo "缺少 $REPO/tools/lib/points_to.sh" >&2; exit 1; }
+. "$REPO/tools/lib/scrub.sh" || { echo "缺少 $REPO/tools/lib/scrub.sh" >&2; exit 1; }
 
 for _m in env install cache data; do
   # shellcheck source=/dev/null

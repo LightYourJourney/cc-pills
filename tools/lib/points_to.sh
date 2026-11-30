@@ -35,14 +35,30 @@ has_path_tok() {
   return 1
 }
 
+# 匹配用的归一化副本：shell 里 "$HOME"/.claude/x 与 "$HOME/.claude/x" 是同一个路径，`//` 与 `/./`
+# 也是；不折叠的话这些完全正常的写法会被判成「路径不明」。只去掉紧贴在 `/` 前面的引号（路径段
+# 中间的引号对），引号后面隔着空格的是另一个词，不动它，也就不会被拼成路径。
+norm_path_cmd() {  # norm_path_cmd <command> → 全局 NORM
+  local c=$1 prev=""
+  c=${c//\"\//\/}; c=${c//\'\//\/}
+  while [ "$c" != "$prev" ]; do
+    prev=$c
+    c=${c//\/\//\/}; c=${c//\/.\//\/}
+  done
+  NORM=$c
+}
+
 points_to() {  # points_to <command> <脚本名> <DEST> → 0 明确指向 / 2 只含名字 / 1 未指向
-  local d=$3
+  local d
+  norm_path_cmd "$3"; d=$NORM                                        # 目标目录同样折叠：CLAUDE_CONFIG_DIR 里带 // 时两边才对得上
   while [ "${d%/}" != "$d" ] && [ "$d" != "/" ]; do d=${d%/}; done   # 剥净全部尾斜杠
-  strip_dirty "$1" "$2"
+  norm_path_cmd "$1"
+  strip_dirty "$NORM" "$2"
   has_path_tok "$CLEAN" "$d/$2" && return 0                          # 指向已安装副本
   has_path_tok "$CLEAN" '$CLAUDE_CONFIG_DIR/'"$2" && return 0        # 无花括号等价写法
   local prefix
   for prefix in '${CLAUDE_CONFIG_DIR}' '${CLAUDE_CONFIG_DIR:-$HOME/.claude}' \
+                '${CLAUDE_CONFIG_DIR:-${HOME}/.claude}' \
                 '${CLAUDE_CONFIG_DIR:-~/.claude}' '${CLAUDE_CONFIG_DIR:-'"$HOME/.claude}"; do
     has_path_tok "$CLEAN" "$prefix/$2" && return 0
   done
