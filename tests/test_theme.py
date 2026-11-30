@@ -256,54 +256,75 @@ class BackgroundScan(unittest.TestCase):
             bad += [f'{bg}: {x}' for x in self.bad_for(bg)]
         self.assertFalse(bad, f'{len(bad)} 处不达标：\n' + '\n'.join(bad[:10]))
 
+    def test_pill_de_kept_against_theme_background(self):
+        """胶囊与背景的 ΔE 要逐档提到 TG_MIN_DE：近黑终端上、主题标准背景是 onedark 的
+        #282c34 时，P_TAIL 的初始明度增量只有 5，ΔE 5.4 不达标；提距循环加一档才到 6.47。
+        去掉循环后这个组合仍过得了文字对比度，只有这条 ΔE 断言能发现。"""
+        for g in (0, 4, 8):
+            bg = [g, g, g]
+            tb = rgb(theme.THEMES['onedark']['bg'])
+            out = []
+            theme.glass_tokens([bg, tb], lambda k, c: out.append((k, c)))
+            pills = [c for k, c in out if k.startswith('P_')]
+            de = min(math.dist(theme.lab(p), theme.lab(b)) for p in pills for b in (bg, tb))
+            self.assertGreaterEqual(de, theme.TG_MIN_DE,
+                                    f'gray {g}: 胶囊与背景 ΔE {de:.2f} < {theme.TG_MIN_DE}')
+
 
 class OtherStylesGrayScan(unittest.TestCase):
-    """其余风格没有 tokyo-glass 的死区，但阈值或提亮循环写错时中灰底同样会失守。
-    灰度步长 8 粗扫；直接调模块的 main()（用伪 iterm_profile），不为每组起子进程。"""
+    """其余风格在中灰背景上同样有死区：胶囊被提亮到 L*≈50 附近时白字与墨字都够不到 4.5
+    （实测 onedark 的 mono / glass 与 tint / cool / jewel、nord 的 mono / glass 在
+    #535353–#5d5d5d 一带 14 个 T_/L_ 键同时失守）。逐档扫五套主题 × 两种浅色前景，
+    断言默认放法不达标时会换放法、全部 T_/L_ ≥ 4.5。直接调 style_tokens（不写缓存、
+    不起子进程），主题由用例指定——ANSI 识别本身由 AutoDetect 覆盖。
+    灰度步长保持 8，另外逐档补进 #545454–#5a5a5a 这段死区中心。"""
 
-    def test_gray_backgrounds_step_8(self):
-        ansi = [rgb(a) for a in theme.THEMES['tokyonight']['ansi']]
-        theme_bg = rgb(theme.THEMES['tokyonight']['bg'])
-        old_profile, old_argv = theme.iterm_profile, sys.argv
+    GRAYS = sorted(set(range(0, 256, 8)) | set(range(0x54, 0x5b)))
+
+    def kv(self, name, st, bg, fg):
+        """某主题 / 风格在给定终端背景与前景下的色板（键 → 颜色列表）。"""
+        return dict(theme.style_tokens(bg, fg, theme.THEMES[name], name, theme.STYLES[st], 12))
+
+    def test_gray_backgrounds_step_8_with_mid_gray_bracket(self):
         bad = []
-        try:
-            with tempfile.TemporaryDirectory(prefix='ccpills-scan-') as d:
-                for g in range(0, 256, 8):
+        for name in THEMES:
+            theme_bg = rgb(theme.THEMES[name]['bg'])
+            for fg in ([255, 255, 255], [200, 200, 200]):
+                for g in self.GRAYS:
                     bg = [g, g, g]
-                    fg = theme.INK if theme.is_light(bg) else theme.WHITE
                     for st in STYLES:
                         if st == 'tokyo-glass':
-                            continue               # 上一条用例已逐档扫过
-                        out = os.path.join(d, f'{g}-{st}.cache')
-                        theme.iterm_profile = lambda bg=bg, fg=fg: (bg, ansi, fg)
-                        sys.argv = ['x', 'auto', out, '12', st, '4']
-                        try:
-                            theme.main()
-                        finally:
-                            theme.iterm_profile, sys.argv = old_profile, old_argv
-                        with open(out) as f:
-                            lines = f.read().splitlines()
-                        kv = {}
-                        for l in lines:
-                            k, _, v = l.partition('=')
-                            if TRIPLE.match(v.strip()):
-                                kv[k] = v.strip()
-                        pills = {k: level(v) for k, v in kv.items() if k.startswith('P_')}
+                            continue               # BackgroundScan 已逐档扫过
+                        kv = self.kv(name, st, bg, fg)
+                        pills = [c for k, c in kv.items() if k.startswith('P_')]
                         for k, v in kv.items():
                             if k[:2] not in ('T_', 'L_'):
                                 continue
                             floor = MIN_DIM if k == 'T_DIM' else MIN_TEXT
-                            worst = min(theme.contrast(level(v), p) for p in pills.values())
+                            worst = min(theme.contrast(v, p) for p in pills)
                             if worst < floor:
-                                bad.append(f'gray {g} {st} {k} = {worst:.2f} < {floor}')
+                                bad.append(f'{name} fg#{fg[0]:02x} gray {g} {st} {k} = {worst:.2f} < {floor}')
                         if style_surface(st) != 'light':      # pastel 的 P_NEU 是模型组胶囊
-                            de = min(math.dist(theme.lab(level(kv['P_NEU'])), theme.lab(b))
+                            de = min(math.dist(theme.lab(kv['P_NEU']), theme.lab(b))
                                      for b in (bg, theme_bg))
                             if de < MIN_PILL_DE:
-                                bad.append(f'gray {g} {st}: 基础胶囊 ΔE {de:.1f} < {MIN_PILL_DE}')
-        finally:
-            theme.iterm_profile, sys.argv = old_profile, old_argv
+                                bad.append(f'{name} fg#{fg[0]:02x} gray {g} {st}: '
+                                           f'基础胶囊 ΔE {de:.1f} < {MIN_PILL_DE}')
         self.assertFalse(bad, f'{len(bad)} 处不达标：\n' + '\n'.join(bad[:10]))
+
+    def test_surface_lift_upper_limit_reaches_min_de(self):
+        """提亮上限写小了（例如 20）时，onedark / nord 在中灰背景上只提亮 21% 就停：
+        #505050 上表面色与背景的 ΔE 只有 9.6，#585858 上只有 7.6——胶囊融进背景。
+        这里锁住「提亮循环要跑到 ΔE 达标」这个可观察结果。"""
+        cases = (('onedark', 0x50, [200, 200, 200]), ('onedark', 0x58, [255, 255, 255]),
+                 ('onedark', 0x58, [200, 200, 200]), ('nord', 0x58, [200, 200, 200]))
+        for name, g, fg in cases:
+            bg = [g, g, g]
+            kv = self.kv(name, 'tint', bg, fg)
+            de = min(math.dist(theme.lab(kv['P_NEU']), theme.lab(b))
+                     for b in (bg, rgb(theme.THEMES[name]['bg'])))
+            self.assertGreaterEqual(de, MIN_PILL_DE,
+                                    f'{name} gray {g} fg#{fg[0]:02x}: 基础胶囊 ΔE {de:.1f} < {MIN_PILL_DE}')
 
 
 class AutoDetect(unittest.TestCase):

@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -549,8 +550,57 @@ class Trackers(Base):
         out = self.fields(self.run_tok(tp, 'nan', 'cost=nan', 'th=50').stdout)
         self.assertEqual(out[IDX['rate']], '-', 'cost=nan 不得污染 rate 输出')
 
+    def test_clock_rollback_after_window_start_resets_baseline(self):
+        """now 落在「窗口起点之后、上次读数之前」（t0 ≤ now < lt）：基线必须重置。
+        只拦 now < t0 时，这次回拨被当成正常的增量计算，EWMA 与 t0 仍是回拨前的窗口——
+        回拨多久，$h 就带着一段不存在的时长虚高多久。"""
+        st = {'trk': {}}
+        self.t.track(st, 'cost', 10.0, 2000, epoch='stdin')
+        self.t.track(st, 'cost', 12.0, 5000, epoch='stdin')
+        self.assertGreater(st['trk']['cost']['ew'], 0, '前提：两次正常读数后 EWMA 非零')
+        self.t.track(st, 'cost', 13.0, 3000, epoch='stdin')
+        t = st['trk']['cost']
+        self.assertEqual((t['t0'], t['lt'], t['lv'], t['ew']), (3000, 3000, 13.0, 0.0),
+                         't0 ≤ now < lt 的时钟回拨没有重置基线')
+
 
 class Pace(Base):
+    def seeded(self, key, now, rate):
+        """造一个已预热、速率为 rate（单位/秒）的追踪器。"""
+        hl, _ = self.t.TRACK[key]
+        t0 = now - 1000
+        w = 1 - math.exp(-(now - t0) * math.log(2) / hl)
+        return {'ew': rate * w, 'lt': now, 'lv': 50.0, 't0': t0, 'ep': 1}
+
+    def test_urgent_thresholds_for_day_and_sp_are_one_hour(self):
+        """URGENT 里 day / sp 的阈值是 3600 秒：2900 秒外用完判 bad，4000 秒外只判 warn。
+        阈值写成别的值时，日限额 / 网关限额的「很快用完」会在错误的时间点亮起（或永远不亮）。"""
+        now = 1_000_000
+        for key in ('day', 'sp'):
+            for eta, want in ((3000, 'bad'), (4000, 'warn')):
+                st = {'trk': {key: self.seeded(key, now, 50.0 / eta)}}
+                lvl, _ = self.t.window_pace(st, key, 50.0, 100.0, 10000, 100, 1800, True, now, [50, 80])
+                self.assertEqual(lvl, want, f'{key}: 预计 {eta}s 后用完，等级应为 {want}')
+
+    def test_window_reset_beyond_one_window_is_clamped(self):
+        """resets_at 比整窗还远时（上游报了个偏远的时刻），left 必须按窗口长度封顶：
+        不封顶时投影按多出来的时长外推，近期速率把「还没怎么用」的窗口判成 warn。"""
+        now = int(time.time())
+        tp = self.write('clamp.jsonl', [line('m1', 1, 1, 'end_turn')])
+        for key, win, rate in (('q5', 18000, 0.004), ('sp', 86400, 0.0007)):
+            resets = now + 2 * win
+            sid = 'clamp' + key
+            self.run_tok(tp, sid)
+            p = os.path.join(self.d, f'claude-statusline-{sid}.json')
+            st = self.state(sid)
+            st['trk'][key] = dict(self.seeded(key, now, rate), ep=float(resets), lv=10.0)
+            with open(p, 'w') as f:
+                json.dump(st, f)
+            arg = f'{key}=10,{resets}' + (',daily' if key == 'sp' else '')
+            out = self.fields(self.run_tok(tp, sid, arg).stdout)
+            self.assertEqual([out[IDX[key + 'lv']], out[IDX[key + 'out']]], ['ok', '-'],
+                             f'{key}: 重置时刻在 2 个窗口之外时没有把 left 封顶到窗口长度')
+
     def test_levels(self):
         p, th = self.t.pace, [50, 80]
         self.assertEqual(p(36, 100, 13020, [64 / 8820], th, 1800)[0], 'warn')
@@ -607,6 +657,16 @@ class Format(Base):
         """「1000k」「1000M」都该进位到下一档：三位数 M 不留小数时，999.5M 会被格式化成 1000M。"""
         for n in (999_499, 999_500, 99_950_000, 999_449_999, 999_450_000, 999_499_999, 999_500_000):
             self.assertNotRegex(self.t.fmt(n), r'^1000', n)
+
+    def test_usd_tier_boundaries_do_not_add_a_column(self):
+        """取整后的值决定档位：0.996 落在 $1.0/h 档（不是 $1.00/h），9.96 落在 $10/h 档
+        （不是 $10.0/h）——否则跨过档位边界时那一列会多出一位，与 fmt 的「1000k」同类。"""
+        self.assertEqual(self.t.fmt_usd(0.994), '$0.99/h')
+        self.assertEqual(self.t.fmt_usd(0.996), '$1.0/h')
+        self.assertEqual(self.t.fmt_usd(1.0), '$1.0/h')
+        self.assertEqual(self.t.fmt_usd(9.94), '$9.9/h')
+        self.assertEqual(self.t.fmt_usd(9.96), '$10/h')
+        self.assertEqual(self.t.fmt_usd(10.4), '$10/h')
 
 
 class DayBounds(Base):
@@ -730,6 +790,59 @@ class Relay(Base):
         self.assertEqual(r.returncode, 0)
         self.assertTrue(out, '超大 token 让中转站模式整轮无输出')
         self.assertNotEqual(out[IDX['rcost']], '-', 'sqlite 绑定溢出吞掉了账本')
+
+    def test_model_ending_with_unicode_digits_does_not_break_ledger(self):
+        """模型名以 Unicode 数字结尾（²、① 的 isdigit() 也为真）时不能走日期后缀分支：
+        随后 int('²²') 抛 ValueError，整轮 relay_ledger 被吞，rcost / rtoday / $h 全消失。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        o = json.loads(line('m1', 1000, 100, 'end_turn', ts=iso_utc(now - 60)))
+        o['message']['model'] = 'claude-x-²²²²²²'
+        tp = self.write('rd.jsonl', [json.dumps(o)])
+        r = self.run_tok(tp, 'rd', f'relay={db}')
+        out = self.fields(r.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(out, 'Unicode 数字后缀让整个会话不出数')
+        self.assertNotEqual(out[IDX['rcost']], '-', 'Unicode 数字后缀吞掉了账本')
+        self.assertNotEqual(out[IDX['rtoday']], '-')
+        self.assertEqual(out[IDX['runpriced']], '1', '查不到价格的模型应计 1 条未计价')
+
+    def test_poisoned_unl_timestamp_is_rejected_and_ledger_survives(self):
+        """unl 行的时间戳没有上界时，10^20 能过 valid_state，随后绑定到 sqlite（去重窗口的
+        created_at BETWEEN ? AND ?）抛 OverflowError，账本每轮都在这一步失败。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        tp = self.write('pts.jsonl', [line('m1', 1000, 100, 'end_turn', ts=iso_utc(now - 60))])
+        self.fields(self.run_tok(tp, 'pts', f'relay={db}').stdout)      # 先写出合法状态
+        p = os.path.join(self.d, 'claude-statusline-pts.json')
+        st = self.state('pts')
+        st['unl'] = {'m1': ['claude-opus-5-5', 1000, 100, 0, 0, 0, 10 ** 20, 0]}
+        with open(p, 'w') as f:
+            json.dump(st, f)
+        out = self.fields(self.run_tok(tp, 'pts', f'relay={db}').stdout)
+        self.assertTrue(out, '毒时间戳让会话永久不出数')
+        self.assertNotEqual(out[IDX['rcost']], '-', '毒时间戳在 sqlite 绑定处吞掉了账本')
+
+    def test_unmatched_old_message_is_settled_as_direct_and_skips_dedup(self):
+        """消息发出超过 PROXY_SETTLE 仍匹配不到代理行 → 定为直连并记住（U_DIRECT）。
+        不记直连时每轮都对着账本重查；不跳过直连时，之后才出现的同 token 代理行会把它
+        顶替成已入账，尾部费用凭空少一截（这里账本 +0.5 而尾部 0.0075 消失）。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        ts = now - self.t.PROXY_SETTLE - 60
+        tp = self.write('dr.jsonl', [line('m1', 1000, 100, 'end_turn', ts=iso_utc(ts))])
+        self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
+        self.assertEqual(self.state('r1')['unl']['m1'][self.t.U_DIRECT], 1,
+                         '久未匹配的消息没有被定为直连')
+        c = sqlite3.connect(db)                    # 直连消息之后才补记的代理行
+        c.execute("insert into proxy_request_logs values('p1', 'r1', 'B', 'claude', 'proxy', 200, ?, "
+                  "1000, 100, 0, 0, '0.5')", (ts,))
+        c.commit()
+        c.close()
+        out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
+        self.assertIn('m1', self.state('r1')['unl'], '直连消息又被代理行顶替成已入账')
+        self.assertAlmostEqual(float(out[IDX['rcost']]), 30 + 0.5 + (1000 * 5 + 100 * 25) / 1e6,
+                               places=6, msg='直连消息的尾部费用没有保留')
 
     def test_lone_surrogate_message_id_does_not_break_ledger(self):
         """JSON 里的 "\\ud800" 不能编码成 UTF-8，绑定 sqlite 会抛 UnicodeEncodeError；
@@ -896,6 +1009,43 @@ class Relay(Base):
         self.assertIn('claude-sonnet-5-5', c('Claude-Sonnet-5-5@20261001'))
         self.assertEqual(c('unknown'), [])
 
+    def test_six_digit_date_suffix_falls_back_to_base_model(self):
+        """日期后缀有 8 位与 6 位（YYMMDD）两种写法：6 位那条只认月 1–12、日 1–31。
+        只认 8 位时，带 6 位日期的模型名查不到基础模型的报价，整条消息被算成未计价。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        c = sqlite3.connect(db)
+        c.execute("insert into model_pricing values('claude-sonnet-4', 3, 15, 0.3, 3.75)")
+        c.commit()
+        c.close()
+        o = json.loads(line('m6', 1000, 100, 'end_turn', ts=iso_utc(now - 60)))
+        o['message']['model'] = 'claude-sonnet-4-261001'
+        tp = self.write('d6.jsonl', [json.dumps(o)])
+        out = self.fields(self.run_tok(tp, 'r6', f'relay={db}').stdout)
+        self.assertEqual(out[IDX['runpriced']], '0', '6 位日期后缀没有回落到基础模型')
+        self.assertAlmostEqual(float(out[IDX['rcost']]), (1000 * 3 + 100 * 15) / 1e6, places=6,
+                               msg='6 位日期后缀查不到基础模型的报价，尾部被当成免费')
+
+    def test_prefix_fallback_covers_o1_o3_names(self):
+        """o1 / o3 系列只有一段后缀（o3-mini），不像 claude-* 要 3 个连字符：缺这条分支时
+        价格表里的 o3-mini-2025-01-31 永远匹配不到，整轮都算未计价。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        c = sqlite3.connect(db)
+        c.execute("insert into model_pricing values('o3-mini-2025-01-31', 1, 4, 0.1, 1.25)")
+        c.commit()
+        c.close()
+        conn = sqlite3.connect(db)
+        try:
+            self.assertIsNotNone(self.t.find_pricing(conn, 'o3-mini', {}),
+                                 'o3-mini 没有走 LIKE 前缀回落')
+        finally:
+            conn.close()
+        self.assertTrue(self.t.prefix_ok('o3-mini'))
+        self.assertTrue(self.t.prefix_ok('o1-preview'))
+        self.assertFalse(self.t.prefix_ok('o3'), '没有连字符的家族名不是完整模型名')
+        self.assertFalse(self.t.prefix_ok('claude-opus'), 'claude-* 至少要 3 个连字符')
+
     def test_one_hour_cache_write_costs_1_6x_the_5m_price(self):
         """calculator.rs 的规则（文档 4）：1h 缓存写入按 5m 单价 ×1.6 计价；且 1h 的 token
         数不能超过缓存写入总数（min(cw1, cw)）——超了会让 (cw - cw1) 变成负数，把写缓存
@@ -929,6 +1079,18 @@ class Relay(Base):
         self.assertEqual(out[IDX['runpriced']], '2', '账本零费用行 + 尾部无价格消息各算 1 条')
         self.assertAlmostEqual(float(out[IDX['rcost']]), 30.0, places=6,
                                msg='无价格的消息不能凭空折算出花费')
+
+    def test_tail_unpriced_only_counts_messages_with_input_or_output(self):
+        """尾部未计价只算 in + out > 0：只有缓存 token（如纯缓存读）的消息没有任何可折算的
+        主 token，算进未计价会让 `+` 下限标记凭空出现、且没有任何花费能对上。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        o = json.loads(line('m0', 0, 0, 'end_turn', ts=iso_utc(now - 60)))
+        o['message']['usage']['cache_read_input_tokens'] = 1000
+        o['message']['model'] = 'mystery-9'       # 价格表里查不到，且 in + out = 0
+        tp = self.write('u0.jsonl', [json.dumps(o)])
+        out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
+        self.assertEqual(out[IDX['runpriced']], '0', '纯缓存消息被算进了未计价条数')
 
     def test_tail_today_excludes_messages_before_local_midnight(self):
         """今日尾部只算本地零点之后的消息：昨天（甚至更早）未入账的消息属于昨日花费，

@@ -165,9 +165,10 @@ def fmt(n):
 
 
 def fmt_usd(r):
-    if r < 1:
+    # 按取整后的值判档：0.996 会格式化成「$1.00」、9.96 成「$10.0」，都比相邻档多一位
+    if round(r, 2) < 1:
         return f'${r:.2f}/h'
-    if r < 10:
+    if round(r, 1) < 10:
         return f'${r:.1f}/h'
     return f'${r:.0f}/h'
 
@@ -352,8 +353,11 @@ def pricing_candidates(model):
                 and c[-5:-3].isdigit() and c[-3] == '-' and c[-2:].isdigit():
             queue.append(c[:-11])
         base, _, suf = c.rpartition('-')
-        if base and suf.isdigit() and (len(suf) == 8 or (len(suf) == 6 and 1 <= int(suf[2:4]) <= 12
-                                                         and 1 <= int(suf[4:6]) <= 31)):
+        # isascii 必须在 int() 之前判：² / ① 的 isdigit() 也为真，int('²²') 抛 ValueError，
+        # 整轮 relay_ledger 被吞、账本字段全消失（且每轮复发）
+        if base and suf.isascii() and suf.isdigit() \
+                and (len(suf) == 8 or (len(suf) == 6 and 1 <= int(suf[2:4]) <= 12
+                                       and 1 <= int(suf[4:6]) <= 31)):
             queue.append(base)
         for e in ('-minimal', '-low', '-medium', '-high', '-xhigh'):
             if c.endswith(e) and len(c) > len(e):
@@ -741,7 +745,9 @@ def valid_state(d):
         if not (utf8_ok(mid) and isinstance(row, list) and len(row) == 8
                 and isinstance(row[U_MODEL], str) and utf8_ok(row[U_MODEL])
                 and all(nn_int(row[i]) and row[i] < TOK_MAX for i in range(U_IN, U_CW1 + 1))
-                and num(row[U_TS])
+                # 时间戳也要上界：10^20 过得了 num()，绑定 sqlite 的 created_at 时抛
+                # OverflowError，账本每轮死在同一处
+                and num(row[U_TS]) and abs(row[U_TS]) < TOK_MAX
                 and isinstance(row[U_DIRECT], (int, bool))):
             return False
     return True

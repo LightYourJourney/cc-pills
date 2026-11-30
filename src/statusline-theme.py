@@ -32,15 +32,21 @@
      macOS 当前外观取对应一套。非 iTerm、或读 plist 出任何异常（缺键、损坏），回落
      tokyonight——异常不能让整个色板生成失败，否则状态栏一直无色。
   2. 基础表面色 = 主题官方表面色（SURFACE；Dracula 为 current-line #44475a，与 iTerm
-     Dracula 预设的 Selection Color 相同），须与【profile 背景】和【主题标准背景】两者的
-     CIE76 ΔE 都 ≥ MIN_PILL_DE，否则逐步向中性字色提亮（上限 40%）。这道门槛只约束
-     基础表面色；各风格的组胶囊明度、彩度由风格定义，不逐组套这道门槛（逐组提亮会抹平
-     风格的明暗节奏，见 docs/DECISIONS.md）。要对两种背景验收，是因为 iTerm 的透明度 /
-     模糊只提亮默认背景、胶囊底色不透明（实测背景从 profile 的 #1e1f29 变成 #272a36）。
+     Dracula 预设的 Selection Color 相同），默认放法逐步向中性字色提亮（每档 3%，上限
+     42%：先判 lift < 40 再加 3），直到与实际终端背景的 CIE76 ΔE ≥ MIN_PILL_DE。主题
+     标准背景是第二个约束（iTerm 的透明度 / 模糊只提亮默认背景、胶囊底不透明，实测背景
+     从 profile 的 #1e1f29 变成 #272a36），但 ΔE 只对实际终端背景保证：浅色 profile 上
+     主题标准背景不代表实际背景，白底 + onedark / nord 时与它的 ΔE 只有 3.8 / 2.6。这道门槛
+     只约束基础表面色；各风格的组胶囊明度、彩度由风格定义，不逐组套这道门槛（逐组提亮
+     会抹平风格的明暗节奏，见 docs/DECISIONS.md）。
+     默认放法让 T_/L_ 文字达不到 MIN_CONTRAST 时（中灰背景上胶囊落进 L*≈50 的死区，
+     白字与墨字都无解），依次换其它提亮档位、再换到背景另一侧，取第一个全部达标的放法。
+     默认放法排最前，原本达标的背景输出逐字节不变。
   3. 字色从目标色出发逐步混白或混墨（取与底色对比度更高的一端），直到与「最难达标的
      那块胶囊」的 WCAG 对比度达标：浅字对最亮的胶囊、深字对最暗的胶囊；尾段也在胶囊里，
-     同样对胶囊校正。文字极性按胶囊实际明暗决定（不按终端底色：中灰底上胶囊可能比底色
-     更暗，浅字压在亮胶囊上只有 3.76）。中灰底色上 7:1 数学上无解，此时退到 MIN_CONTRAST。
+     同样对胶囊校正。字色极性由风格 / 终端前景决定，换放法时改按胶囊实际明暗重定（中灰
+     底上胶囊可能比底色更暗，浅字压在亮胶囊上只有 3.76）。中灰底色上 7:1 数学上无解，
+     此时退到 MIN_CONTRAST。
 
 任何未预料的异常静默退出（不写缓存），bash 侧沿用旧色板或回落无色，并按 THEME_TTL 退避重试。
 """
@@ -253,6 +259,101 @@ TG_C1, TG_C2, TG_C3 = 7.0, 5.5, 4.5
 TG_CM = 5.5          # 模型名：一级信息，但用色相而非亮度突出
 
 
+def style_palette(bg, neu, t, name, style, pc, pill, dark=None):
+    """按基础表面色 pill 生成非 tokyo-glass 风格的色板（P_/T_/L_ 键）。
+
+    dark=None 沿用原判据：pastel 用墨色字对最暗胶囊，其余用终端前景色（浅字）对最亮胶囊。
+    True / False 只在候选放法里用，按胶囊实际明暗定文字极性：中灰死区里默认的「浅字」
+    判据会把文字送到端点仍不达标——此时该对最暗的那块胶囊校正（同 _glass 的 light_text）。
+    """
+    light = style.get('light', False)
+    surf_L = lab(pill)[0]
+
+    def hue_src(h):
+        return pill if h is None else rgb(HUES[h]) if h in HUES else rgb(t[h])
+
+    pills = {}
+    for g in GROUPS:
+        h, dl, c = style['groups'][g]
+        c = pc if c is None else c
+        L = dl if light else surf_L + dl
+        pills[g] = pill if (c == 0 and not light and dl == 0) else lch(L, c, hue_src(h))
+    out = [('P_NEU', pills['model'] if light else pill)]
+    out += [('P_' + g.upper(), pills[g]) for g in GROUPS]
+
+    # 文字对「最难达标」的那块胶囊校正：暗底浅字对最亮的、浅底墨字对最暗的，保证每块都达标
+    if dark == 'auto':
+        dark = min(contrast(WHITE, p) for p in pills.values()) < \
+            min(contrast(INK, p) for p in pills.values())
+    ref = (min if light or dark else max)(
+        list(pills.values()) + [pill if not light else pills['model']], key=lum)
+    ink = INK if light else neu
+    tone = (lambda c, p: mix(c, INK, 100 - p)) if light else (lambda c, p: mix(c, neu, p))
+    out.append(('T_NEU', legible(ink, ref, PRI_CONTRAST)))
+    out.append(('T_DIR', legible(tone(rgb(t['dir']), 35 if light else ACCENT_MIX), ref, MIN_CONTRAST)))
+    out.append(('T_GIT', legible(tone(rgb(t['git']), 35 if light else ACCENT_MIX), ref, MIN_CONTRAST)))
+    out.append(('T_SEC', legible(mix(ink, ref, SEC_MIX), ref, MIN_CONTRAST)))
+    if light:
+        warn, bad = legible(rgb('#8a6d00'), ref, MIN_CONTRAST), legible(rgb('#c0262d'), ref, MIN_CONTRAST)
+    else:
+        warn, bad = legible(rgb(t['warn']), ref, MIN_CONTRAST), legible(rgb(t['bad']), ref, MIN_CONTRAST)
+    cap = LABEL_CHROMA * min(chroma(warn), chroma(bad))
+    for key, g in (('L_CTX', 'ctx'), ('L_QUOTA', 'q5'), ('L_Q7', 'q7'), ('L_USD', 'usd')):
+        src = hue_src(style['groups'][g][0]) if style['label'] == 'pill' else rgb(t['q5' if g == 'q7' else g])
+        share = 35 if light else LABEL_MIX
+        lab_c = legible(tone(src, share), ref, MIN_CONTRAST)
+        while chroma(lab_c) > cap and share > 10:
+            share -= 5
+            lab_c = legible(tone(src, share), ref, MIN_CONTRAST)
+        out.append((key, lab_c))
+    out.append(('T_WARN', warn))
+    out.append(('T_BAD', bad))
+    out.append(('T_MUTED', legible(rgb(t['muted']) if not light else mix(rgb(t['muted']), INK, 40),
+                                   ref, MIN_CONTRAST)))
+    out.append(('T_DIM', legible(rgb(t['dim']), ref, DIM_CONTRAST)))
+    return out
+
+
+def _style_worst(out):
+    """T_/L_ 相对全部胶囊的最差余量（<0 即不达标）；T_DIM 只需可辨。"""
+    pills = [c for k, c in out if k.startswith('P_')]
+    return min(contrast(c, p) - (DIM_CONTRAST if k == 'T_DIM' else MIN_CONTRAST)
+               for k, c in out if k[:2] in ('T_', 'L_') for p in pills)
+
+
+def style_tokens(bg, neu, t, name, style, pc):
+    """非 tokyo-glass 风格的完整色板（含 T_MODEL / T_TER / T_CRIT 与 W_ACC）。
+
+    默认放法：基础表面色向常态字色提亮（每档 3%，最多到 42%），直到与两种背景的 ΔE 都
+    达标。默认放法排第一，原本达标的组合逐字节不变。中灰背景（L*≈36–40）上胶囊会被提进
+    L*≈50 的死区——白字与墨字都够不到 4.5，legible 退到端点仍差一点：此时依次换其它提亮
+    档位、再换到背景另一侧，取第一个全部 T_/L_ 达标的放法。删掉这段搜索，最坏的组合上
+    14 个 T_/L_ 键同时低于 4.5（实测 onedark / nord 的 mono、glass、tint、cool、jewel）。
+    """
+    base, theme_bg = rgb(SURFACE[name]), rgb(t['bg'])
+    pill, lift = base, 0
+    while min(math.dist(lab(pill), lab(bg)), math.dist(lab(pill), lab(theme_bg))) < MIN_PILL_DE \
+            and lift < 40:
+        lift += 3
+        pill = mix(neu, base, lift)
+    out = style_palette(bg, neu, t, name, style, pc, pill)
+    if _style_worst(out) < 0:
+        other = INK if lum(neu) > lum(base) else WHITE   # 与默认提亮相反的一侧
+        cands = [mix(neu, base, lf) for lf in range(0, 100, 3) if lf != lift]
+        cands += [mix(other, base, d) for d in range(3, 100, 3)]
+        for p in cands:
+            if min(math.dist(lab(p), lab(bg)), math.dist(lab(p), lab(theme_bg))) < MIN_PILL_DE:
+                continue          # 换放法也要保住表面色与背景的可辨距离
+            cand = style_palette(bg, neu, t, name, style, pc, p, dark='auto')
+            if _style_worst(cand) >= 0:
+                out = cand
+                break
+    kv = dict(out)
+    out += [('T_MODEL', kv['T_NEU']), ('T_TER', kv['T_SEC']), ('T_CRIT', kv['T_BAD'])]
+    out.append(('W_ACC', '1'))
+    return out
+
+
 def _glass(bgs, put, flip=1, extra=0):
     """bgs = 可能的终端背景（profile 背景、主题标准背景；iTerm 透明度会把前者提亮成后者）。
     flip = -1 把胶囊放到背景的另一侧、extra 让胶囊再远离背景几档明度：只由 glass_tokens 在
@@ -361,61 +462,14 @@ def main():
     bg = term[0] if term else rgb(t['bg'])
 
     style = STYLES[ps]
-    light = style.get('light', False)
     lines = [f'THEME={want}/{pc}/{ps}/v{ver}', f'NAME={name}']
     put = lambda k, c: lines.append(f'{k}=' + ';'.join(map(str, c)))
     if style.get('tokens'):
         lines += glass_tokens([bg, rgb(t['bg'])], put)
         return write(out, lines)
     neu = term[2] if term else rgb(t['model'])        # 常态字 = 终端前景色
-    pill, base = rgb(SURFACE[name]), rgb(SURFACE[name])
-    lift = 0
-    while min(math.dist(lab(pill), lab(bg)), math.dist(lab(pill), lab(rgb(t['bg'])))) < MIN_PILL_DE \
-            and lift < 40:
-        lift += 3
-        pill = mix(neu, base, lift)
-    surf_L = lab(pill)[0]
-
-    def hue_src(h):
-        return pill if h is None else rgb(HUES[h]) if h in HUES else rgb(t[h])
-
-    pills = {}
-    for g in GROUPS:
-        h, dl, c = style['groups'][g]
-        c = pc if c is None else c
-        L = dl if light else surf_L + dl
-        pills[g] = pill if (c == 0 and not light and dl == 0) else lch(L, c, hue_src(h))
-    put('P_NEU', pills['model'] if light else pill)
-    for g in GROUPS:
-        put('P_' + g.upper(), pills[g])
-
-    # 文字对「最难达标」的那块胶囊校正：暗底浅字对最亮的、浅底墨字对最暗的，保证每块都达标
-    ref = (min if light else max)(list(pills.values()) + [pill if not light else pills['model']], key=lum)
-    ink = INK if light else neu
-    tone = (lambda c, p: mix(c, INK, 100 - p)) if light else (lambda c, p: mix(c, neu, p))
-    put('T_NEU', legible(ink, ref, PRI_CONTRAST))
-    put('T_DIR', legible(tone(rgb(t['dir']), 35 if light else ACCENT_MIX), ref, MIN_CONTRAST))
-    put('T_GIT', legible(tone(rgb(t['git']), 35 if light else ACCENT_MIX), ref, MIN_CONTRAST))
-    put('T_SEC', legible(mix(ink, ref, SEC_MIX), ref, MIN_CONTRAST))
-    if light:
-        warn, bad = legible(rgb('#8a6d00'), ref, MIN_CONTRAST), legible(rgb('#c0262d'), ref, MIN_CONTRAST)
-    else:
-        warn, bad = legible(rgb(t['warn']), ref, MIN_CONTRAST), legible(rgb(t['bad']), ref, MIN_CONTRAST)
-    cap = LABEL_CHROMA * min(chroma(warn), chroma(bad))
-    for key, g in (('L_CTX', 'ctx'), ('L_QUOTA', 'q5'), ('L_Q7', 'q7'), ('L_USD', 'usd')):
-        src = hue_src(style['groups'][g][0]) if style['label'] == 'pill' else rgb(t['q5' if g == 'q7' else g])
-        share = 35 if light else LABEL_MIX
-        lab_c = legible(tone(src, share), ref, MIN_CONTRAST)
-        while chroma(lab_c) > cap and share > 10:
-            share -= 5
-            lab_c = legible(tone(src, share), ref, MIN_CONTRAST)
-        put(key, lab_c)
-    put('T_WARN', warn)
-    put('T_BAD', bad)
-    put('T_MUTED', legible(rgb(t['muted']) if not light else mix(rgb(t['muted']), INK, 40), ref, MIN_CONTRAST))
-    put('T_DIM', legible(rgb(t['dim']), ref, DIM_CONTRAST))
-    kv = dict(x.split('=', 1) for x in lines)
-    lines += [f"T_MODEL={kv['T_NEU']}", f"T_TER={kv['T_SEC']}", f"T_CRIT={kv['T_BAD']}", 'W_ACC=1']
+    for k, c in style_tokens(bg, neu, t, name, style, pc):
+        put(k, [c] if isinstance(c, str) else c)
     write(out, lines)
 
 
