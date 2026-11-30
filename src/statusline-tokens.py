@@ -111,6 +111,11 @@ import zlib
 MAX_CHUNK = 32 * 1024 * 1024  # 每片解析字节数（每片之后落盘一次）
 TIME_BUDGET = 1.0             # 单次调用连读分片的时间预算（秒）
 PEND_KEEP = 4096              # 去重 pending 映射的 FIFO 上限（见约束 4；全部文件共用一个映射）
+# token 数上界：单个值 < 2**53（真实用量远低于此，也在 sqlite 64 位整数与浮点精确整数范围内）；
+# 累计量 < 2**100（单值上界 × 远超任何 transcript 的行数）。没有上界时一个 10^400 的合法 JSON 整数
+# 会让 fmt 的除法抛 OverflowError，而游标与状态已落盘、valid_state 又认它：该会话永久不出数
+TOK_MAX = 2 ** 53
+SUM_MAX = 2 ** 100
 FP_BYTES = 64                 # 尾部指纹字节数（约束 6）
 STATE_V = 9                   # 状态结构版本；不一致即重扫（v9：每文件消息数 last_id/msgs；v8：多文件、指纹、未入账集合）
 PROXY_DEDUP_WINDOW = 600      # 与 CC Switch SESSION_PROXY_DEDUP_WINDOW_SECONDS 一致
@@ -188,8 +193,19 @@ def tail_fp(path, off):
 
 
 def nonneg(v):
-    """transcript 里的 token 数：非负整数原样，其余（字符串、浮点、负数、缺失）按 0。"""
-    return v if type(v) is int and v >= 0 else 0
+    """transcript 里的 token 数：非负整数且小于 TOK_MAX 原样，其余（字符串、浮点、负数、
+    超界整数、缺失）按 0。"""
+    return v if type(v) is int and 0 <= v < TOK_MAX else 0
+
+
+def utf8_ok(s):
+    """能编码成 UTF-8（JSON 的 "\\ud800" 孤立代理项不能）。sqlite 绑定遇到这种字符串会抛
+    UnicodeEncodeError，整轮账本读取失败，且这条消息永远留在未入账集合里、每轮复发。"""
+    try:
+        s.encode('utf-8')
+        return True
+    except UnicodeEncodeError:
+        return False
 
 
 def parse_ts(s):
@@ -245,13 +261,13 @@ def scan_chunk(path, fs, st, pend, main, track_unl):
                     nonneg(u.get('cache_creation_input_tokens')), nonneg(u.get('cache_read_input_tokens')))
             stop = msg.get('stop_reason') is not None
             mid = msg.get('id')
-            mid = mid if isinstance(mid, str) else None
+            mid = mid if isinstance(mid, str) and utf8_ok(mid) else None
             row = None
             if track_unl and mid and any(vals):    # 中转站：未入账集合的一行（零用量的合成消息不记）
                 cc = u.get('cache_creation')
                 cw1 = nonneg(cc.get('ephemeral_1h_input_tokens')) if isinstance(cc, dict) else 0
                 model = msg.get('model')
-                row = [model if isinstance(model, str) else '', vals[0], vals[1], vals[3], vals[2],
+                row = [model if isinstance(model, str) and utf8_ok(model) else '', vals[0], vals[1], vals[3], vals[2],
                        cw1, parse_ts(obj.get('timestamp') or '') or time.time(), 0]
         except Exception:
             continue
@@ -397,7 +413,7 @@ def _limit_usd(v):
         return None
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):   # 401 位整数：float() 抛 OverflowError
         return None
     return f if math.isfinite(f) and f > 0 else None
 
@@ -691,7 +707,7 @@ def valid_state(d):
         return False
     if d.get('ledger_db') is not None and not isinstance(d.get('ledger_db'), str):
         return False
-    if not all(nn_int(d.get(k, 0)) for k in KEYS) or not nn_int(d.get('comp', 0)):
+    if not all(nn_int(d.get(k, 0)) and d.get(k, 0) < SUM_MAX for k in KEYS) or not nn_int(d.get('comp', 0)):
         return False
     files = d.get('files', {})
     if not isinstance(files, dict):
@@ -709,7 +725,7 @@ def valid_state(d):
         if not (isinstance(e, list) and len(e) == 2 and isinstance(e[0], str)
                 and isinstance(e[1], list) and len(e[1]) == 2
                 and isinstance(e[1][0], list) and len(e[1][0]) == len(KEYS)
-                and all(nn_int(x) for x in e[1][0])):
+                and all(nn_int(x) and x < TOK_MAX for x in e[1][0])):
             return False
     trk = d.get('trk', {})
     if not isinstance(trk, dict):
@@ -721,10 +737,10 @@ def valid_state(d):
     unl = d.get('unl', {})
     if not isinstance(unl, dict):
         return False
-    for row in unl.values():                   # 按位置存 8 列，见 U_*
-        if not (isinstance(row, list) and len(row) == 8
-                and isinstance(row[U_MODEL], str)
-                and all(nn_int(row[i]) for i in range(U_IN, U_CW1 + 1))
+    for mid, row in unl.items():               # 按位置存 8 列，见 U_*
+        if not (utf8_ok(mid) and isinstance(row, list) and len(row) == 8
+                and isinstance(row[U_MODEL], str) and utf8_ok(row[U_MODEL])
+                and all(nn_int(row[i]) and row[i] < TOK_MAX for i in range(U_IN, U_CW1 + 1))
                 and num(row[U_TS])
                 and isinstance(row[U_DIRECT], (int, bool))):
             return False

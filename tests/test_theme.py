@@ -8,6 +8,7 @@ import atexit
 import math
 import os
 import plistlib
+import random
 import re
 import shutil
 import subprocess
@@ -210,6 +211,99 @@ class ContrastMatrix(unittest.TestCase):
         a, _ = palette(home, 'tokyo-glass')
         b, _ = palette(home, 'tokyo-glass')
         self.assertEqual(a, b)
+
+
+class BackgroundScan(unittest.TestCase):
+    """tokyo-glass 的胶囊明度 = 背景 L* ± 5–10。背景 L* 约 40–62 时这段会跨进「白字与墨字
+    都达不到 4.5」的死区，旧实现最后只能退回端点（#878787 上 L_CTX on P_MODEL 只有 3.56）。
+    这里逐档扫灰度与固定种子的彩色，断言不达标时会换到远离死区的一侧，而不是静默退化。"""
+
+    theme_bg = rgb(theme.THEMES['tokyonight']['bg'])
+
+    def bad_for(self, bg):
+        """按 test_every_text_readable_on_every_pill 的判据返回不达标项（直接调模块，不起进程）。"""
+        out = []
+        theme.glass_tokens([bg, self.theme_bg], lambda k, c: out.append((k, c)))
+        pills = {k: c for k, c in out if k.startswith('P_')}
+        bad = []
+        for k, c in out:
+            if k[:2] not in ('T_', 'L_'):
+                continue
+            floor = MIN_DIM if k == 'T_DIM' else MIN_TEXT
+            pk = min(pills, key=lambda p: theme.contrast(c, pills[p]))
+            worst = theme.contrast(c, pills[pk])
+            if worst < floor:
+                bad.append(f'{k} on {pk} = {worst:.2f} < {floor}')
+        # 浅色终端上胶囊只对实际背景验收（主题标准背景是深色，不参与），与现有用例同口径
+        bgs = [bg] if theme.is_light(bg) else [bg, self.theme_bg]
+        de = min(math.dist(theme.lab(p), theme.lab(b)) for p in pills.values() for b in bgs)
+        if de < theme.TG_MIN_DE:
+            bad.append(f'胶囊 ΔE {de:.2f} < {theme.TG_MIN_DE}')
+        return bad
+
+    def test_every_gray_background(self):
+        bad = []
+        for g in range(256):
+            # 终端前景按「深底浅字 / 浅底深字」配对；tokyo-glass 的文字极性由胶囊明暗定，不读它
+            bad += [f'gray {g}: {x}' for x in self.bad_for([g, g, g])]
+        self.assertFalse(bad, f'{len(bad)} 处不达标：\n' + '\n'.join(bad[:10]))
+
+    def test_random_colored_backgrounds(self):
+        rnd = random.Random(20261130)          # 固定种子：失败可复现
+        bad = []
+        for _ in range(80):
+            bg = [rnd.randrange(256) for _ in range(3)]
+            bad += [f'{bg}: {x}' for x in self.bad_for(bg)]
+        self.assertFalse(bad, f'{len(bad)} 处不达标：\n' + '\n'.join(bad[:10]))
+
+
+class OtherStylesGrayScan(unittest.TestCase):
+    """其余风格没有 tokyo-glass 的死区，但阈值或提亮循环写错时中灰底同样会失守。
+    灰度步长 8 粗扫；直接调模块的 main()（用伪 iterm_profile），不为每组起子进程。"""
+
+    def test_gray_backgrounds_step_8(self):
+        ansi = [rgb(a) for a in theme.THEMES['tokyonight']['ansi']]
+        theme_bg = rgb(theme.THEMES['tokyonight']['bg'])
+        old_profile, old_argv = theme.iterm_profile, sys.argv
+        bad = []
+        try:
+            with tempfile.TemporaryDirectory(prefix='ccpills-scan-') as d:
+                for g in range(0, 256, 8):
+                    bg = [g, g, g]
+                    fg = theme.INK if theme.is_light(bg) else theme.WHITE
+                    for st in STYLES:
+                        if st == 'tokyo-glass':
+                            continue               # 上一条用例已逐档扫过
+                        out = os.path.join(d, f'{g}-{st}.cache')
+                        theme.iterm_profile = lambda bg=bg, fg=fg: (bg, ansi, fg)
+                        sys.argv = ['x', 'auto', out, '12', st, '4']
+                        try:
+                            theme.main()
+                        finally:
+                            theme.iterm_profile, sys.argv = old_profile, old_argv
+                        with open(out) as f:
+                            lines = f.read().splitlines()
+                        kv = {}
+                        for l in lines:
+                            k, _, v = l.partition('=')
+                            if TRIPLE.match(v.strip()):
+                                kv[k] = v.strip()
+                        pills = {k: level(v) for k, v in kv.items() if k.startswith('P_')}
+                        for k, v in kv.items():
+                            if k[:2] not in ('T_', 'L_'):
+                                continue
+                            floor = MIN_DIM if k == 'T_DIM' else MIN_TEXT
+                            worst = min(theme.contrast(level(v), p) for p in pills.values())
+                            if worst < floor:
+                                bad.append(f'gray {g} {st} {k} = {worst:.2f} < {floor}')
+                        if style_surface(st) != 'light':      # pastel 的 P_NEU 是模型组胶囊
+                            de = min(math.dist(theme.lab(level(kv['P_NEU'])), theme.lab(b))
+                                     for b in (bg, theme_bg))
+                            if de < MIN_PILL_DE:
+                                bad.append(f'gray {g} {st}: 基础胶囊 ΔE {de:.1f} < {MIN_PILL_DE}')
+        finally:
+            theme.iterm_profile, sys.argv = old_profile, old_argv
+        self.assertFalse(bad, f'{len(bad)} 处不达标：\n' + '\n'.join(bad[:10]))
 
 
 class AutoDetect(unittest.TestCase):

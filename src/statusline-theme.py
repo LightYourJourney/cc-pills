@@ -253,8 +253,10 @@ TG_C1, TG_C2, TG_C3 = 7.0, 5.5, 4.5
 TG_CM = 5.5          # 模型名：一级信息，但用色相而非亮度突出
 
 
-def glass_tokens(bgs, put):
-    """bgs = 可能的终端背景（profile 背景、主题标准背景；iTerm 透明度会把前者提亮成后者）。"""
+def _glass(bgs, put, flip=1, extra=0):
+    """bgs = 可能的终端背景（profile 背景、主题标准背景；iTerm 透明度会把前者提亮成后者）。
+    flip = -1 把胶囊放到背景的另一侧、extra 让胶囊再远离背景几档明度：只由 glass_tokens 在
+    默认放法过不了对比度下限时才用，默认参数的输出与引入它们之前逐字节相同。"""
     # 浅色终端背景：胶囊改往暗处偏、文字对最暗的胶囊校正（此前一律往亮处偏，白底上
     # 胶囊全被截成 #ffffff、与背景 ΔE 为 0——对比度矩阵测试发现）
     # 深浅只看 profile 背景（bgs[0]）：内置五套主题的标准背景全是深色，浅色终端下它不代表
@@ -264,9 +266,10 @@ def glass_tokens(bgs, put):
         bgs = bgs[:1]
     ref_bg = (min if lt else max)(bgs, key=lum)    # 暗底以更亮的为基准，胶囊不至于融进实际背景
     Lb = lab(ref_bg)[0]
-    sign = -1 if lt else 1
+    sign = (-1 if lt else 1) * flip
     pills = {}
     for g, (dl, c, h) in TG_PILLS.items():
+        dl += extra
         p = lch(Lb + sign * dl, c, rgb(TG[h]))
         while min(math.dist(lab(p), lab(b)) for b in bgs) < TG_MIN_DE and dl < 20:
             dl += 1
@@ -311,6 +314,28 @@ def glass_tokens(bgs, put):
     put('T_MUTED', legible(rgb(TG['slate']), ref, TG_C3))
     put('T_DIM', legible(rgb(TG['slate']), ref, DIM_CONTRAST))
     return ['W_ACC=22']
+
+
+def glass_tokens(bgs, put):
+    """生成 tokyo-glass 色板；先按默认放法，过不了文字对比度下限才换放法。
+    胶囊明度 = 背景 L* ± 5–10：背景 L* 约 40–62 时这段会跨进 L* 50–52 的死区——白字与墨字
+    都够不到 4.5，任何单一文字色都无解（旧实现只能退到端点，最差 3.56）。此时把胶囊换到
+    背景的另一侧（远离 50 的一边），仍不行再逐档拉远；每一档只试两侧，共 12 档，必然终止。
+    已达标的背景第一个候选就通过，输出与此前逐字节相同。"""
+    best = None
+    for extra, flip in ((e, f) for e in range(12) for f in (1, -1)):
+        out = []
+        tail = _glass(bgs, lambda k, c: out.append((k, c)), flip, extra)
+        pills = [c for k, c in out if k.startswith('P_')]
+        worst = min(contrast(c, p) - (DIM_CONTRAST if k == 'T_DIM' else MIN_CONTRAST)
+                    for k, c in out if k[:2] in ('T_', 'L_') for p in pills)
+        if best is None or worst > best[0]:
+            best = (worst, out, tail)
+        if worst >= 0:
+            break
+    for k, c in best[1]:
+        put(k, c)
+    return best[2]
 
 
 def main():

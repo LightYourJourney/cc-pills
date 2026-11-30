@@ -100,6 +100,31 @@ class Counting(Base):
             self.assertTrue(out, '一行形状不对就让整个会话不出数')
         self.assertEqual([out[IDX['in']], out[IDX['out']]], ['23', '44'])   # 3 + 20；形状不对的值按 0
 
+    def test_huge_token_integer_counts_as_zero(self):
+        """合法 JSON 的超大整数（1 后面 400 个 0）按 0：没有上界时累计量变成 10^400，
+        fmt 的除法抛 OverflowError，而游标与状态已落盘，该会话以后永久不出数。"""
+        tp = self.write('huge.jsonl', [line('mhuge', 10 ** 400, 0, 'end_turn'),
+                                       line('m2', 20, 40, 'end_turn')])
+        for _ in range(2):                    # 第二次走已落盘的状态
+            out = self.fields(self.run_tok(tp, 'huge').stdout)
+            self.assertTrue(out, '超大整数让整个会话不出数')
+            self.assertEqual([out[IDX['in']], out[IDX['out']]], ['20', '40'], '超大整数应按 0 计')
+
+    def test_poisoned_state_with_huge_totals_triggers_rescan(self):
+        """磁盘上已落盘的毒状态（累计量 10^400）必须被 valid_state 判无效、整体重扫；
+        认了它则每轮都在 fmt 里抛 OverflowError，追加正常行也不会再出数。"""
+        tp = self.write('poison.jsonl', [line('a', 10, 5, 'end_turn'), line('b', 20, 7, 'end_turn')])
+        self.assertEqual(self.fields(self.run_tok(tp, 'pz').stdout)[IDX['in']], '30')
+        p = os.path.join(self.d, 'claude-statusline-pz.json')
+        with open(p) as f:
+            st = json.load(f)
+        st['in'] = 10 ** 400
+        with open(p, 'w') as f:
+            json.dump(st, f)
+        out = self.fields(self.run_tok(tp, 'pz').stdout)
+        self.assertTrue(out, '毒状态让会话永久不出数')
+        self.assertEqual([out[IDX['in']], out[IDX['out']]], ['30', '12'], '毒状态没有被判无效重扫')
+
     def test_unforeseen_extraction_error_drops_only_that_line(self):
         """字段守卫之外的意外（将来新加字段漏了守卫）只丢那一行：不能让异常逃出 scan_chunk，
         也不能留下改了一半的状态。用会抛异常的 nonneg / parse_ts 模拟漏掉的守卫。"""
@@ -275,6 +300,31 @@ class Counting(Base):
             out = self.fields(self.run_tok(tp, sid).stdout)
             self.assertEqual(out[IDX['in']], '30', f'{k}={v!r} 应触发整份重扫')
 
+    def test_valid_state_rejects_unbounded_token_values(self):
+        """累计量与 pend / unl 里的 token 列都要有上界：只拦累计量时，磁盘上一份带 10^400
+        的状态仍会被认下，下一轮在 fmt 或 sqlite 绑定处抛异常，同样永久不出数。"""
+        base = json.loads(json.dumps(self.t.EMPTY))
+        self.assertTrue(self.t.valid_state(base), '前提：空白状态是合法的')
+        huge = 10 ** 400
+        patches = [('累计量', {'in': huge}),
+                   ('pend', {'pend': [['m', [[huge, 0, 0, 0], True]]]}),
+                   ('unl', {'unl': {'m': ['claude-opus-5-5', huge, 0, 0, 0, 0, 0.0, 0]}})]
+        for why, patch in patches:
+            st = json.loads(json.dumps(base))
+            st.update(patch)
+            self.assertFalse(self.t.valid_state(st), f'{why} 的超大 token 值没有被判无效')
+
+    def test_valid_state_rejects_surrogate_unl_keys_and_models(self):
+        """旧版可能把孤立代理项写进 unl。状态里遇到它要整份丢弃重扫：认下来后查账时绑定
+        sqlite 会抛 UnicodeEncodeError，每轮都从同一个毒状态失败。"""
+        good = ['claude-opus-5-5', 0, 0, 0, 0, 0, 0.0, 0]
+        base = json.loads(json.dumps(self.t.EMPTY))
+        for why, unl in (('message id', {'m\ud800': good}),
+                         ('model', {'m': ['model\ud800'] + good[1:]})):
+            st = json.loads(json.dumps(base))
+            st['unl'] = unl
+            self.assertFalse(self.t.valid_state(st), f'unl 的{why}含孤立代理项，却没被判无效')
+
     def test_time_budget_shared_across_files(self):
         tp = self.write('e.jsonl', [line('m1', 1, 1, 'end_turn')])
         for i in range(6):
@@ -348,6 +398,47 @@ class Incremental(Base):
         with open(tp, 'a') as f:
             f.write(line('a', 10, 300, 'end_turn') + '\n')
         self.assertEqual(self.io(tp, 'i3'), ['10', '300', '1'])
+
+    def test_pend_eviction_keeps_newest_ids(self):
+        """去重表满后淘汰最旧（FIFO）：改成 LIFO 会淘汰刚插入的最新 id，新消息的重复行
+        找不到旧贡献，整份再计一次（这里输出会从 108 变成 110）。"""
+        old_keep, old_argv = self.t.PEND_KEEP, sys.argv
+        self.t.PEND_KEEP = 8
+        try:
+            # 8 条不同 id 之后第 9 条把表撑过上限，再补一条同 id、output 更大的修正行
+            rows = [line(f'm{i}', 10, 1, 'end_turn') for i in range(8)]
+            rows += [line('m8', 10, 2, 'end_turn'), line('m8', 10, 100, 'end_turn')]
+            tp = self.write('pend.jsonl', rows)
+            sys.argv = ['x', tp, 'pend']
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.t.main()
+            out = self.fields(buf.getvalue())
+            self.assertEqual(out[IDX['out']], '108', '最近的 id 被提前淘汰，重复行被重复计入')
+            self.assertEqual(out[IDX['msgs']], '9')
+        finally:
+            self.t.PEND_KEEP, sys.argv = old_keep, old_argv
+
+    def test_invalid_unl_rows_trigger_rescan(self):
+        """状态里 unl 行（按位置存的 8 列）形状不对要整份重扫：model 是数字、token 列是
+        字符串、时间戳是字符串都算坏形状。认下来后中转站尾部会拿它们算钱（或直接抛异常）。"""
+        tp = self.write('unlbad.jsonl', [line('a', 10, 5, 'end_turn'), line('b', 20, 7, 'end_turn')])
+        self.assertEqual(self.fields(self.run_tok(tp, 'u0').stdout)[IDX['in']], '30')
+        p = os.path.join(self.d, 'claude-statusline-u0.json')
+        good = ['claude-opus-5-5', 1, 1, 0, 0, 0, 0, 0]
+        cases = [('model 是数字', [123] + good[1:]),
+                 ('token 列是字符串', good[:1] + ['1'] + good[2:]),
+                 ('时间戳是字符串', good[:6] + ['2026-10-28T06:00:00Z'] + good[7:])]
+        for why, row in cases:
+            with open(p) as f:
+                st = json.load(f)
+            st['unl'] = {'m': row}
+            st['in'] = 999999                 # 接受坏状态时不重扫，就会输出这个值
+            with open(p, 'w') as f:
+                json.dump(st, f)
+            out = self.fields(self.run_tok(tp, 'u0').stdout)
+            self.assertTrue(out, f'{why}：坏状态让会话不出数')
+            self.assertEqual([out[IDX['in']], out[IDX['out']]], ['30', '12'], f'{why}：unl 行没有被判无效')
 
     def test_in_place_rewrite_triggers_rescan(self):
         """文件没变短但内容被原地改写（尾部指纹不符）：整体重扫，而不是从旧游标接着读。"""
@@ -628,6 +719,82 @@ class Relay(Base):
         self.assertEqual([out[IDX['in']], out[IDX['out']]], ['50', '5'])
         self.assertNotEqual(out[IDX['rcost']], '-')
 
+    def test_huge_token_in_relay_mode_keeps_ledger_fields(self):
+        """2**63 超过 sqlite 绑定上限：nonneg 的上界把它按 0 处理后，账本字段照常输出。
+        没有上界时这条消息进未入账集合，去重查询绑定 2**63 抛 OverflowError，整轮账本被吞。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        tp = self.write('rh.jsonl', [line('mhuge', 2 ** 63, 1, 'end_turn', ts=iso_utc(now - 60))])
+        r = self.run_tok(tp, 'rh', f'relay={db}')
+        out = self.fields(r.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(out, '超大 token 让中转站模式整轮无输出')
+        self.assertNotEqual(out[IDX['rcost']], '-', 'sqlite 绑定溢出吞掉了账本')
+
+    def test_lone_surrogate_message_id_does_not_break_ledger(self):
+        """JSON 里的 "\\ud800" 不能编码成 UTF-8，绑定 sqlite 会抛 UnicodeEncodeError；
+        这种 id 按「没有 id」处理，消息仍计入统计、账本照常读。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        tp = self.write('rs.jsonl', [line('\ud800', 1000, 100, 'end_turn', ts=iso_utc(now - 60))])
+        r = self.run_tok(tp, 'rs', f'relay={db}')
+        out = self.fields(r.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.assertNotEqual(out[IDX['rcost']], '-', '孤立代理项的 message id 让整轮账本失败')
+        self.assertEqual(out[IDX['in']], '1k')
+
+    def test_lone_surrogate_model_does_not_break_ledger(self):
+        """model 是孤立代理项时按空 model 处理（与「非字符串 id 按没有」同口径）：
+        它会进查价 SQL，绑定时抛 UnicodeEncodeError，整轮账本字段消失且每轮复发。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        o = json.loads(line('m1', 1000, 100, 'end_turn', ts=iso_utc(now - 60)))
+        o['message']['model'] = '\ud800'
+        tp = self.write('rsm.jsonl', [json.dumps(o)])
+        r = self.run_tok(tp, 'rsm', f'relay={db}')
+        out = self.fields(r.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.assertNotEqual(out[IDX['rcost']], '-', '孤立代理项的 model 让整轮账本失败')
+        self.assertEqual(out[IDX['runpriced']], '1', '空 model 查不到价格，应计 1 条未计价')
+
+    def test_non_2xx_proxy_row_does_not_settle_a_message(self):
+        """代理行去重必须限定 2xx：CC Switch 只把成功的代理请求与消息对上。去掉状态条件后，
+        一条 500 的同 token 行会把消息当成已入账移出尾部，会话费用凭空少一截。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        c = sqlite3.connect(db)
+        c.execute("insert into proxy_request_logs values('p500', 'r1', 'B', 'claude', 'proxy', 500, ?, "
+                  "1000, 100, 0, 0, '0')", (now - 60,))
+        c.commit()
+        c.close()
+        tp = self.write('r5.jsonl', [line('m1', 1000, 100, 'end_turn', ts=iso_utc(now - 60))])
+        out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
+        self.assertAlmostEqual(float(out[IDX['rcost']]), 30 + (1000 * 5 + 100 * 25) / 1e6, places=6,
+                               msg='非 2xx 的代理行把消息顶替成了已入账')
+        self.assertIn('m1', self.state('r1')['unl'])
+
+    def test_find_pricing_rejects_nonfinite_and_negative_prices(self):
+        """价格表里的 inf / 负价不能当成报价：inf 会把会话费用变成 inf，负价会凭空减少。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        c = sqlite3.connect(db)
+        c.execute("insert into model_pricing values('bad-inf', 5, 25, 0.5, ?)", (float('inf'),))
+        c.execute("insert into model_pricing values('bad-neg', -1, 25, 0.5, 6.25)")
+        c.commit()
+        c.close()
+        conn = sqlite3.connect(db)
+        try:
+            self.assertIsNone(self.t.find_pricing(conn, 'bad-inf', {}), 'inf 价格被当成有效报价')
+            self.assertIsNone(self.t.find_pricing(conn, 'bad-neg', {}), '负价被当成有效报价')
+        finally:
+            conn.close()
+
+    def test_finite_filters_nonfinite_ledger_sums(self):
+        """账本求和结果非有限（数据库里存了 inf）时按 0：直接输出 inf 会让费用段溢出。"""
+        self.assertEqual(self.t._finite(float('inf')), 0.0)
+        self.assertEqual(self.t._finite(float('nan')), 0.0)
+        self.assertAlmostEqual(self.t._finite('2.5'), 2.5)
+
     def test_unreadable_db_hides_rate_instead_of_freezing_it(self):
         """库读不了时追踪器停在上一次账本读数：不能把那个旧速率当现值输出（bash 侧每轮都
         刷新 .ts，陈旧判据拦不住它）。"""
@@ -856,6 +1023,39 @@ class DailyLimit(Base):
         out2 = self.fields(self.run_tok(tp2, 'l2', f'relay={db2}').stdout)
         self.assertEqual(out2[IDX['rtoday']], '42.0000')
         self.assertEqual(out2[IDX['rlimit']], '-')
+
+    def test_provider_today_ignores_other_app_types(self):
+        """provider 主键是 (id, app_type)：codex 与 claude 可能共用 id。明细与 rollup 两条查询
+        少了 app_type = 'claude'，codex 的今日用量会混进日限额的分子（这里 7 会变成 147）。"""
+        now = int(time.time())
+        db = self.provider_db(now, rollup=2.0)      # 当前供应商 B：claude 明细 5 + claude rollup 2
+        c = sqlite3.connect(db)
+        c.execute("insert into proxy_request_logs values('x1','codex','B','codex','proxy',200,?,0,0,0,0,'40')",
+                  (now,))
+        c.execute("insert into usage_daily_rollups values(?, 'codex', 'B', '100')",
+                  (time.strftime('%Y-%m-%d', time.localtime(now)),))
+        c.commit()
+        c.close()
+        tp = self.write('lim_app.jsonl', [])
+        out = self.fields(self.run_tok(tp, 'lapp', f'relay={db}').stdout)
+        self.assertEqual(out[IDX['rtoday']], '7.0000', '其它 app_type 的用量混进了日限额分子')
+
+    def test_huge_daily_limit_is_treated_as_unset(self):
+        """limitDailyUsd 是 401 位整数：float() 抛 OverflowError（不只 TypeError/ValueError），
+        按「没有限额」处理。漏掉时整轮账本与 --provider-state 探针都无输出。"""
+        now = int(time.time())
+        huge = json.dumps({'limitDailyUsd': 10 ** 400})
+        db = self.provider_db(now, b_meta=huge)
+        tp = self.write('rl.jsonl', [])
+        r = self.run_tok(tp, 'rl', f'relay={db}')
+        out = self.fields(r.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.assertNotEqual(out[IDX['rcost']], '-', '超大日限额让整轮账本失败')
+        self.assertEqual(out[IDX['rlimit']], '-')
+        self.assertEqual([out[IDX['dlv']], out[IDX['dout']]], ['-', '-'])
+        probe = self.probe(db).rstrip('\n')
+        self.assertTrue(probe, '超大日限额让 --provider-state 探针无输出')
+        self.assertTrue(probe.endswith('\tbad'), probe)
 
     def test_limit_meta_wins_over_legacy_column(self):
         now = int(time.time())
