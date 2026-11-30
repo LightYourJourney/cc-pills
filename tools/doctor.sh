@@ -19,10 +19,8 @@
 #   且只在中转站模式下打开。WAL 模式的库即使只读打开，SQLite 也可能在库旁建 -wal / -shm
 #   旁文件——生产脚本是同样的访问方式，诊断不额外写库内容。
 # - 不打印环境变量全集；中转站备注里的 ANTHROPIC_BASE_URL 只给 host（连 user:pass@ 一并去掉）；
-#   settings 里的命令行经 scrub()（tools/lib/scrub.sh，与安装器共用）抹掉凭据后显示：令牌前缀
-#   （sk-… / ghp_… / xoxb-… / glpat-… / npm_… / AKIA…）、名字以 KEY / TOKEN / PASSWORD / PASSWD /
-#   SECRET 结尾的变量与 PAT / AUTH / BEARER、--token / --client-secret 这类参数、JSON 片段里的
-#   apiKey / token、URL 凭据与 query 参数、API-key 与 Authorization 请求头、Bearer …。
+#   settings 里的命令行经 scrub()（tools/lib/scrub.sh，与安装器共用）抹掉凭据后显示，认的形态与
+#   值的边界见该文件头部。
 # - 正常渲染路径不调用本脚本（statusline-command.sh 与 subagent-statusline.sh 都不引用它，
 #   由 tests/test_doctor.py 的契约测试守护）。
 #
@@ -122,12 +120,15 @@ done
 # 且不读 stdin、不写缓存、不派生后台刷新。空 stdin 与 CLAUDE_SL_NO_REFRESH=1 是兜底：
 # 万一自述分支失灵、落进普通渲染，也不读终端、不派生刷新。
 load_facts() {  # load_facts <脚本> <变量前缀>：首行必须是 cc-pills-facts=<FACTS_V>，否则返回 1
-  local k v first=1
+  local k v first=1 line
   [ -f "$1" ] || return 1
   # 只读承诺：不认识 --facts 的旧副本会把它当普通参数照常跑一遍（建缓存目录、写面板状态），
   # 所以源码里没有自述标记就不执行它。
   case "$(<"$1")" in *cc-pills-facts=*) ;; *) return 1 ;; esac
-  while IFS='=' read -r k v; do
+  while IFS= read -r line; do
+    # 不能用 IFS='=' read -r k v：值末尾的 = 会被当成空字段吃掉（CLAUDE_SL_TMP=…/slt= 被截断，
+    # doctor 接着按不存在的路径误报 缓存/权限 WARN 与 缓存/后台刷新 FAIL）。
+    k=${line%%=*}; v=${line#*=}
     if [ "$first" = 1 ]; then
       first=0
       [ "$k=$v" = "cc-pills-facts=$FACTS_V" ] || return 1

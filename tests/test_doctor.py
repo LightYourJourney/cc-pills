@@ -219,8 +219,8 @@ class DoctorSandbox:
         b = os.path.join(self.d, 'bin')
         os.makedirs(b, exist_ok=True)
         for n in ('bash', 'sh', 'python3', 'git', 'uname', 'sw_vers', 'stat', 'mktemp',
-                  'rm', 'mv', 'mkdir', 'rmdir', 'chmod', 'cmp', 'sed', 'grep', 'tr', 'cut', 'head',
-                  'tail', 'sort', 'date', 'id', 'basename', 'dirname', 'cat', 'find',
+                  'rm', 'mv', 'mkdir', 'rmdir', 'chmod', 'cmp', 'cp', 'sed', 'grep', 'tr', 'cut',
+                  'head', 'tail', 'sort', 'date', 'id', 'basename', 'dirname', 'cat', 'find',
                   'readlink', 'sleep', 'awk', 'env', 'wc', 'printf', 'test'):
             p = shutil.which(n)
             if p and not os.path.exists(os.path.join(b, n)):
@@ -319,7 +319,8 @@ class Doctor(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
 
     def test_old_jq_fails_install_and_diagnosis(self):
-        self.sb.healthy()
+        """jq 版本不够时安装器必须整体拒绝，一个副本都不装（假 PATH 里补上 cp 等安装需要的
+        命令，只让 jq 的版本不合格；否则是 cp 缺失让安装失败，删掉 miss=1 也测不出来）。"""
         b = self.sb.minimal_path()
         jq = shutil.which('jq')
         self.sb.fake(b, 'jq', f'#!/bin/sh\nif [ "$1" = --version ]; then echo jq-1.5; else exec "{jq}" "$@"; fi\n')
@@ -327,6 +328,7 @@ class Doctor(unittest.TestCase):
         r = subprocess.run([BASE_BASH, INSTALL], env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('需要 jq ≥ 1.6', r.stderr)
+        self.assertEqual(os.listdir(self.sb.dest), [], 'jq 版本不够时不应安装任何副本')
         r = self.sb.run(env=env)
         self.assertEqual(self.sb.status(r, '环境/jq'), 'FAIL')
 
@@ -445,6 +447,32 @@ class Doctor(unittest.TestCase):
         """只有文件名、路径不明：install.sh --check 也不认，两边判断必须一致。"""
         self.sb.install(subagent=False, settings=False)
         self.assertEqual(self._points_to_verdict('statusline-command.sh'), 'FAIL')
+
+    def test_symlinked_config_dir_pointing_to_real_path_passes(self):
+        """~/.claude → dotfiles/claude、settings 写的是解析后的真实路径：命令执行的是同一份
+        已安装副本，不能因为路径前缀不同判成「路径不明」报 FAIL。"""
+        real = os.path.join(self.sb.d, 'dotfiles', 'claude')
+        os.makedirs(real)
+        os.rmdir(self.sb.dest)                  # setUp 建的空目录，换成指向真实目录的符号链接
+        os.symlink(real, self.sb.dest)
+        self.sb.install(subagent=False, settings=False)
+        self.sb.write_settings({'statusLine': {'type': 'command',
+                                               'command': f'bash {real}/statusline-command.sh'}})
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '安装/statusLine'), 'PASS', r.stdout)
+        self.assertNotEqual(r.returncode, 1, r.stdout)
+
+    def test_home_with_trailing_slash_is_not_misreported(self):
+        """HOME 带尾斜杠时 ~/.claude/… 与 $HOME/.claude/… 仍是已安装副本：目录一侧必须与
+        HOME 拼接走同一种归一化，否则两者都退回 rc=2、doctor 报 FAIL。"""
+        self.sb.install(subagent=False, settings=False)
+        home = self.sb.home + '/'
+        for cmd in ('bash ~/.claude/statusline-command.sh',
+                    'bash $HOME/.claude/statusline-command.sh'):
+            self.sb.write_settings({'statusLine': {'type': 'command', 'command': cmd}})
+            r = subprocess.run([BASE_BASH, DOCTOR], capture_output=True, text=True,
+                               env=dict(self.sb.env, HOME=home), timeout=60)
+            self.assertEqual(self.sb.status(r, '安装/statusLine'), 'PASS', f'{cmd}\n{r.stdout}')
 
     def test_subagent_key_missing_warns_when_installed(self):
         self.sb.install(subagent=True, settings=False)
@@ -634,6 +662,39 @@ class Doctor(unittest.TestCase):
         r = self.sb.run(env={'CLAUDE_SL_TMP': os.path.join(self.sb.d, 'missing-slt')})
         self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL')
         self.assertIn('CLAUDE_SL_TMP', self.sb.detail(r, '缓存/根'))
+
+    def test_sl_tmp_value_ending_with_equals_is_not_truncated(self):
+        """--facts 的「键=值」行里值以 = 结尾（显式 CLAUDE_SL_TMP=…/slt=）时不能被 read
+        吃掉一个 =：截断后的路径不存在，会误报 缓存/权限 WARN 与 缓存/后台刷新 FAIL。"""
+        self.sb.install()
+        cache = os.path.join(self.sb.d, 'slt=')
+        os.makedirs(cache)
+        os.chmod(cache, 0o700)
+        r = self.sb.run(env={'CLAUDE_SL_TMP': cache})
+        self.assertEqual(self.sb.status(r, '缓存/根'), 'PASS', r.stdout)
+        self.assertIn(cache, self.sb.detail(r, '缓存/根'))
+        self.assertEqual(self.sb.status(r, '缓存/权限'), 'PASS', r.stdout)
+        self.assertEqual(self.sb.status(r, '缓存/后台刷新'), 'PASS', r.stdout)
+
+    def test_fifo_session_state_does_not_hang(self):
+        """陈旧 token 缓存的会话状态是 FIFO 时，jq 一打开就会阻塞到有写端——诊断会永久挂住。
+        必须先按普通文件判掉；这个用例的短 timeout 就是「挂住即失败」。"""
+        env = self.sb.healthy(tok_age=TOK_STALE + 60)
+        os.mkfifo(os.path.join(self.sb.cache, 'claude-statusline-doctor.json'))
+        r = subprocess.run([BASE_BASH, DOCTOR], capture_output=True, text=True,
+                           env=dict(self.sb.env, **env), timeout=20)
+        self.assertIn('汇总', r.stdout, '诊断没有跑完')
+        self.assertEqual(self.sb.status(r, '缓存/token'), 'WARN', r.stdout)
+
+    def test_fifo_theme_backoff_does_not_hang(self):
+        """色板退避文件是 FIFO 时，read 一打开就会阻塞——必须先按普通文件判掉，
+        非普通文件按「刚刚」处理。短 timeout 就是「挂住即失败」。"""
+        self.sb.healthy()
+        os.mkfifo(os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache.fail'))
+        r = subprocess.run([BASE_BASH, DOCTOR], capture_output=True, text=True,
+                           env=self.sb.env, timeout=20)
+        self.assertIn('汇总', r.stdout, '诊断没有跑完')
+        self.assertEqual(self.sb.status(r, '缓存/退避'), 'WARN', r.stdout)
 
     def test_loose_cache_dir_mode_warns(self):
         self.sb.healthy()
@@ -1464,6 +1525,13 @@ class Doctor(unittest.TestCase):
                                    '"client_secret" : "***"', '"path":"/keep/me"'),
                           absent=('abc123', '"x"'))
 
+    def test_scrub_json_with_escaped_quotes(self):
+        """shell 双引号里转义过的 JSON（\\"api_key\\": \\"值\\"）也要抹值：键名与值的引号两侧
+        允许可选的 \\，结构与转义原样保留，否则命令里的密钥会原样显示。"""
+        text = 'echo "{\\"api_key\\": \\"abc123secret\\"}"'
+        out = self.assert_scrub(text, present=('api_key',), absent=('abc123secret',))
+        self.assertIn(r'\"api_key\": \"***\"', out, out)
+
     def test_no_network(self):
         self.sb.install()
         marker = os.path.join(self.sb.d, 'curl-was-called')
@@ -1689,6 +1757,20 @@ class Doctor(unittest.TestCase):
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/锁'), 'FAIL')
 
+    def test_lock_owner_symlink_to_regular_file_fails(self):
+        """owner 是指向普通文件的符号链接同样不是合法锁：渲染侧回收时不跟随、也删不干净；
+        只看 -f（会跟随链接）会误报 PASS。"""
+        self.sb.healthy()
+        d = os.path.join(self.sb.cache, 'claude-sl-lock-live')
+        os.makedirs(d)
+        real = os.path.join(self.sb.d, 'owner-real')
+        with open(real, 'w') as f:
+            f.write('12345.1\n')
+        os.symlink(real, os.path.join(d, 'owner'))
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '缓存/锁'), 'FAIL', r.stdout)
+        self.assertIn('非空', self.sb.detail(r, '缓存/锁'))
+
     def test_future_timestamps_match_renderer_staleness(self):
         """时钟回拨产生的未来时间戳：渲染侧 not_future 按 0（陈旧）处理并隐藏派生项与服务状态，
         doctor 也必须报 WARN，不能报 PASS 或打印负秒数。"""
@@ -1829,7 +1911,9 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '缓存/git'), 'WARN')
         repo = os.path.join(self.sb.d, 'gitrepo')         # 自建仓库：源码树本身不一定是 git 检出（zip / tarball）
         os.makedirs(repo)
-        subprocess.run(['git', 'init', '-q', '.'], cwd=repo, check=True, timeout=60)
+        # 不读用户的全局 / 系统 git 配置（与 _util.Sandbox 同一隔离口径）
+        subprocess.run(['git', 'init', '-q', '.'], cwd=repo, check=True, timeout=60,
+                       env={**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'})
         self.assertEqual(self.sb.status(self.sb.run('--dir', repo), '缓存/git'), 'PASS')
 
     def test_render_path_never_calls_doctor(self):

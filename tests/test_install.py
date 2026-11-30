@@ -134,11 +134,47 @@ class Install(unittest.TestCase):
         r = self.run_sh('--check', settings=s, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    def points_to(self, cmd, dest):
+    def points_to(self, cmd, dest, env=None):
         r = subprocess.run(['bash', '-c', '. "$1"; points_to "$2" statusline-command.sh "$3"; echo $?',
                             '_', os.path.join(REPO, 'tools', 'lib', 'points_to.sh'), cmd, dest],
-                           capture_output=True, text=True, env=self.env, timeout=30)
+                           capture_output=True, text=True, env=env or self.env, timeout=30)
         return int(r.stdout)
+
+    def test_points_to_follows_symlinked_config_dir(self):
+        """~/.claude 是符号链接、settings 写的是解析后的真实路径：命令执行的就是已安装的那一份，
+        不能因为路径前缀对不上判成「路径不明」（doctor 会报 FAIL、--check rc=1）。"""
+        real = os.path.join(self.d, 'dotfiles', 'claude')
+        os.makedirs(real)
+        os.symlink(real, os.path.join(self.d, '.claude'))
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=os.path.join(self.d, '.claude'))
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        cmd = f'bash {real}/statusline-command.sh'
+        self.assertEqual(self.points_to(cmd, os.path.join(self.d, '.claude'), env=env), 0, cmd)
+        s = {'statusLine': {'type': 'command', 'command': cmd}}
+        r = self.run_sh('--check', settings=s, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_points_to_accepts_home_with_trailing_slash(self):
+        """HOME=$H/ 时 ~/.claude/… 与 $HOME/.claude/… 是同一个已安装副本：目录一侧归一化后
+        两侧才比得上，否则 11-30 之前的 rc=0 会退回 rc=2。"""
+        home = self.d + '/'
+        env = dict(self.env, HOME=home)
+        dest = home + '.claude'
+        for cmd in ('bash ~/.claude/statusline-command.sh',
+                    'bash $HOME/.claude/statusline-command.sh'):
+            self.assertEqual(self.points_to(cmd, dest, env=env), 0, cmd)
+
+    def test_single_quoted_variable_forms_are_not_pointing(self):
+        """单引号里的 $HOME / ~ 不会展开，命令跑的不是安装副本；引号里的字面绝对路径仍算。"""
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        for cmd in ("bash '$HOME/.claude/statusline-command.sh'",
+                    "bash '~/.claude/statusline-command.sh'"):
+            self.assertEqual(self.points_to(cmd, home_dest, env=env), 2, cmd)
+        self.assertEqual(self.points_to(f"bash '{home_dest}/statusline-command.sh'",
+                                        home_dest, env=env), 0)
 
     def test_home_shortcuts_must_name_the_installed_file(self):
         """$HOME/.claude/ 与 ~/.claude/ 后面必须紧跟脚本名：子目录里的同名脚本、前缀黏住的
@@ -282,6 +318,32 @@ class Install(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         with open(dst) as f:
             self.assertIn('# 本地改动', f.read(), '备份失败后仍覆盖了本地改动')
+        self.assertFalse([n for n in os.listdir(self.dest) if '.bak.' in n],
+                         '备份失败留下了空的 .bak 残留')
+
+    def test_reinstall_replaces_dangling_panel_symlink(self):
+        """面板脚本在 DEST 里是断链时，普通重装也要把它换成新副本（-L 判断）；
+        否则它悄悄停在坏链接，直到 --check 才报。"""
+        self.assertEqual(self.run_sh('--with-subagent').returncode, 0)
+        panel = os.path.join(self.dest, 'subagent-statusline.sh')
+        os.unlink(panel)
+        os.symlink(os.path.join(self.d, 'gone'), panel)
+        r = self.run_sh()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(os.path.isfile(panel) and not os.path.islink(panel),
+                        '重装没有把断链换成普通文件')
+        with open(panel) as f, open(os.path.join(REPO, 'src', 'subagent-statusline.sh')) as g:
+            self.assertEqual(f.read(), g.read(), '重装没有更新面板脚本')
+
+    def test_with_conf_does_not_follow_dangling_symlink(self):
+        """配置路径是断链时（-L 判断），--with-conf 不能顺着链接把示例配置写到目标位置。"""
+        target = os.path.join(self.d, 'elsewhere.conf')
+        conf = os.path.join(self.cfg, 'claude-statusline.conf')
+        os.symlink(target, conf)
+        r = self.run_sh('--with-conf')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(target), '顺着断链写了配置目标')
+        self.assertTrue(os.path.islink(conf), '断链被换成了普通文件')
 
     def test_invalid_settings_json_is_not_reported_as_unconfigured(self):
         """settings.json 解析失败时说它坏了，而不是引导用户再粘贴一个已经有的键。"""
