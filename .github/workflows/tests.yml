@@ -9,12 +9,14 @@ on:
 permissions:
   contents: read
 
+# actions 一律钉到完整 SHA（行尾注明对应版本）：标签可以被上游改指向，SHA 不能。
+# 升级时 SHA 与行尾的版本注释一起改；`gh api repos/<owner>/<repo>/commits/<tag> --jq .sha` 能查到标签当前的 SHA。
 jobs:
   macos:
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
       - name: 安装依赖（runner 自带 bash 3.2，脚本需要 ≥ 4.2）
         run: brew install bash jq
       - name: 版本（arm runner 在 /opt/homebrew，intel 在 /usr/local）
@@ -40,7 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
       - name: 安装依赖
         run: sudo apt-get update -qq && sudo apt-get install -y -qq jq
       - name: 版本
@@ -75,7 +77,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
       - name: 安装 jq 1.6
         run: |
           sudo curl -fsSL -o /usr/local/bin/jq \
@@ -94,10 +96,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
       # actions/setup-python 在新版 ubuntu runner 上已没有 3.9 的构建；用 uv 装 python-build-standalone
       # 的 3.9，把它的 bin（含 python3）放到 PATH 最前
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
       - name: 安装 python 3.9
         run: |
           uv python install 3.9
@@ -119,12 +121,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
       - name: 安装依赖
         run: sudo apt-get update -qq && sudo apt-get install -y -qq jq
       - name: bash 4.2 编译缓存
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: ~/bash42
           key: bash-4.2-${{ runner.os }}-${{ runner.arch }}-v2   # v2：让一次编译真正走过 sha256 校验
