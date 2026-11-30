@@ -40,8 +40,9 @@ Chinese README: [README.zh.md](README.zh.md). Design rationale and past rulings:
 - bash ≥ 4.2 — macOS ships 3.2, so `brew install bash` (the script re-execs into a ≥4.2
   build at `/opt/homebrew/bin/bash` and friends when it finds one; the installer does not, so
   run it with that bash if `bash` on your PATH is still 3.2: `/opt/homebrew/bin/bash install.sh`)
-- `jq` ≥ 1.6 (what Debian 12 / Ubuntu 22.04 ship), `python3` ≥ 3.9 (`str.removesuffix`), `git`;
-  `curl` is only used when `status_page = on`
+- `jq` ≥ 1.6 (what Debian 12 / Ubuntu 22.04 ship), `python3` ≥ 3.9 (`str.removesuffix`);
+  `git` is optional (without it the branch and working-tree items are absent, everything else
+  works; the installer only prints a note), `curl` is only used when `status_page = on`
 
 | Environment | Supported | Notes |
 |---|---|---|
@@ -182,9 +183,13 @@ live session's caches.
 
 When an item disappears, the line loses its colours, or nothing renders at all, run the
 diagnostic first. It never modifies your config, cache or database content, makes no network
-requests, never dumps the environment, and scrubs `sk-…` / `ghp_…` / `*_KEY=…` / `*_TOKEN=…` /
-`*PASSWORD=…` / `*SECRET=…` / `*PAT=…` (case-insensitive, quoted values included) / `--api-key …` /
-URL credentials and query parameters / API-key and `Authorization` headers / `Bearer …` out of the `settings.json` command before printing it. Its only write is a throwaway temp dir;
+requests, never dumps the environment, and scrubs credentials out of the `settings.json` command
+before printing it (so does `install.sh`): token prefixes (`sk-…` / `ghp_…` / `xoxb-…` / `glpat-…` /
+`npm_…` / `AKIA…`), variables whose name ends in `KEY` / `TOKEN` / `PASSWORD` / `PASSWD` / `SECRET`
+plus `PAT` / `AUTH` / `BEARER` (case-insensitive; quoted, escaped and multi-line values included),
+flags such as `--api-key …` / `--client-secret=…`, `"apiKey": "…"`-style JSON fragments, URL
+credentials and query parameters, API-key and `Authorization` headers, and `Bearer …`.
+Its only write is a throwaway temp dir;
 a WAL-mode SQLite database may get `-wal`/`-shm` sidecars on read-only open, exactly as the
 renderer's own read does.
 
@@ -268,6 +273,7 @@ tools/preview.sh              side-by-side style preview
 tools/doctor.sh               read-only diagnostics (entry point)
 tools/doctor/*.sh             check groups: env / install / cache / data
 tools/lib/points_to.sh        settings-command matching shared by install and doctor
+tools/lib/scrub.sh            credential scrubbing shared by install and doctor
 tools/lib/version.sh          `ver_ge` dependency version comparison shared by install and doctor
 tests/                        unit + golden + property + contrast-matrix tests
 .github/workflows/tests.yml   CI: full suite on macOS, Linux, bash 4.2, Python 3.9 and jq 1.6, plus shellcheck

@@ -35,7 +35,8 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
 - bash ≥ 4.2（macOS 自带 3.2，需 `brew install bash`；脚本会先尝试
   `/opt/homebrew/bin/bash` 等位置的 ≥4.2 版本重跑。安装器不换壳：PATH 里的 `bash` 仍是 3.2 时，
   用新版 bash 运行它，如 `/opt/homebrew/bin/bash install.sh`）
-- `jq` ≥ 1.6（Debian 12 / Ubuntu 22.04 自带的就是它）、`python3` ≥ 3.9（`str.removesuffix`）、`git`；
+- `jq` ≥ 1.6（Debian 12 / Ubuntu 22.04 自带的就是它）、`python3` ≥ 3.9（`str.removesuffix`）；
+  `git` 可选（缺了只是没有分支与目录状态两项，其余照常，安装器只提示一句），
   `curl` 仅在 `status_page = on` 时使用
 
 | 环境 | 支持 | 说明 |
@@ -162,9 +163,12 @@ bash tools/preview.sh tint tokyo-glass
 ## 故障排查
 
 状态栏少了一项、整行无色、或者干脆不显示时，先跑诊断。它不改写你的配置 / 缓存 / 数据库
-内容，不联网，不打印环境变量全集；`settings.json` 里的命令行会先抹掉
-`sk-…` / `ghp_…` / `*_KEY=…` / `*_TOKEN=…` / `*PASSWORD=…` / `*SECRET=…` / `*PAT=…`（大小写不敏感、值可带
-引号）/ `--api-key …` / URL 凭据与 query 参数 / API key 与 `Authorization` 请求头 / `Bearer …` 再显示。唯一的写是冒烟用的临时目录（跑完即删）；WAL 模式的 SQLite 只读打开时
+内容，不联网，不打印环境变量全集；`settings.json` 里的命令行会先抹掉凭据再显示（`install.sh`
+同样）：令牌前缀（`sk-…` / `ghp_…` / `xoxb-…` / `glpat-…` / `npm_…` / `AKIA…`）、名字以 `KEY` /
+`TOKEN` / `PASSWORD` / `PASSWD` / `SECRET` 结尾的变量与 `PAT` / `AUTH` / `BEARER`（大小写不敏感，
+值可带引号、转义或跨行）、`--api-key …` / `--client-secret=…` 这类参数、`"apiKey": "…"` 这类 JSON
+片段、URL 凭据与 query 参数、API key 与 `Authorization` 请求头、`Bearer …`。
+唯一的写是冒烟用的临时目录（跑完即删）；WAL 模式的 SQLite 只读打开时
 可能生成 `-wal`/`-shm` 旁文件，与渲染脚本自己的读取方式相同。
 
 ```bash
@@ -246,6 +250,7 @@ tools/preview.sh              并排预览
 tools/doctor.sh               只读诊断（入口）
 tools/doctor/*.sh             检查分组：环境 / 安装 / 缓存 / 数据来源
 tools/lib/points_to.sh        install 与 doctor 共用的 settings 命令判定
+tools/lib/scrub.sh            install 与 doctor 共用的凭据过滤
 tools/lib/version.sh          install 与 doctor 共用的依赖版本比较（`ver_ge`）
 tests/                        单元 + 金样 + 性质 + 对比度矩阵测试
 .github/workflows/tests.yml   CI：macOS、Linux、bash 4.2、Python 3.9、jq 1.6 五个作业各跑全量，另有 shellcheck
