@@ -1532,6 +1532,85 @@ class Doctor(unittest.TestCase):
         out = self.assert_scrub(text, present=('api_key',), absent=('abc123secret',))
         self.assertIn(r'\"api_key\": \"***\"', out, out)
 
+    def test_scrub_curl_user_password(self):
+        """curl 的 -u / --user：只抹冒号后的密码，保留用户名与参数名；= 与空格两种分隔都算。
+        没有冒号（curl 会提示输入密码）不动；-u 只认前面是空白或行首，foo-u 不是参数。"""
+        text = ('curl -u admin:hunter2pass x --user=alice:s3cret y -u=bob:pw4 z '
+                "--user carol:pw5 w -u 'dave:pw6'")
+        out = self.assert_scrub(
+            text,
+            present=('-u admin:***', '--user=alice:***', '-u=bob:***', '--user carol:***',
+                     "-u 'dave:***'"),
+            absent=('hunter2pass', 's3cret', 'pw4', 'pw5', 'pw6'))
+        self.assertIn('admin:***', out, '用户名必须保留，否则看不出用的是哪个账号')
+        # 反例：没有冒号时不抹；foo-u 里的 -u 不是参数
+        plain = 'curl -u admin --user bob foo-u carol:dave'
+        self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_basic_scheme_and_json_auth_key(self):
+        """Basic 与 Bearer 同样处理；JSON 键名含 auth 的带引号值也要抹（键名保留）。"""
+        self.assert_scrub('Basic dXNlcjpwYXNz', present=('Basic ***',), absent=('dXNlcjpwYXNz',))
+        self.assert_scrub('Authorization: Basic dXNlcjpwYXNz',
+                          present=('Authorization: Basic ***',), absent=('dXNlcjpwYXNz',))
+        self.assert_scrub(
+            '{"Authorization": "topsecret", "x-auth-token": "tok999"}',
+            present=('"Authorization"', '"x-auth-token"'),
+            absent=('topsecret', 'tok999'))
+        # 反例：Basic 后面不是空格（普通单词）不动
+        self.assertEqual(self.assert_scrub('Basicity abc'), 'Basicity abc')
+
+    def test_scrub_yaml_key_value(self):
+        """YAML：键名含 key/token/secret/password/auth 时抹冒号后的值，保留键名与冒号；
+        裸词与单 / 双引号串都算值。URL 的冒号后面没有空白，不能当成键值。"""
+        self.assert_scrub(
+            'api_key: abc123\npassword: hunter2\nTOKEN: xyz\n'
+            "client_secret: \"s3 cret\"\nauth_url: 'https://x/y'\n"
+            'url: https://example.com/path\n',
+            present=('api_key:', 'password:', 'TOKEN:', 'client_secret:', 'auth_url:',
+                     'https://example.com/path'),
+            absent=('abc123', 'hunter2', 'xyz', 's3 cret', 'https://x/y'))
+        # 反例：冒号后没有空白（URL / api_key:hint）不动
+        plain = 'see https://host/path for api_key:hint'
+        self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_python_dict(self):
+        """Python 字典字面量 {'api_key': 'abc123'}：只抹值，键名与引号结构保留。"""
+        self.assert_scrub("{'api_key': 'abc123', 'name': 'leo'}",
+                          present=("'api_key':", "'name': 'leo'"), absent=('abc123',))
+        # 反例：键名不含关键词的普通字典不动
+        self.assertEqual(self.assert_scrub("{'color': 'blue'}"), "{'color': 'blue'}")
+
+    def test_scrub_google_and_huggingface_prefixes(self):
+        """AIza…（Google）/ hf_…（HuggingFace）与已有前缀一样要求左边界。"""
+        google = 'AIza' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        hf = 'hf_' + 'Ab3dEf6hIj9kLm2nOp5q'
+        self.assert_scrub(f'{google} {hf}', present=('AIza***', 'hf_***'),
+                          absent=(google, hf))
+        # 反例：太短与左边界不算
+        plain = f'AIzaSHORT hf_short x{google}'
+        self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_variable_names_with_numeric_suffix(self):
+        """KEY / TOKEN / PASSWORD / PASSWD / SECRET 后面允许跟数字或 _数字；PAT / AUTH / BEARER
+        的收紧规则不变。"""
+        self.assert_scrub(
+            'OPENAI_KEY2=k2 API_TOKEN_1=t1 DB_PASSWORD3=p3 ROOT_PASSWD_4=w4 APP_SECRET_5=s5',
+            present=('OPENAI_KEY2=***', 'API_TOKEN_1=***', 'DB_PASSWORD3=***',
+                     'ROOT_PASSWD_4=***', 'APP_SECRET_5=***'),
+            absent=('k2', 't1', 'p3', 'w4', 's5'))
+        # 反例：COMPAT2 / EXPAT_1 / AUTHOR2 不含 PAT / AUTH 的整名
+        plain = 'COMPAT2=keep1 EXPAT_1=keep2 AUTHOR2=keep3'
+        self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_telegram_bot_token_in_path(self):
+        """Telegram 路径里的 bot<数字>:<令牌> 只抹令牌，路径原样保留。"""
+        tok = 'AAH-abc_DEFghiJKLmnoPQR'
+        self.assert_scrub(f'https://api.telegram.org/bot123456789:{tok}/sendMessage',
+                          present=('bot123456789:***', '/sendMessage'), absent=(tok,))
+        # 反例：不是 bot<数字>: 开头、令牌太短都不抹
+        plain = 'https://x/bot123:short robot123:AAH-abc_DEFghiJKLmnoPQR'
+        self.assertEqual(self.assert_scrub(plain), plain)
+
     def test_no_network(self):
         self.sb.install()
         marker = os.path.join(self.sb.d, 'curl-was-called')
