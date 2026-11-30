@@ -155,6 +155,14 @@ class Freshness(unittest.TestCase):
             self.assertIn('out 36m', strip(out))
             self.assertEqual(color_of(out, '3%'), sb.theme()['T_CRIT'])
 
+    def test_future_status_page_timestamp_is_treated_as_stale(self):
+        """状态页缓存的时间戳落在未来（时钟回拨）：按 0 = 很旧处理，否则过期的 indicator
+        （如 claude major）会一直显示到时钟追平。"""
+        with Sandbox(status='major') as sb:
+            with open(os.path.join(sb.tmp, 'claude-sl-status.cache'), 'w') as f:
+                f.write(f'{int(time.time()) + 3600}\tmajor\n')
+            self.assertNotIn('major', strip(sb.render(sb.stdin('sp'))))
+
     def test_stale_status_page_is_hidden(self):
         """状态页缓存超过 STATUS_STALE 就隐藏：拉取持续失败时，旧的「claude major」不能无限期滞留。"""
         with Sandbox(status='major') as sb:

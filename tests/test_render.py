@@ -163,6 +163,21 @@ class WidthProperty(unittest.TestCase):
                     if width(o) < full_w and width(o) <= c - SAFE:
                         self.assertLessEqual(c - SAFE - width(o), 10, f'{name} C={c}：降级后还空着 {c - SAFE - width(o)} 列')
 
+    def test_invalid_utf8_bytes_count_as_one_column(self):
+        """孤立的 0xD0（非法 UTF-8）在 UTF-8 locale 下被 ${#s} 算作 1 个字符、终端显示成
+        U+FFFD 也占 1 列：宽度模型按首字节扣半列会把它算窄，长分支名让整行超出预算。"""
+        with Sandbox() as sb:
+            subprocess.run([b'git', b'symbolic-ref', b'HEAD', b'refs/heads/' + b'x\xd0' * 20],
+                           cwd=sb.repo, check=True, timeout=60, env=sb.env)
+            sb.refresh(sb.repo)
+            r = subprocess.run(['bash', SCRIPT], input=json.dumps(sb.stdin()).encode(),
+                               capture_output=True, env=dict(sb.env, COLUMNS='60'), timeout=60)
+            self.assertEqual((r.returncode, r.stderr), (0, b''))
+            o = strip(r.stdout.decode('utf-8', 'replace'))
+            self.assertIn('\ufffd', o, '分支名里的非法字节没进输出，用例没测到目标')
+            self.assertLessEqual(width(o), 60 - SAFE,
+                                 f'行宽 {width(o)} 超出预算 {60 - SAFE}：非法 UTF-8 被算窄了')
+
     def test_backfill_restores_by_priority(self):
         """后降级的（优先级高的）先恢复：110 列时完整模型名回来，低优先级的额度间距仍是紧凑写法。"""
         with Sandbox() as sb:
@@ -173,6 +188,17 @@ class WidthProperty(unittest.TestCase):
             o = strip(sb.render(d, 110))
             self.assertIn('Claude Opus 5.5 (1M context)', o)
             self.assertIn('5h60%', o)
+
+
+class ColumnsTrust(unittest.TestCase):
+    def test_columns_at_or_below_10_does_not_degrade(self):
+        """COLUMNS ≤ 10 视为宿主没报准（或用 0 表示「不知道」）：照常渲染完整内容，不降级
+        （11-30 用户裁定）。把门槛改成 > 0 时这里会退化成最小形态。"""
+        with Sandbox() as sb:
+            d = sb.stdin('c10', q5=60, q7=82, cache=360)
+            sb.write_tok('c10', **{'in': '30.1M'}, out='290k', rate='$4.9/h', comp='1',
+                         hit='97.4', q5lv='warn', q7lv='high')
+            self.assertEqual(sb.render(d, 10), sb.render(d, 400))
 
 
 class Robustness(unittest.TestCase):
@@ -356,6 +382,24 @@ class Robustness(unittest.TestCase):
                 o = sb.render(sb.stdin(), env={'LC_ALL': loc, 'LANG': loc})
                 self.assertIn('caf\u00e9\u00a0x', strip(o), f'{loc}：合法两字节字符被误删')
 
+    def test_c0_and_c1_controls_stripped_from_git_status(self):
+        """git 状态旗标从 git 缓存读入（没有 jq 那一层）：第 3 段含 C0（ESC）与 UTF-8 C1
+        （\\xc2\\x9b）时，[[:cntrl:]] 与 strip_c1 两道都要生效。用无色模式避开渲染自身的
+        SGR，输出里只要有 ESC 就来自缓存。"""
+        with Sandbox() as sb:
+            names = [f for f in os.listdir(sb.tmp) if f.startswith('claude-sl-git-')]
+            self.assertEqual(len(names), 1, names)
+            gc = os.path.join(sb.tmp, names[0])
+            with open(gc, 'wb') as f:
+                f.write(sb.repo.encode() + b'\tmain\t'
+                        + b'\x1b]0;x\x07\x1b[2J\xc2\x9b' + b'\t' + str(sb.now).encode() + b'\n')
+            r = sb.render(sb.stdin(), raw=True,
+                          env={'LC_ALL': 'C', 'LANG': 'C', 'TERM': 'dumb', 'COLORTERM': ''})
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertNotIn('\x1b', r.stdout, 'git 状态旗标里的 C0 控制字符漏进了输出')
+            self.assertNotIn('\u009b', r.stdout, 'git 状态旗标里的 UTF-8 C1 漏进了输出')
+            self.assertIn('ctx 42%', strip(r.stdout))
+
     def test_c1_strip_repeats_until_no_new_sequence_forms(self):
         """\\xc2 \\xc2\\x80 \\x9b：删掉中间那一对之后，剩下的 \\xc2 与 \\x9b 又拼出一个 C1（CSI）。
         只删一轮会把它留在输出里。分支名可以是任意字节，按字节比对。"""
@@ -371,6 +415,68 @@ class Robustness(unittest.TestCase):
                 self.assertNotIn(b'\xc2\x9b', r.stdout, f'{loc}：删一轮后拼出的 CSI 漏进了输出')
                 self.assertNotIn(b'\xc2\x80', r.stdout, loc)
                 self.assertIn(b'bz', r.stdout, loc)
+
+    def test_cwd_option_like_and_cdpath_do_not_reach_output(self):
+        """cd 的目录参数是不可信输入："--help" 会被当成选项打印帮助（多行），CDPATH 命中时
+        cd 会把新路径打印到 stdout——两者都会混进状态栏。选项要用 -- 挡住、stdout 要屏蔽。"""
+        with Sandbox() as sb:
+            r = sb.render(sb.stdin(cwd='--help'), cols=120, raw=True)
+            self.assertEqual(r.stderr, '')
+            self.assertNotIn('\n', r.stdout, f'"--help" 目录把帮助文字带进了输出：{r.stdout!r}')
+            self.assertNotIn('cd:', r.stdout)
+            self.assertIn('ctx 42%', strip(r.stdout))
+            # CDPATH 命中：cd 会把解析出的绝对路径打印出来，开头多一行
+            base = os.path.realpath(os.path.join(sb.dir, 'cdpath'))
+            other = os.path.join(base, 'proj')
+            os.makedirs(other)
+            r = sb.render(sb.stdin(cwd='proj'), cols=120, raw=True, env={'CDPATH': base})
+            self.assertEqual(r.stderr, '')
+            self.assertNotIn('\n', r.stdout, f'CDPATH 的路径打印混进了输出：{r.stdout!r}')
+            self.assertNotIn(other, r.stdout, 'CDPATH 解析出的绝对路径出现在输出里')
+            self.assertIn('ctx 42%', strip(r.stdout))
+
+    def test_home_with_trailing_slash_is_abbreviated(self):
+        """HOME 带尾斜杠时 "$HOME"/* 变成 "…//*"，家目录下的路径永远匹配不上——比较前要
+        去掉尾斜杠（只动局部副本）。HOME=/ 去斜杠后为空，不能把所有绝对路径都缩成 ~。"""
+        with Sandbox() as sb:
+            home = os.path.join(sb.dir, 'home')
+            sub = os.path.join(home, 'sub')
+            os.makedirs(sub)
+            for h in (home + '/', home + '///'):
+                o = strip(sb.render(sb.stdin(cwd=sub), env={'HOME': h}))
+                self.assertIn('~/sub', o, f'HOME={h!r} 时家目录没有缩成 ~')
+                self.assertNotIn(home, o)
+            o = strip(sb.render(sb.stdin(cwd='/usr/lib'), env={'HOME': '/'}))
+            self.assertIn('/usr/lib', o)
+            self.assertNotIn('~', o, 'HOME=/ 被当成空以外的语义，绝对路径被缩成了 ~')
+
+    def test_truncate_length_zero_keeps_full_directory(self):
+        """truncate_length = 0 是「不截断」：不能因为「取末 0 段」把目录项整个弄没。"""
+        with Sandbox(conf_extra='truncate_length = 0') as sb:
+            d = os.path.join(sb.dir, 'aa', 'bb')
+            os.makedirs(d)
+            o = strip(sb.render(sb.stdin(cwd=d)))
+            self.assertIn('aa/bb', o, 'truncate_length = 0 时目录项消失了')
+
+    def test_old_palette_missing_t_crit_and_l_q7_falls_back(self):
+        """旧版色板缓存缺后加的 T_CRIT / L_Q7：回退到 T_BAD / L_QUOTA，不能拼出 "38;m"
+        这种缺颜色值的非法 SGR（iTerm 会连带丢掉那一格的底色）。"""
+        with Sandbox(style='tokyo-glass') as sb:
+            tc = next(os.path.join(sb.tmp, f) for f in os.listdir(sb.tmp)
+                      if f.startswith('claude-sl-theme-') and f.endswith('.cache'))
+            with open(tc) as f:
+                first = f.readline().rstrip('\n')
+            th = sb.theme()
+            self.assertNotEqual(th['T_CRIT'], th['T_BAD'], '风格表变了：这条用例需要可区分的两级红')
+            with open(tc, 'w') as f:
+                f.write(first + '\n')
+                for k, v in th.items():
+                    if k not in ('THEME', 'T_CRIT', 'L_Q7'):
+                        f.write(f'{k}={v}\n')
+            r = sb.render(sb.stdin('oldpal', q5=95, q7=90), raw=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertNotRegex(r.stdout, r'\x1b\[[0-9;]*;m', '缺键回退后拼出了非法 SGR')
+            self.assertEqual(color_of(r.stdout, '95%'), th['T_BAD'], 'T_CRIT 没有回退到 T_BAD')
 
     def test_empty_home_does_not_turn_absolute_paths_into_home_paths(self):
         """HOME 为空时 "$HOME"/* 就是 /*：/usr/lib 会被显示成 ~/usr/lib。"""
@@ -399,6 +505,10 @@ class Robustness(unittest.TestCase):
         with Sandbox() as sb:
             o = sb.render(sb.stdin(), env={'TERM': 'dumb', 'COLORTERM': ''})
             self.assertNotIn('\x1b', o)
+            # 无色时端帽换成空格：私用区胶囊字形在无色终端里没有意义
+            self.assertNotIn('', o, '无色模式仍画了左端帽字形')
+            self.assertNotIn('', o, '无色模式仍画了右端帽字形')
+            self.assertTrue(o.startswith(' ') and o.endswith(' '), '无色模式的端帽不是空格')
             o = sb.render(sb.stdin(), env={'COLORTERM': ''})
             self.assertTrue(re.search(r'[34]8;5;\d+m', o))
             self.assertNotIn('8;2;', o)
@@ -509,6 +619,32 @@ class Semantics(unittest.TestCase):
             o = strip(sb.render(sb.stdin(q5=100, q7=60)))
             self.assertIn('用尽', o)
             self.assertIn('↺', o)
+
+    def test_exhausted_seven_day_from_stdin(self):
+        """stdin 的 7d 已用 ≥ 100% 时同步路径直接判「用尽」：不能等后台缓存（5h / spend
+        各有用例，7d 这条分支此前没有）。"""
+        with Sandbox() as sb:
+            o = strip(sb.render(sb.stdin('q7x', q5=20, q7=100)))
+            self.assertIn('7d 100%', o)
+            self.assertIn('用尽', o, '7d 已用 100% 却没有显示「用尽」')
+
+    def test_status_page_critical_and_maintenance(self):
+        """critical 与 major 同为红色告警；maintenance 与 minor 一样只在尾段弱化显示。"""
+        with Sandbox(status='critical') as sb:
+            th = sb.theme()
+            o = sb.render(sb.stdin('spc'))
+            self.assertIn('claude critical', strip(o))
+            self.assertEqual(color_of(o, 'claude critical'), th['T_BAD'], 'critical 不是红色告警')
+        with Sandbox(status='maintenance') as sb:
+            self.assertIn('claude maintenance', strip(sb.render(sb.stdin('spm'))))
+
+    def test_low_used_with_risk_shows_reset_countdown(self):
+        """已用低于 WARN_AT、但缓存等级是 warn（节奏风险）时，5h 的重置倒计时仍要显示。"""
+        with Sandbox() as sb:
+            sb.write_tok('risk', q5lv='warn')
+            o = strip(sb.render(sb.stdin('risk', q5=30)))
+            self.assertIn('5h 30%', o)
+            self.assertIn('↺', o, '已用低于 warn_at 但处于风险态时丢掉了重置倒计时')
 
     def test_expired_spend_limit_does_not_mask_current_provider_limit(self):
         with Sandbox() as sb:

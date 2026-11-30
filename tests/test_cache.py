@@ -314,6 +314,27 @@ class ContentSafety(CacheBase):
                 self.assertTrue(out.rstrip().endswith(want + ''),
                                 f'命中率 {hit} 应显示 {want}，实际 {out!r}')
 
+    def test_subscription_mode_hides_relay_rate(self):
+        """模式刚切换时缓存里还留着中转站口径的 rcost + rate：订阅模式下 $/h 与中转站金额
+        都必须隐藏，否则会显示不属于当前模式的 $1.8/h。"""
+        with Sandbox() as sb:
+            sb.write_tok('rr', rcost='3.2100', rate='$1.8/h')
+            o = strip(sb.render(sb.stdin('rr')))
+            self.assertIn('$17.54', o)
+            self.assertNotIn('$1.8/h', o, '订阅模式显示了中转站口径的 $/h')
+            o = strip(sb.render(sb.stdin('rr'), env={'ANTHROPIC_BASE_URL': 'https://relay.example'}))
+            self.assertIn('$1.8/h', o, '对照失效：中转站模式本应显示 $/h')
+
+    def test_leading_zero_hit_ratio_is_decimal(self):
+        """hit=08.5 要按十进制读成 8.5（短写法 9%），不能让它进算术展开时报非法八进制。"""
+        with Sandbox() as sb:
+            sb.write_tok('hz', hit='08.5')
+            r = sb.render(sb.stdin('hz', q5=20), cols=40, raw=True)
+            self.assertEqual(r.stderr, '', '前导零命中率进了算术展开')
+            o = strip(r.stdout)
+            self.assertNotIn('08.5', o)
+            self.assertRegex(o, r'(?<![\d.])9%', '08.5 没有按十进制进位成 9%')
+
     def test_subscription_quota_wins_over_relay_env(self):
         """stdin 里有 5h / 7d 额度就是订阅，即使同时设了非官方 ANTHROPIC_BASE_URL（例如把别的
         工具的环境变量带进来了）：费用仍是 $17.54，不加中转站口径的 * 标记。"""
@@ -521,6 +542,22 @@ class Lifecycle(CacheBase):
         self.refresh(self.env)
         self.assertTrue(os.path.exists(again), '同一天内又跑了一次清理')
 
+    def test_future_prune_stamp_does_not_block_cleanup(self):
+        """节流戳的 mtime 落在未来（时钟回拨）：按 0 = 很旧处理，否则清理在回拨期间一直不跑。"""
+        p = self.private()
+        os.makedirs(p, mode=0o700)
+        stamp = os.path.join(p, 'claude-sl-prune.stamp')
+        with open(stamp, 'w') as f:
+            f.write('x\n')
+        future = time.time() + 3600
+        os.utime(stamp, (future, future))
+        old = os.path.join(p, 'claude-sl-tok-old.cache')
+        with open(old, 'w') as f:
+            f.write('x\n')
+        self.old(old)
+        self.refresh(self.env)
+        self.assertFalse(os.path.exists(old), '未来 mtime 的清理节流戳让清理停摆了')
+
     def test_prune_stamps_before_running(self):
         """清理节流戳必须在 find 之前写下，否则并发刷新在清理进行期间会重复跑整轮。"""
         p = self.private()
@@ -625,6 +662,18 @@ class Hardening(CacheBase):
             for item in ('$99/h', 'm517'):
                 self.assertIn(item, out, '对照失效：普通文件的新鲜 .ts 应当显示')
 
+    def test_dangling_ts_symlink_is_treated_as_stale(self):
+        """悬空的 .ts 符号链接也算「有 .ts」：目标不存在时仍不能信任缓存（派生值隐藏）；
+        按「没有时间戳 = 新鲜」处理会让它一直冒充当前值。"""
+        with Sandbox() as sb:
+            sb.write_tok('dang', rate='$99/h', msgs='517')
+            os.symlink(os.path.join(sb.dir, 'nowhere'),
+                       os.path.join(sb.tmp, 'claude-sl-tok-dang.cache.ts'))
+            o = strip(sb.render(sb.stdin('dang', q5=20)))
+            for item in ('$99/h', 'm517'):
+                self.assertNotIn(item, o, f'悬空 .ts 被当成「没有时间戳」：{item!r} 仍在展示')
+            self.assertIn('5h 20%', o)
+
     def old_ts(self, slt, sid, age=0):
         with open(os.path.join(slt, f'claude-sl-tok-{sid}.cache.ts'), 'w') as f:
             f.write(f'{int(time.time()) - age}\n')
@@ -721,7 +770,8 @@ class RefreshState(unittest.TestCase):
     def test_head_change_invalidates_git_cache_within_ttl(self):
         """切分支后不等 TTL：HEAD 不比缓存旧就立即重算。"""
         self.plant_git_cache('main', age=0)
-        subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/feature'], cwd=self.sb.repo, check=True, timeout=60)
+        subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/feature'], cwd=self.sb.repo, check=True,
+                       timeout=60, env=self.sb.env)
         self.sb.refresh(self.sb.repo)
         self.assertEqual(self.git_cache()[1], 'feature', '切分支后 TTL 内没有重算')
 
@@ -736,6 +786,15 @@ class RefreshState(unittest.TestCase):
         self.sb.refresh(self.sb.repo)
         self.assertEqual(self.git_cache()[1], 'main')
         self.assertFalse(os.path.exists(marker), '后台刷新执行了仓库配置的 fsmonitor 钩子')
+
+    def test_put_refuses_a_directory_target(self):
+        """缓存路径被同名目录占住：put 必须拒绝写入，不能把临时文件 mv 进目录里。"""
+        gc = self.git_cache_path()
+        os.remove(gc)
+        os.mkdir(gc)
+        self.sb.refresh(self.sb.repo, sid='putdir')
+        self.assertTrue(os.path.isdir(gc), 'git 缓存路径上的目录被替换了')
+        self.assertEqual(os.listdir(gc), [], 'put 把临时文件 mv 进了目标目录')
 
     def test_render_reads_git_cache(self):
         """同步路径读的是缓存，不现算：缓存里写什么分支就显示什么。"""
@@ -876,13 +935,40 @@ class RefreshState(unittest.TestCase):
                 self.fail(f'后台刷新没把 git 缓存写进 base/slt（或锁没放）：{os.listdir(slt)}')
             self.assertFalse(os.path.exists(os.path.join(other, 'slt')))
 
+    def test_relative_tmpdir_reaches_the_spawned_refresh_as_absolute(self):
+        """相对的 TMPDIR 与相对的 CLAUDE_SL_TMP 同理：同步路径 cd 到工作目录后才派生刷新，
+        入口不回写解析出的绝对路径的话，刷新会对着工作目录解析 TMPDIR，缓存写不进正确的根。"""
+        with Sandbox(conf_extra='status_page = off') as sb:
+            base, other = os.path.join(sb.dir, 'base'), os.path.join(sb.dir, 'other')
+            os.makedirs(base)
+            os.makedirs(os.path.join(base, 'rel'), mode=0o700)   # 相对 TMPDIR 指向已存在的目录
+            os.makedirs(other)
+            subprocess.run(['git', 'init', '-q', '.'], cwd=other, check=True, timeout=60, env=sb.env)
+            env = {k: v for k, v in sb.env.items() if k not in ('CLAUDE_SL_TMP', 'CLAUDE_SL_NO_REFRESH')}
+            r = subprocess.run(['bash', SCRIPT], input=json.dumps(sb.stdin(cwd=other)), cwd=base,
+                               env=dict(env, TMPDIR='rel', COLUMNS='200'),
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            root = os.path.join(base, 'rel', f'claude-sl-{os.getuid()}')
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                files = os.listdir(root) if os.path.isdir(root) else []
+                if any(f.startswith('claude-sl-git-') for f in files) \
+                        and not any(f.startswith('claude-sl-lock-') for f in files):
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail(f'后台刷新没把 git 缓存写进 base/rel（或锁没放）：{files}')
+            self.assertFalse(os.path.exists(os.path.join(other, 'rel')),
+                             '相对 TMPDIR 被带到了 cd 之后的目录')
+
     def test_index_change_invalidates_git_cache_within_ttl(self):
         """git add 只改 .git/index、不动 HEAD：TTL 内也要重算，否则暂存的新文件最多晚 5 秒才显示。"""
         self.sb.refresh(self.sb.repo, sid='ix')
         self.assertEqual(self.git_cache()[2], '-', '干净的仓库状态不该有旗标')
         with open(os.path.join(self.sb.repo, 'staged.txt'), 'w') as f:
             f.write('x')
-        subprocess.run(['git', 'add', 'staged.txt'], cwd=self.sb.repo, check=True, timeout=60)
+        subprocess.run(['git', 'add', 'staged.txt'], cwd=self.sb.repo, check=True, timeout=60, env=self.sb.env)
         self.sb.refresh(self.sb.repo, sid='ix')          # TTL 内
         self.assertIn('+', self.git_cache()[2], '暂存后 .git/index 变了，缓存却没有重算')
 
@@ -905,6 +991,21 @@ class RefreshState(unittest.TestCase):
                 seen = f.read().strip()
             self.assertNotEqual(seen, str(stale), 'curl 启动时尝试时刻还没写：并发会话会各拉一次')
             self.assertGreaterEqual(int(seen), int(time.time()) - 60)
+
+    def test_future_status_try_timestamp_still_fetches(self):
+        """拉取尝试时刻落在未来（时钟回拨）：按 0 处理，否则状态页在回拨期间永远不再请求。"""
+        with Sandbox(conf_extra='status_page = on') as sb:
+            tryf = os.path.join(sb.tmp, 'claude-sl-status.try')
+            with open(tryf, 'w') as f:
+                f.write(f'{int(time.time()) + 3600}\n')
+            b = os.path.join(sb.dir, 'bin')
+            os.makedirs(b, exist_ok=True)
+            mark = os.path.join(sb.dir, 'curl-ran')
+            with open(os.path.join(b, 'curl'), 'w') as f:
+                f.write('#!/bin/sh\necho x > "%s"\nprintf \'{"status":{"indicator":"minor"}}\'\n' % mark)
+            os.chmod(os.path.join(b, 'curl'), 0o755)
+            sb.refresh(sb.repo, env=dict(sb.env, PATH=b + os.pathsep + sb.env['PATH']))
+            self.assertTrue(os.path.exists(mark), '未来时刻的尝试时间戳让状态页一直不拉取')
 
     def test_future_git_cache_timestamp_is_refreshed(self):
         """写入时刻落在未来（时钟回拨）：按 0 处理并重算，否则 git 分支会冻结到回拨结束。"""
@@ -946,6 +1047,30 @@ class RefreshState(unittest.TestCase):
             self.sb.refresh(self.sb.repo, env=env)
         self.assertEqual(self.calls(marker), 1, '色板生成失败后没有退避，每轮刷新都在重跑')
 
+    def test_future_palette_mtime_is_treated_as_old(self):
+        """色板 mtime 落在未来（时钟回拨）：按 0 = 很旧处理，否则 THEME_TTL 判定为负数，
+        色板永远不重算。首行保持相符，只让年龄触发重算。"""
+        tc = next(os.path.join(self.sb.tmp, f) for f in os.listdir(self.sb.tmp)
+                  if f.startswith('claude-sl-theme-') and f.endswith('.cache'))
+        future = self.now + 3600
+        os.utime(tc, (future, future))
+        env, marker = self.fake_python('exit 1')
+        self.sb.refresh(self.sb.repo, env=env)
+        self.assertEqual(self.calls(marker), 1, '未来 mtime 的色板被当成新鲜，没有重算')
+
+    def test_future_theme_fail_timestamp_does_not_extend_backoff(self):
+        """失败退避的时刻落在未来：按 0 处理，否则改坏的色板在回拨期间永远不再重试。"""
+        tc = next(os.path.join(self.sb.tmp, f) for f in os.listdir(self.sb.tmp)
+                  if f.startswith('claude-sl-theme-') and f.endswith('.cache'))
+        with open(tc, 'w') as f:
+            f.write('THEME=bogus\n')
+        want = run_facts(SCRIPT, self.sb.env)[0]['theme_want']
+        with open(tc + '.fail', 'w') as f:
+            f.write(f'{self.now + 3600}\t{want}\n')
+        env, marker = self.fake_python('exit 1')
+        self.sb.refresh(self.sb.repo, env=env)
+        self.assertEqual(self.calls(marker), 1, '未来时刻的失败退避把重算永久挡住了')
+
     def test_theme_config_change_bypasses_stale_backoff(self):
         """退避期间用户切换 theme / pill_style 配置后，跳过旧配置的退避立即重算。"""
         tc = next(os.path.join(self.sb.tmp, f) for f in os.listdir(self.sb.tmp)
@@ -986,6 +1111,51 @@ class RefreshState(unittest.TestCase):
             f.write(row.replace('"m1"', '"m2"') + '\n')
         run()
         self.assertEqual(self.calls(marker), 2, 'transcript 变了却没有重跑 token 助手')
+
+    def _gap_fixture(self):
+        """一条 transcript + 假 python（计数后转给真解释器），返回 (tp, env, marker)。"""
+        import sys
+        tp = os.path.join(self.sb.dir, 'gap2.jsonl')
+        row = json.dumps({'type': 'assistant', 'timestamp': '2026-10-28T06:00:00Z',
+                          'message': {'id': 'm1', 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn',
+                                      'usage': {'input_tokens': 10, 'output_tokens': 1,
+                                                'cache_creation_input_tokens': 0,
+                                                'cache_read_input_tokens': 0}}})
+        with open(tp, 'w') as f:
+            f.write(row + '\n')
+        env, marker = self.fake_python(f'exec "{sys.executable}" "$@"')
+        return tp, env, marker
+
+    def test_future_skip_timestamp_does_not_freeze_helper(self):
+        """跳过标记的时间戳落在未来（时钟回拨）：按 0 处理，否则输入没变时 token 助手
+        会一直按「距上次不足 TOK_MIN_GAP 秒」跳过。"""
+        tp, env, marker = self._gap_fixture()
+
+        def run():
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'gap2', 'sub', '1.5'],
+                           env=env, capture_output=True, timeout=60)
+        run()
+        self.assertEqual(self.calls(marker), 1)
+        skip = os.path.join(self.sb.tmp, 'claude-sl-skip-gap2')
+        with open(skip) as f:
+            sig = f.read().split('\t')[0]
+        with open(skip, 'w') as f:
+            f.write(f'{sig}\t{self.now + 3600}\n')
+        run()
+        self.assertEqual(self.calls(marker), 2, '未来时刻的跳过标记让 token 助手一直不跑')
+
+    def test_mode_switch_reruns_token_helper_within_min_gap(self):
+        """跳过签名包含 relayarg：切到中转站时输入没变也要重算，否则最多延迟 TOK_MIN_GAP 秒
+        才换成中转站口径。"""
+        tp, env, marker = self._gap_fixture()
+
+        def run(mode):
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'modegap', mode, '1.5'],
+                           env=env, capture_output=True, timeout=60)
+        run('sub')
+        self.assertEqual(self.calls(marker), 1)
+        run('relay')
+        self.assertEqual(self.calls(marker), 2, '切到中转站后仍按旧签名跳过了 token 助手')
 
 
 if __name__ == '__main__':
