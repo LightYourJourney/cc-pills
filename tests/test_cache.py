@@ -15,7 +15,7 @@ import tempfile
 import time
 import unittest
 
-from _util import SCRIPT, TOKENS, Sandbox, color_of, strip, tok_line
+from _util import SCRIPT, TOKENS, Sandbox, color_of, run_facts, strip, tok_line
 
 
 class CacheBase(unittest.TestCase):
@@ -190,6 +190,20 @@ class ContentSafety(CacheBase):
             self.assertNotIn(bad, out, '形状不对的缓存值上了屏')
         for good in ('↑30M', '↓290k', '$4.9/h', 'hit 97.4%', '5h 40%'):
             self.assertIn(good, out, '形状正确的值不应受牵连')
+
+    def test_comp_must_be_a_short_decimal(self):
+        """comp 要进 [ -gt ]：非数字 / 超过 9 位会让 [ ] 报「需要整数」写 stderr；前导零按十进制规范化。"""
+        with Sandbox() as sb:
+            for comp, want in (('x', ''), ('1.5', ''), ('9999999999999999999', ''),
+                               ('000', ''), ('007', '↻7'), ('3', '↻3')):
+                sb.write_tok('cp', comp=comp)
+                r = sb.render(sb.stdin('cp', q5=20), raw=True)
+                o = strip(r.stdout)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), f'comp={comp!r}')
+                if want:
+                    self.assertIn(want, o, f'comp={comp!r}')
+                else:
+                    self.assertNotIn('↻', o, f'comp={comp!r} 仍被展示')
 
     def test_malformed_money_does_not_take_down_the_cost_group(self):
         """1.2.3 能过取值形状检查，进算术就报错，整个费用组（会话费用、$/h、今日）一起消失。"""
@@ -623,15 +637,12 @@ class Hardening(CacheBase):
         self.assertTrue(os.path.isdir(want), f'含空格 / 中文的 TMPDIR 未归一（{want}）')
 
     def test_unset_tmpdir_falls_back_to_tmp(self):
-        """TMPDIR 未设置时用 /tmp 下的私有目录——只核对渲染器与 token 助手同源，不写真实缓存。"""
-        with open(SCRIPT, encoding='utf-8') as f:
-            src = f.read()
-        self.assertIn('tmpdir=${TMPDIR:-/tmp}', src)
-        with open(os.path.join(os.path.dirname(SCRIPT), 'statusline-tokens.py'),
-                  encoding='utf-8') as f:
-            toks = f.read()
-        self.assertIn("os.environ.get('TMPDIR') or '/tmp'", toks)
-        self.assertIn("f'claude-sl-{os.getuid()}'", toks)
+        """TMPDIR 未设置时缓存根是 /tmp/claude-sl-<uid>。--facts 只读，不建目录、不写 /tmp。"""
+        env = {k: v for k, v in self.env.items() if k != 'TMPDIR'}
+        f_, r = run_facts(SCRIPT, env)
+        self.assertEqual(r.stderr, '')
+        self.assertEqual(f_['slt'], f'/tmp/claude-sl-{os.getuid()}')
+        self.assertEqual(f_['slt_explicit'], '0')
 
 
 class RefreshState(unittest.TestCase):
@@ -791,6 +802,27 @@ class RefreshState(unittest.TestCase):
         self.sb.refresh(missing, sid='gone')
         added = [f for f in set(os.listdir(self.sb.tmp)) - before if f.startswith('claude-sl-git-')]
         self.assertEqual(added, [], f'不存在的目录写出了 git 缓存：{added}')
+
+    def test_relative_slt_is_pinned_before_refresh_cd(self):
+        """相对 CLAUDE_SL_TMP 要在入口钉成绝对路径：刷新里 cd 到目标目录后相对路径失准，
+        git 缓存写不进去、刷新锁目录留成残锁。"""
+        with Sandbox(conf_extra='status_page = off') as sb:
+            base, other = os.path.join(sb.dir, 'base'), os.path.join(sb.dir, 'other')
+            slt = os.path.join(base, 'slt')
+            os.makedirs(slt, mode=0o700)
+            os.makedirs(other)
+            subprocess.run(['git', 'init', '-q', '.'], cwd=other, check=True, timeout=60, env=sb.env)
+            env = dict(sb.env, CLAUDE_SL_TMP='slt')
+            r = subprocess.run(['bash', SCRIPT, '--refresh', other, '-', 'rel', 'sub'],
+                               cwd=base, env=env, capture_output=True, timeout=60)
+            self.assertEqual(r.returncode, 0)
+            files = os.listdir(slt)
+            self.assertTrue(any(f.startswith('claude-sl-git-') for f in files),
+                            f'git 缓存没写进 base/slt：{files}')
+            self.assertFalse(any(f.startswith('claude-sl-lock-') for f in files),
+                             '刷新锁留成了残锁')
+            self.assertFalse(os.path.exists(os.path.join(other, 'slt')),
+                             '相对路径被带到了 cd 之后的目录')
 
     def test_index_change_invalidates_git_cache_within_ttl(self):
         """git add 只改 .git/index、不动 HEAD：TTL 内也要重算，否则暂存的新文件最多晚 5 秒才显示。"""

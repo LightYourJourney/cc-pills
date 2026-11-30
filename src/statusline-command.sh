@@ -200,8 +200,13 @@ SLT_OK=0
 if [ -n "${CLAUDE_SL_TMP:-}" ]; then
   SLT=$CLAUDE_SL_TMP
   while [ "${SLT%/}" != "$SLT" ] && [ "$SLT" != "/" ]; do SLT=${SLT%/}; done
+  # 相对路径要在入口处钉成绝对路径：同步路径与后台刷新都会 cd 到工作目录，之后 put / release_lock
+  # 拿相对路径就落到别的目录（git 缓存写不进去、刷新锁目录留成残锁）。回写环境变量，派生出的
+  # 刷新进程（cwd 已不同）才解析到同一处
+  case $SLT in /*) ;; *) SLT=${PWD%/}/$SLT; CLAUDE_SL_TMP=$SLT ;; esac
 else
   tmpdir=${TMPDIR:-/tmp}; tmpdir=${tmpdir%/}
+  case $tmpdir in ''|/*) ;; *) tmpdir=${PWD%/}/$tmpdir; TMPDIR=$tmpdir ;; esac   # 同上：相对 TMPDIR（TMPDIR=/ 剥掉斜杠后为空，仍是根）
   SLT=$tmpdir/claude-sl-${UID:-0}
 fi
 root_ok "$SLT" && SLT_OK=1
@@ -337,6 +342,16 @@ put() {
   rm -f "$t" 2>/dev/null; return 1
 }
 
+# strip_c1 <变量名>：按字节删掉 UTF-8 编码的 C1 控制字符（U+0080–U+009F = \xc2[\x80-\x9f]）。
+# C locale 下 [[:cntrl:]] 只认单字节，认不出它们；而 U+009B 在处理 C1 的终端里就是 CSI。
+# stdin 字段在 jq 里按 \p{Cc} 剔过，来自 git 缓存与 $PWD 的字段没有这一层。必须在 [[:cntrl:]]
+# 之后调用（\xc2 \x01 \x9b 剔掉中间的 C0 后会拼出新的 C1），并循环到删净（\xc2 \xc2 \x80 \x9b
+# 删一次后剩 \xc2 \x9b）。可打印的 \xc2\xa0–\xbf 与 \xc3 起头的字符不在范围内。
+strip_c1() {
+  local LC_ALL=C _s=${!1}
+  while [[ $_s == *$'\xc2'[$'\x80'-$'\x9f']* ]]; do _s=${_s//$'\xc2'[$'\x80'-$'\x9f']/}; done
+  printf -v "$1" '%s' "$_s"
+}
 # 设了非官方 ANTHROPIC_BASE_URL → 真（模式判定的后半句，见头部「费用口径」）
 relay_env() {
   case "${ANTHROPIC_BASE_URL:-}" in ''|https://api.anthropic.com|https://api.anthropic.com/*) return 1 ;; esac
@@ -635,9 +650,15 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
   def num: if type == "number" then . else null end;
   def nn: if type == "number" and . >= 0 then . else null end;
   def obj: if type == "object" then . else {} end;          # 约束 18：类型不符当作缺失
-  def clamp: if . < 0 then 0 elif . > 100 then 100 else . end;
+  # + 0：把 -0.0 归一成 0（IEEE 的 -0 + 0 = +0），否则 round / tostring 会打出「-0」
+  def clamp: (if . < 0 then 0 elif . > 100 then 100 else . end) + 0;
   # 额度取整：未满 100 的不进位到 100——「用尽」只在已用 ≥ 100% 时显示，99.6 不算
   def pct: if . < 100 then ([round, 99] | min) else round end;
+  # 网关 spend_limit 的 period 只认三个周期。数组 / 对象入参下 index 会做子数组或键匹配
+  # （["daily"]、{"a":1} 都能通过白名单），所以先要求字符串；不合法整项隐藏，绝不把畸形
+  # 参数（sparg）传给 token 助手。
+  def okperiod: . as $p
+    | if ($p | type) == "string" and (["daily", "weekly", "monthly"] | index($p)) != null then $p else null end;
   def quota($q):                              # → [已用%, 重置倒计时, "已用,resets_at"]
     if ($q.used_percentage | num) == null then ["-", "-", "-"]
     else [ ($q.used_percentage | clamp | pct | tostring),
@@ -646,7 +667,11 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
            (if ($q.resets_at | num) == null then "-"
             else "\($q.used_percentage | clamp),\($q.resets_at)" end) ] end;
   obj as $in | ($in.context_window | obj) as $cw | ($in.prompt_cache | obj) as $p |
-  ($in.rate_limits | obj) as $rl | ($in.cost | obj) as $c | ($rl.spend_limit | obj | if (.resets_at | num) != null and .resets_at <= $now then {} else . end) as $sl |
+  # period 不合法（含缺失）时把整份 spend_limit 当不存在：一处收口，显示与 sparg 都不会漏。
+  ($in.rate_limits | obj) as $rl | ($in.cost | obj) as $c |
+  ($rl.spend_limit | obj
+   | if (.resets_at | num) != null and .resets_at <= $now then {} else . end
+   | if (.period | okperiod) == null then {} else . end) as $sl |
   # ctx 先取整再比阈值：显示 70% 就该是黄（约束 13 同理，显示值与着色同源）
   (if ($cw.used_percentage | num) != null then ($cw.used_percentage | clamp | round)
    elif ($cw.remaining_percentage | num) != null then (100 - $cw.remaining_percentage | clamp | round)
@@ -676,9 +701,8 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
     ($in.transcript_path // "-"),
     ($in.session_id // "-"),
     # 网关花费限额 rate_limits.spend_limit（官方 schema：已用可超过 100；resets_at 已过则不出现）
-    (if ($sl.used_percentage | num) == null then "-" else ($sl.used_percentage | if . < 0 then 0 elif . > 999 then 999 else . end | pct | tostring) end),
-    (if ($sl.used_percentage | num) == null or ($sl.resets_at | num) == null
-        or (["daily", "weekly", "monthly"] | index($sl.period)) == null then "-"
+    (if ($sl.used_percentage | num) == null then "-" else ($sl.used_percentage | if . < 0 then 0 elif . > 999 then 999 else . + 0 end | pct | tostring) end),
+    (if ($sl.used_percentage | num) == null or ($sl.resets_at | num) == null then "-"
      else "\($sl.used_percentage),\($sl.resets_at),\($sl.period)" end),
     ($sl.period // "-"),
     (if ($sl.used_usd | nn) == null then "-" else ($sl.used_usd | tostring) end),
@@ -746,6 +770,7 @@ fi
 [ "$repo_root" = "-" ] && repo_root=""
 branch=${branch//[[:cntrl:]]/}; model=${model//[[:cntrl:]]/}; eff=${eff//[[:cntrl:]]/}   # 约束 16
 gstatus=${gstatus//[[:cntrl:]]/}
+strip_c1 branch; strip_c1 gstatus
 [ "$branch" = "-" ] && branch=""
 [ "$gstatus" = "-" ] && gstatus=""
 
@@ -798,7 +823,9 @@ if [ "$mode" = sub ]; then
 elif [ -z "$r_cost" ]; then
   p_rate=""
 fi
-case "$comp" in ''|*[!0-9]*) comp="" ;; esac
+# comp 要进 [ -gt ]：非数字、超过 9 位（19 位会让 [ ] 报「需要整数」写 stderr）按没有处理，
+# 其余按十进制规范化（007 → 7，约束 18）
+case "$comp" in ''|*[!0-9]*|??????????*) comp="" ;; *) comp=$((10#$comp)) ;; esac
 # 命中率要进算术展开取整，而 $((…)) 会把变量内容当表达式求值：只收「数字.数字」
 [[ $t_hit =~ ^[0-9]+\.[0-9]+$ ]] || t_hit=""
 
@@ -814,6 +841,8 @@ fi
 # ── 目录显示（starship truncate_to_repo 语义）──────────────────────────
 if [ -n "$repo_root" ]; then
   path="${repo_root##*/}${dir#"$repo_root"}"
+elif [ -z "$HOME" ]; then
+  path=$dir                                # HOME 未设 / 为空时 "$HOME"/* 会变成 /*，所有绝对路径都被当成在家目录下
 elif [ "$dir" = "$HOME" ]; then
   path="~"
 else
@@ -822,7 +851,7 @@ else
     *)         path="$dir" ;;
   esac
 fi
-path=${path//[[:cntrl:]]/}               # 约束 16
+path=${path//[[:cntrl:]]/}; strip_c1 path   # 约束 16
 IFS=/ read -ra seg <<< "$path"           # 只留末 TRUNCATE_LENGTH 段（约束 17：不 fork awk）
 if [ "${#seg[@]}" -gt "$TRUNCATE_LENGTH" ] && [ "$TRUNCATE_LENGTH" -gt 0 ]; then
   path=""; for (( i = ${#seg[@]} - TRUNCATE_LENGTH; i < ${#seg[@]}; i++ )); do path="${path:+$path/}${seg[i]}"; done

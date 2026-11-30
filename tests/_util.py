@@ -40,7 +40,12 @@ TOKENS = _load('sltokens', os.path.join(SRC, 'statusline-tokens.py'))
 
 
 def utf8_locale():
-    out = subprocess.run(['locale', '-a'], capture_output=True, text=True, timeout=30).stdout.split()
+    try:
+        out = subprocess.run(['locale', '-a'], capture_output=True, text=True, timeout=30).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        # 最小系统（alpine 等）没有 locale 命令：导入就抛 FileNotFoundError 会让整套测试起不来。
+        # 回落到 glibc / musl 都自带的 C.UTF-8
+        return 'C.UTF-8'
     low = {x.lower().replace('-', ''): x for x in out}
     for want in ('c.utf8', 'en_us.utf8', 'zh_cn.utf8'):
         if want in low:
@@ -110,15 +115,18 @@ class Sandbox:
                          if not re.match(r'\s*(pill_style|theme|status_page)\s*=', l))
         with open(os.path.join(self.cfg, 'claude-statusline.conf'), 'w') as f:
             f.write(conf + f'\ntheme = dracula\npill_style = {self.style}\n{self.conf_extra}\n')
-        subprocess.run(['git', 'init', '-q', '.'], cwd=self.repo, check=True, timeout=TIMEOUT)
-        subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/main'], cwd=self.repo, check=True, timeout=TIMEOUT)
         self.now = int(time.time())
         self.set_status(self.status)
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ('TERM_PROGRAM', 'LC_TERMINAL', 'ITERM_PROFILE', 'ANTHROPIC_BASE_URL',
                                  'CLAUDE_CONFIG_DIR')}
         self.env.update(CLAUDE_SL_TMP=self.tmp, CLAUDE_SL_NO_REFRESH='1', XDG_CONFIG_HOME=self.cfg,
-                        COLORTERM='truecolor', TERM='xterm-256color', LC_ALL=LOCALE, LANG=LOCALE)
+                        COLORTERM='truecolor', TERM='xterm-256color', LC_ALL=LOCALE, LANG=LOCALE,
+                        # 不读用户的全局 / 系统 git 配置：status.showUntrackedFiles=no 之类会改掉 [+?] 旗标
+                        GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
+        subprocess.run(['git', 'init', '-q', '.'], cwd=self.repo, check=True, timeout=TIMEOUT, env=self.env)
+        subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/main'], cwd=self.repo, check=True,
+                       timeout=TIMEOUT, env=self.env)
         self.refresh(self.repo)
         return self
 

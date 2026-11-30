@@ -29,7 +29,12 @@ def test_ids(mods):
 
 
 def run(ids):
-    r = subprocess.run([sys.executable, '-m', 'unittest', *ids], capture_output=True, text=True, timeout=600)
+    try:
+        r = subprocess.run([sys.executable, '-m', 'unittest', *ids],
+                           capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired as e:
+        # 某一片挂住时直接抛出会丢掉汇总行，CI 里看不出还有哪些片跑完了。记为该片失败照常汇总。
+        return 1, f'分片超时（{len(ids)} 项，上限 600 s）：{e}\n'
     return r.returncode, r.stderr + r.stdout
 
 
@@ -61,8 +66,11 @@ def main():
     jobs = min(jobs, len(ids))
     shards = [ids[i::jobs] for i in range(jobs)]
     print(f'并行段：{len(ids)} 项，{len(shards)} 片', flush=True)
-    with concurrent.futures.ThreadPoolExecutor(len(shards)) as ex:
-        results = list(ex.map(run, shards))
+    if shards:
+        with concurrent.futures.ThreadPoolExecutor(len(shards)) as ex:
+            results = list(ex.map(run, shards))
+    else:
+        results = []                    # 并行段模块全为空：ThreadPoolExecutor(0) 会抛 ValueError
     print(f'串行段：{", ".join(SERIAL)}', flush=True)
     results.append(run(SERIAL))
     rc = total = skipped = 0

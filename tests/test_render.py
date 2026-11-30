@@ -70,10 +70,39 @@ def render_all():
     return out
 
 
+def wants_golden_update(env=os.environ):
+    """只认 UPDATE_GOLDEN=1：=0 / 空串 / 任何别的值都不更新（否则 =0 也会静默覆盖金样）。"""
+    return env.get('UPDATE_GOLDEN') == '1'
+
+
+def broken_outputs(got):
+    """输出为空或带 Traceback 的组合：不能固化成金样（渲染挂了时，更新会把错误结果当成标准答案）。"""
+    return sorted(k for k, v in got.items() if not v.strip() or 'Traceback' in v)
+
+
+def frozen_now(sb):
+    """返回一个 BASH_ENV 文件，让脚本看到的 now 固定为建沙箱时的第二。
+
+    resets_at == now 这类边界如果是「跑之前取当前秒」，脚本启动可能已跨秒（或早一秒），
+    变异（<= 改成 <）会时灵时不灵。函数覆盖 printf 只拦脚本取时间的那一次调用，其余原样委托。
+    """
+    p = os.path.join(sb.dir, 'frozen-now.sh')
+    with open(p, 'w') as f:
+        f.write('printf() {\n'
+                "  if [ \"$1\" = '-v' ] && [ \"$2\" = 'now' ] && [ \"$3\" = '%(%s)T' ]; then\n"
+                f"    builtin printf -v now '%s' {sb.now}; return 0\n"
+                '  fi\n'
+                '  builtin printf "$@"\n'
+                '}\n')
+    return p
+
+
 class Golden(unittest.TestCase):
     def test_golden(self):
         got = render_all()
-        if os.environ.get('UPDATE_GOLDEN'):
+        if wants_golden_update():
+            bad = broken_outputs(got)
+            self.assertFalse(bad, f'{len(bad)} 组输出为空或含 Traceback，拒绝写入金样：{bad[:3]}')
             os.makedirs(os.path.dirname(GOLDEN), exist_ok=True)
             with open(GOLDEN, 'w') as f:
                 json.dump(got, f, ensure_ascii=False, indent=0, sort_keys=True)
@@ -84,6 +113,18 @@ class Golden(unittest.TestCase):
         bad = [k for k in want if got[k] != want[k]]
         msg = '\n'.join(f'{k}\n  金样 {strip(want[k])}\n  实际 {strip(got[k])}' for k in bad[:5])
         self.assertFalse(bad, f'{len(bad)}/{len(want)} 组与金样不同：\n{msg}')
+
+
+class GoldenGuard(unittest.TestCase):
+    def test_update_only_when_exactly_1(self):
+        for val, want in (('1', True), ('0', False), ('', False), ('true', False), ('11', False)):
+            self.assertEqual(wants_golden_update({'UPDATE_GOLDEN': val}), want, f'UPDATE_GOLDEN={val!r}')
+        self.assertFalse(wants_golden_update({}))
+
+    def test_empty_or_traceback_output_is_refused(self):
+        self.assertEqual(broken_outputs({'a': 'ok', 'b': '', 'c': ' \n', 'd': 'x\nTraceback (most recent call last):'}),
+                         ['b', 'c', 'd'])
+        self.assertEqual(broken_outputs({'a': 'ok'}), [])
 
 
 class WidthProperty(unittest.TestCase):
@@ -277,6 +318,43 @@ class Robustness(unittest.TestCase):
             self.assertNotIn('\u009b', o)
             self.assertNotIn('\u0085', o)
             self.assertIn('Opus31m5.5', strip(o))
+
+    def test_c1_controls_stripped_from_git_and_path(self):
+        """分支名来自 git 缓存、路径来自 $PWD，都没有 jq 的 \\p{Cc} 那一层：C locale 下
+        [[:cntrl:]] 认不出 UTF-8 编码的 C1（U+009B 在会处理 C1 的终端里就是 CSI），
+        恶意仓库的分支名 / 工作目录名可以注入控制序列。可打印的两字节字符不能被误删。"""
+        c1 = 'br\u009bX\u0085'
+        with Sandbox() as sb:
+            subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/' + c1],
+                           cwd=sb.repo, check=True, timeout=60)
+            sb.refresh(sb.repo)
+            # 路径走的是 $PWD：stdin 的 cwd 在 jq 里已被剔除，所以用一个带 C1 的进程工作目录、
+            # stdin 不给 cwd，让 cd -P . 后的 $PWD 原样带进来（这正是「$PWD 没有 jq 这一层」）
+            c1dir = os.path.join(sb.dir, 'q\u009bX\u0085')
+            os.makedirs(c1dir)
+            for loc in ('en_US.UTF-8', 'C'):
+                r = sb.render(sb.stdin(), raw=True, env={'LC_ALL': loc, 'LANG': loc})
+                self.assertEqual((r.returncode, r.stderr), (0, ''), loc)
+                for bad in ('\u009b', '\u0085'):
+                    self.assertNotIn(bad, r.stdout, f'{loc}：分支名里的 {bad!r} 漏进了输出')
+                self.assertIn('brX', strip(r.stdout))
+                d = sb.stdin()
+                del d['cwd']                      # sb.stdin 会把空 cwd 换回默认；删掉才让 $PWD 说话
+                r = subprocess.run(['bash', SCRIPT], input=json.dumps(d),
+                                   capture_output=True, text=True, cwd=c1dir,
+                                   env=dict(sb.env, COLUMNS='220', LC_ALL=loc, LANG=loc),
+                                   timeout=60)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), loc)
+                for bad in ('\u009b', '\u0085'):
+                    self.assertNotIn(bad, r.stdout, f'{loc}：路径里的 {bad!r} 漏进了输出')
+                self.assertIn('qX', strip(r.stdout))
+            # é = \xc3\xa9、U+00A0 = \xc2\xa0：不在 C1 范围，必须保留
+            subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/caf\u00e9\u00a0x'],
+                           cwd=sb.repo, check=True, timeout=60)
+            sb.refresh(sb.repo)
+            for loc in ('en_US.UTF-8', 'C'):
+                o = sb.render(sb.stdin(), env={'LC_ALL': loc, 'LANG': loc})
+                self.assertIn('caf\u00e9\u00a0x', strip(o), f'{loc}：合法两字节字符被误删')
 
     def test_config_with_crlf_and_bom(self):
         """Windows 编辑器存的配置：CRLF 行尾不能让 step 行被判非法，开头的 BOM 不能让首个键变成未知键。"""
@@ -508,6 +586,74 @@ class Semantics(unittest.TestCase):
             o = sb.render(sb.stdin(cache=300))
             self.assertIn('cache 5m', strip(o))
             self.assertEqual(color_of(o, 'cache 5m'), th['T_WARN'])
+
+    def test_negative_zero_percentages_render_as_zero(self):
+        """JSON 的 -0.0：jq 的 clamp / round / tostring 会打出「-0」，渲染出 ctx -0%、5h -0%。"""
+        with Sandbox() as sb:
+            d = sb.stdin(ctx=-0.0, q5=-0.0, spend={'used_percentage': -0.0, 'period': 'daily'})
+            r = sb.render(d, raw=True, env={'ANTHROPIC_BASE_URL': 'https://gw.example'})
+            o = strip(r.stdout)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertNotIn('-0', o)
+            for item in ('ctx 0%', '5h 0%', '今日 0%'):
+                self.assertIn(item, o)
+
+    def test_spend_limit_period_must_be_a_known_string(self):
+        """period 是数组 / 对象时 jq 的 index 会做子数组 / 键匹配（["daily"]、{"a":1} 都能通过
+        白名单），渲染出「限额」并把畸形参数传给助手；未知周期同样整项隐藏。"""
+        base = {'ANTHROPIC_BASE_URL': 'https://gw.example'}
+        with Sandbox() as sb:
+            for per in (['daily'], {'a': 1}, 'bogus'):
+                d = sb.stdin(spend={'used_percentage': 47, 'used_usd': 23.4, 'limit_usd': 50,
+                                    'period': per})
+                r = sb.render(d, env=base, raw=True)
+                o = strip(r.stdout)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), repr(per))
+                for bad in ('$23.40', '限额', '今日', '本周', '本月'):
+                    self.assertNotIn(bad, o, f'period={per!r} 时仍显示了花费限额')
+            d = sb.stdin(spend={'used_percentage': 47, 'used_usd': 23.4, 'limit_usd': 50,
+                                'period': 'daily'})
+            self.assertIn('今日 $23.40/$50.00', strip(sb.render(d, env=base)))
+
+    def test_unpriced_marker_only_when_there_are_unpriced_messages(self):
+        """费用后的「+」是「下限」标记：runpriced 为 0 / 缺失时不能出现，>0 才有。"""
+        with Sandbox() as sb:
+            for kw, plus in (({}, False), ({'runpriced': '0'}, False), ({'runpriced': '1'}, True)):
+                sb.write_tok('up', rcost='3.2100', **kw)
+                o = strip(sb.render(sb.stdin('up'),
+                                    env={'ANTHROPIC_BASE_URL': 'https://relay.example'}))
+                self.assertIn('$3.21', o, f'{kw}')
+                self.assertEqual('$3.21+' in o, plus, f'runpriced={kw.get("runpriced")!r}')
+
+    def test_risky_boundary_at_bad_at_is_kept_on_narrow_screen(self):
+        """risky 的 80 边界：恰好等于 BAD_AT 也算风险态，q7 的 drop 失效；79% 未到，窄屏下被 drop。"""
+        with Sandbox() as sb:
+            self.assertIn('7d', strip(sb.render(sb.stdin(q7=80), 60)),
+                          '恰好 80% 应算风险态，7d 不能被 drop')
+            self.assertNotIn('7d', strip(sb.render(sb.stdin(q7=79), 60)),
+                             '79% 未到风险态，60 列时本应被 drop（对照失效）')
+
+    def test_pl_boundary_at_crit_at(self):
+        """pl 的 95 边界：恰好等于 CRIT_AT（默认 95）就是强红，94 仍是普通红。
+        只有 tokyo-glass 的 T_CRIT 与 T_BAD 不同，正好用来区分。"""
+        with Sandbox(style='tokyo-glass') as sb:
+            th = sb.theme()
+            self.assertNotEqual(th['T_CRIT'], th['T_BAD'], '风格表变了：这条用例需要可区分的两级红')
+            for q, want in ((94, th['T_BAD']), (95, th['T_CRIT'])):
+                self.assertEqual(color_of(sb.render(sb.stdin(q5=q)), f'{q}%'), want, f'q5={q}')
+
+    def test_resets_at_equal_to_now_is_not_counted_down(self):
+        """resets_at == now：重置已到时倒计时与 spend_limit 都应隐藏（判定是 <=，不是 <）。"""
+        with Sandbox() as sb:
+            env = {'BASH_ENV': frozen_now(sb)}
+            d = sb.stdin(q5=60)
+            d['rate_limits']['five_hour']['resets_at'] = sb.now
+            o = strip(sb.render(d, env=env))
+            self.assertNotIn('↺', o, 'resets_at == now 仍显示了倒计时')
+            d = sb.stdin(spend={'used_percentage': 47, 'period': 'daily'})
+            d['rate_limits']['spend_limit']['resets_at'] = sb.now
+            o = strip(sb.render(d, env=dict(env, ANTHROPIC_BASE_URL='https://gw.example')))
+            self.assertNotIn('今日', o, 'resets_at == now 仍显示了花费限额')
 
 
 class OldBash(unittest.TestCase):
