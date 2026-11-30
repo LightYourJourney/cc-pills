@@ -245,8 +245,8 @@
   现状。替代品是 mod 的 `AgentRow` 渲染点，见下一节。
 - **迁移到 mod `cc-pills-agent-row`**（11-27）：`mods/agent-row`，分发用仓库根的
   `.claude-plugin/marketplace.json`（`/plugin install cc-pills-agent-row --marketplace
-  LightYourJourney/cc-pills`）。bash 面板保留到上游真正停用 `subagentStatusLine` 为止（11-30 用户裁定：只修 bug、不加功能；
-  此前写的是「保留一个版本作过渡」，而 1.0.9 之后已经又发了三个版本）；两者同时生效会画两行，所以
+  LightYourJourney/cc-pills`）。bash 面板保留到上游真正停用 `subagentStatusLine` 为止（11-30 用户裁定：只修 bug、不加功能）；
+  两者同时生效会画两行，所以
   README 要求装 mod 后删掉 `subagentStatusLine`。
   - **数据全部来自 `AgentInfo`**：描述取 `label`（模型写的进度摘要）否则 `description`，
     另加 model / effort / tokenCount / contextWindowSize / startTime / status。不再解析
@@ -354,16 +354,16 @@
   的写是冒烟用的临时目录（跑完即删）。
 - **五个状态词**：PASS / WARN / FAIL / SKIP / UNKNOWN。SKIP = 不适用；UNKNOWN = 取决于运行时
   stdin（如计费模式）。没有「差不多正常」这种中间态。
-- **FAIL 只留给「状态栏很可能不工作」**：环境依赖不满足、安装目录或副本缺失、settings
-  缺失 / 不可读 / 非普通文件 / 语法错误 / 未指向、缓存根不可用、主栏刷新锁目录含 `owner` 之外的
+- **FAIL 只留给「状态栏很可能不工作」**：环境依赖不满足、安装目录或副本缺失（目录不是目录、副本不是普通文件同样算）、settings
+  缺失 / 不可读 / 非普通文件 / 语法错误 / 未指向（`command` 不是字符串也算未指向）、缓存根不可用、主栏刷新锁目录含 `owner` 之外的
   异常文件（只清 `owner` 后 `rmdir`，不会自愈；仅有合法普通文件 `owner` 在已安装版本 `>= 1.0.9` 时为正常锁，`< 1.0.9` 仍判 FAIL，11-28 用户裁定）、
   显式 `--transcript` 不存在或不可读、冒烟失败。副本与仓库不一致、配置文件
   不可读、面板状态权限或类型不对是 WARN（能跑，只是跑的不是那一版 / 少一段）。主栏与面板的锁路径
   被普通文件 / 符号链接占住也是 WARN（11-22 用户裁定，此前 FAIL）：两边都先 `rm -f` 再抢锁，下一轮
   自愈；超过 `LOCK_STALE` 的空锁或仅含合法 `owner` 的锁是 PASS 附说明（活跃会话下一轮抢掉，已结束的由每日清理删，
   天数经 `--facts` 的 `cache_max_age` 取，不在诊断侧另抄）。
-- **判「能不能用」而不是「新不新」**：色板能上色（主题部分相同且 `P_CTX` 合法）就是 PASS，
-  chroma / 风格 / 格式版本不符只会触发后台重算；token 缓存超过 `TOK_STALE` 会让派生项消失，
+- **判「能不能用」而不是「新不新」**：色板首行相符且能上色（主题部分相同且 `P_CTX` 合法）是 PASS；
+  首行不符（chroma / 风格 / 格式版本）是 WARN 而不是 FAIL——能上色时只是本轮沿用旧色板、等后台重算；token 缓存超过 `TOK_STALE` 会让派生项消失，
   才是 WARN；无 `.ts` 的旧 token 缓存也报 WARN（刷新回填后才会隐藏，诊断抓的是这段静默陈旧），文案区分
   「有 .ts 且过期」（项已被隐藏）与「无 .ts 且陈旧」（本轮仍沿用、刷新回填后隐藏，不需要手工删）。
   这两种 WARN 只算**活跃会话**（11-22）：它的 transcript 在 `TOK_STALE` 内写过；已结束的会话缓存

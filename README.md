@@ -134,7 +134,8 @@ panel stays until upstream actually stops calling it — reinstall to switch bac
 Copy-install means the repo is the source of truth and the installed files are snapshots:
 re-run `bash install.sh` after pulling. `--with-conf` writes the example config only when you
 have no config file yet. `bash install.sh --check` reports drift; `--uninstall` removes the
-copies (and refuses if they were edited locally — add `--force` to remove them anyway).
+copies (and refuses if they differ from this checkout — edited locally, or not reinstalled after a
+pull — add `--force` to remove them anyway).
 
 ## Configure
 

@@ -1,6 +1,7 @@
 """并行跑测试：把各模块的用例按轮转切成 N 片，每片一个 `python3 -m unittest` 进程。
 
-每个渲染用例本来就在独立沙箱里（私有缓存根、临时 HOME），彼此不共享状态，可以并行。
+每个渲染用例本来就在独立沙箱里（私有缓存根、XDG 配置、隔离的 git 配置；HOME 仍是真实的），
+彼此不共享状态，可以并行。
 对时序敏感的模块（tokens 的共享时间预算、subagent 的并发抢锁）在并行段之后串行跑，
 免得被别的分片抢 CPU 而误报。用法见 run_tests.sh。
 """
@@ -16,6 +17,8 @@ SERIAL = ['test_tokens', 'test_subagent']
 
 
 def test_ids(mods):
+    """模块里全部用例的 id。导入时 `sys.exit(0)` 之类的 SystemExit 会穿过 loadTestsFromNames、
+    让整个汇总以 0 退出（什么都没跑也是绿的），所以在这里接住、按导入失败处理。"""
     out = []
 
     def walk(s):
@@ -24,7 +27,10 @@ def test_ids(mods):
                 walk(t)
             else:
                 out.append(t.id())
-    walk(unittest.defaultTestLoader.loadTestsFromNames(mods))
+    try:
+        walk(unittest.defaultTestLoader.loadTestsFromNames(mods))
+    except SystemExit as e:
+        raise ImportError(f'导入测试模块时退出（SystemExit {e.code!r}）：{" ".join(mods)}') from None
     return out
 
 
@@ -62,7 +68,11 @@ def main():
         except ValueError:
             print('CCPILLS_JOBS 必须是正整数', file=sys.stderr)
             return 2
-    ids = test_ids(PARALLEL)
+    try:
+        ids, serial_n = test_ids(PARALLEL), len(test_ids(SERIAL))
+    except ImportError as e:
+        print(e)
+        return 1
     jobs = min(jobs, len(ids))
     shards = [ids[i::jobs] for i in range(jobs)]
     print(f'并行段：{len(ids)} 项，{len(shards)} 片', flush=True)
@@ -81,6 +91,11 @@ def main():
         if code:
             rc = 1
             print(text, flush=True)
+    # 各片实际跑的项数之和必须等于分出去的：用例里 os._exit(0) 之类会让一片提前以 0 退出，
+    # 只看返回码就把没跑的用例当成通过
+    if rc == 0 and total != len(ids) + serial_n:
+        rc = 1
+        print(f'实际跑了 {total} 项，应为 {len(ids) + serial_n} 项（有分片提前退出）', flush=True)
     # 跳过数要打出来：成功时不打印 unittest 原文，CI 日志里只能靠这一行看出有没有用例被跳过
     print(f'共 {total} 项，跳过 {skipped} 项：{"OK" if rc == 0 else "FAILED"}', flush=True)
     return rc

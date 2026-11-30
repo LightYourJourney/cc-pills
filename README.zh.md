@@ -118,7 +118,7 @@ Claude Code ≥ 2.1.330（更早的版本没核实过有没有 `AgentRow`）。
 
 复制安装意味着仓库是源、线上文件是快照：`git pull` 之后要重新跑一次 `bash install.sh`。
 `--with-conf` 只在还没有配置文件时写入示例配置。`bash install.sh --check` 检查两边是否一致；
-`--uninstall` 删除线上副本（本地改过则拒绝，加 `--force` 照删）。
+`--uninstall` 删除线上副本（与仓库当前版本不同——本地改过，或 pull 之后没重装——则拒绝，加 `--force` 照删）。
 
 ## 配置
 
