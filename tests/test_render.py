@@ -356,6 +356,31 @@ class Robustness(unittest.TestCase):
                 o = sb.render(sb.stdin(), env={'LC_ALL': loc, 'LANG': loc})
                 self.assertIn('caf\u00e9\u00a0x', strip(o), f'{loc}：合法两字节字符被误删')
 
+    def test_c1_strip_repeats_until_no_new_sequence_forms(self):
+        """\\xc2 \\xc2\\x80 \\x9b：删掉中间那一对之后，剩下的 \\xc2 与 \\x9b 又拼出一个 C1（CSI）。
+        只删一轮会把它留在输出里。分支名可以是任意字节，按字节比对。"""
+        with Sandbox() as sb:
+            subprocess.run([b'git', b'symbolic-ref', b'HEAD', b'refs/heads/b\xc2\xc2\x80\x9bz'],
+                           cwd=sb.repo, check=True, timeout=60, env=sb.env)
+            sb.refresh(sb.repo)
+            for loc in ('en_US.UTF-8', 'C'):
+                r = subprocess.run(['bash', SCRIPT], input=json.dumps(sb.stdin()).encode(),
+                                   capture_output=True, timeout=60,
+                                   env=dict(sb.env, COLUMNS='220', LC_ALL=loc, LANG=loc))
+                self.assertEqual((r.returncode, r.stderr), (0, b''), loc)
+                self.assertNotIn(b'\xc2\x9b', r.stdout, f'{loc}：删一轮后拼出的 CSI 漏进了输出')
+                self.assertNotIn(b'\xc2\x80', r.stdout, loc)
+                self.assertIn(b'bz', r.stdout, loc)
+
+    def test_empty_home_does_not_turn_absolute_paths_into_home_paths(self):
+        """HOME 为空时 "$HOME"/* 就是 /*：/usr/lib 会被显示成 ~/usr/lib。"""
+        with Sandbox() as sb:
+            r = sb.render(sb.stdin(cwd='/usr/lib'), raw=True, env={'HOME': ''})
+            o = strip(r.stdout)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertIn('/usr/lib', o)
+            self.assertNotIn('~', o)
+
     def test_config_with_crlf_and_bom(self):
         """Windows 编辑器存的配置：CRLF 行尾不能让 step 行被判非法，开头的 BOM 不能让首个键变成未知键。"""
         with Sandbox() as sb:
@@ -507,6 +532,23 @@ class Semantics(unittest.TestCase):
                                                 'period': 'monthly'}), env=base))
             self.assertIn('用尽', o)
 
+    def test_today_is_hidden_only_by_a_daily_gateway_limit(self):
+        """按日的网关限额替掉「今日」（同一件事）；按周 / 按月 / 周期未知时今日金额仍显示，
+        CC Switch 的日限额项不与网关限额并排（网关优先）。"""
+        base = {'ANTHROPIC_BASE_URL': 'https://gw.example'}
+        sp = {'used_percentage': 47, 'used_usd': 23.4, 'limit_usd': 50}
+        with Sandbox() as sb:
+            for tok in ({'rtoday': '8'}, {'rtoday': '8', 'rlimit': '20'}):
+                sb.write_tok('t1', rcost='12', **tok)
+                o = strip(sb.render(sb.stdin(spend=dict(sp, period='daily')), 300, env=base))
+                self.assertIn('今日 $23.40/$50.00', o)
+                self.assertNotIn('$8.00', o, f'{tok}：按日限额下不该再有今日金额')
+                for per, label in (('weekly', '本周'), ('monthly', '本月'), (None, '限额')):
+                    o = strip(sb.render(sb.stdin(spend=dict(sp, period=per)), 300, env=base))
+                    self.assertIn(f'{label} $23.40/$50.00', o, f'{tok} {per}')
+                    self.assertIn('$8.00', o, f'{tok} {per}：今日金额被网关限额盖掉了')
+                    self.assertNotIn('$8.00/$20.00', o, f'{tok} {per}：日限额项不该与网关限额并排')
+
     def test_mode_detection(self):
         with Sandbox() as sb:
             o = strip(sb.render(sb.stdin()))
@@ -599,21 +641,24 @@ class Semantics(unittest.TestCase):
                 self.assertIn(item, o)
 
     def test_spend_limit_period_must_be_a_known_string(self):
-        """period 是数组 / 对象时 jq 的 index 会做子数组 / 键匹配（["daily"]、{"a":1} 都能通过
-        白名单），渲染出「限额」并把畸形参数传给助手；未知周期同样整项隐藏。"""
+        """period 类型不对（数组 / 对象 / 数字）整项隐藏：jq 的 index 对数组 / 对象入参做子数组 / 键匹配，
+        ["daily"]、{"a":1} 都能通过白名单，畸形值会一路传给 token 助手。缺失或不认识的周期则照常显示，
+        标签退成「限额」。"""
         base = {'ANTHROPIC_BASE_URL': 'https://gw.example'}
+        sp = {'used_percentage': 47, 'used_usd': 23.4, 'limit_usd': 50}
         with Sandbox() as sb:
-            for per in (['daily'], {'a': 1}, 'bogus'):
-                d = sb.stdin(spend={'used_percentage': 47, 'used_usd': 23.4, 'limit_usd': 50,
-                                    'period': per})
-                r = sb.render(d, env=base, raw=True)
+            for per in (['daily'], {'a': 1}, 7, True):
+                r = sb.render(sb.stdin(spend=dict(sp, period=per)), env=base, raw=True)
                 o = strip(r.stdout)
                 self.assertEqual((r.returncode, r.stderr), (0, ''), repr(per))
                 for bad in ('$23.40', '限额', '今日', '本周', '本月'):
                     self.assertNotIn(bad, o, f'period={per!r} 时仍显示了花费限额')
-            d = sb.stdin(spend={'used_percentage': 47, 'used_usd': 23.4, 'limit_usd': 50,
-                                'period': 'daily'})
-            self.assertIn('今日 $23.40/$50.00', strip(sb.render(d, env=base)))
+            for d in (dict(sp), dict(sp, period='bogus'), dict(sp, period=None)):
+                r = sb.render(sb.stdin(spend=d), env=base, raw=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), repr(d))
+                self.assertIn('限额 $23.40/$50.00', strip(r.stdout), repr(d))
+            self.assertIn('今日 $23.40/$50.00',
+                          strip(sb.render(sb.stdin(spend=dict(sp, period='daily')), env=base)))
 
     def test_unpriced_marker_only_when_there_are_unpriced_messages(self):
         """费用后的「+」是「下限」标记：runpriced 为 0 / 缺失时不能出现，>0 才有。"""

@@ -654,11 +654,9 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
   def clamp: (if . < 0 then 0 elif . > 100 then 100 else . end) + 0;
   # 额度取整：未满 100 的不进位到 100——「用尽」只在已用 ≥ 100% 时显示，99.6 不算
   def pct: if . < 100 then ([round, 99] | min) else round end;
-  # 网关 spend_limit 的 period 只认三个周期。数组 / 对象入参下 index 会做子数组或键匹配
-  # （["daily"]、{"a":1} 都能通过白名单），所以先要求字符串；不合法整项隐藏，绝不把畸形
-  # 参数（sparg）传给 token 助手。
-  def okperiod: . as $p
-    | if ($p | type) == "string" and (["daily", "weekly", "monthly"] | index($p)) != null then $p else null end;
+  # 网关 spend_limit 的 period 只认三个周期。入参只能是字符串或 null（调用处先按类型把关）：
+  # 数组 / 对象入参下 index 会做子数组或键匹配，["daily"]、{"a":1} 都能通过这份白名单。
+  def okperiod: . as $p | if (["daily", "weekly", "monthly"] | index($p)) != null then $p else null end;
   def quota($q):                              # → [已用%, 重置倒计时, "已用,resets_at"]
     if ($q.used_percentage | num) == null then ["-", "-", "-"]
     else [ ($q.used_percentage | clamp | pct | tostring),
@@ -667,11 +665,14 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
            (if ($q.resets_at | num) == null then "-"
             else "\($q.used_percentage | clamp),\($q.resets_at)" end) ] end;
   obj as $in | ($in.context_window | obj) as $cw | ($in.prompt_cache | obj) as $p |
-  # period 不合法（含缺失）时把整份 spend_limit 当不存在：一处收口，显示与 sparg 都不会漏。
+  # period 在这里一处收口：缺失 / 不认识的周期（上游以后加别的）按没有周期处理——照常显示
+  # 「限额 N%」，只是不外推节奏；类型就不对（数组 / 对象 / 数字）说明整份数据不可信，整项隐藏。
+  # 这样显示与传给 token 助手的 sparg 都只会见到三个周期之一或 null。
   ($in.rate_limits | obj) as $rl | ($in.cost | obj) as $c |
   ($rl.spend_limit | obj
    | if (.resets_at | num) != null and .resets_at <= $now then {} else . end
-   | if (.period | okperiod) == null then {} else . end) as $sl |
+   | (.period | type) as $t
+   | if $t == "string" or $t == "null" then .period = (.period | okperiod) else {} end) as $sl |
   # ctx 先取整再比阈值：显示 70% 就该是黄（约束 13 同理，显示值与着色同源）
   (if ($cw.used_percentage | num) != null then ($cw.used_percentage | clamp | round)
    elif ($cw.remaining_percentage | num) != null then (100 - $cw.remaining_percentage | clamp | round)
@@ -702,7 +703,7 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
     ($in.session_id // "-"),
     # 网关花费限额 rate_limits.spend_limit（官方 schema：已用可超过 100；resets_at 已过则不出现）
     (if ($sl.used_percentage | num) == null then "-" else ($sl.used_percentage | if . < 0 then 0 elif . > 999 then 999 else . + 0 end | pct | tostring) end),
-    (if ($sl.used_percentage | num) == null or ($sl.resets_at | num) == null then "-"
+    (if ($sl.used_percentage | num) == null or ($sl.resets_at | num) == null or $sl.period == null then "-"
      else "\($sl.used_percentage),\($sl.resets_at),\($sl.period)" end),
     ($sl.period // "-"),
     (if ($sl.used_usd | nn) == null then "-" else ($sl.used_usd | tostring) end),
@@ -1125,9 +1126,11 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   money "$r_cost"; c=$MONEY; [ "${r_unpriced:-0}" -gt 0 ] 2>/dev/null && c="${c}+"
   item cost usd ACC "$c"
   item rate usd SEC "$p_rate"
-  if [ -n "$sp" ]; then
-    :                                          # 网关花费限额优先于 CC Switch 日限额（见下）
-  elif [ -n "$r_limit" ] && [ -n "$r_today" ]; then
+  # 网关花费限额优先于 CC Switch 日限额（见下）。按日的网关限额与「今日」说的是同一件事，只留
+  # 限额那一项；按周 / 按月（或周期未知）时今日金额照常显示，否则看不到今天花了多少
+  if [ -n "$sp" ] && [ "$spper" = daily ]; then
+    :
+  elif [ -z "$sp" ] && [ -n "$r_limit" ] && [ -n "$r_today" ]; then
     money "$r_today"; t1=$MONEY; money "$r_limit"
     pl "$dlv"; item day  day "$R" "${t1}/${MONEY}"
     al "$dlv"; outtxt "$dout"; item dout day "$R" "$OT" "!"

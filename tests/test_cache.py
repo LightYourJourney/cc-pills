@@ -194,7 +194,9 @@ class ContentSafety(CacheBase):
     def test_comp_must_be_a_short_decimal(self):
         """comp 要进 [ -gt ]：非数字 / 超过 9 位会让 [ ] 报「需要整数」写 stderr；前导零按十进制规范化。"""
         with Sandbox() as sb:
+            # 2^64 + 1：不限位数的话 $((10#…)) 会静默回绕成 1，显示「↻1」
             for comp, want in (('x', ''), ('1.5', ''), ('9999999999999999999', ''),
+                               ('18446744073709551617', ''), ('1000000000', ''), ('999999999', '↻999999999'),
                                ('000', ''), ('007', '↻7'), ('3', '↻3')):
                 sb.write_tok('cp', comp=comp)
                 r = sb.render(sb.stdin('cp', q5=20), raw=True)
@@ -644,6 +646,19 @@ class Hardening(CacheBase):
         self.assertEqual(f_['slt'], f'/tmp/claude-sl-{os.getuid()}')
         self.assertEqual(f_['slt_explicit'], '0')
 
+    def test_relative_tmpdir_is_pinned_to_the_starting_directory(self):
+        """相对的 TMPDIR 与相对的 CLAUDE_SL_TMP 一样要在入口钉成绝对路径（后台刷新会 cd）。
+        只跑 --facts：不建目录，也碰不到真实的缓存根。"""
+        base = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        env = {k: v for k, v in self.env.items() if k not in ('TMPDIR', 'CLAUDE_SL_TMP', 'PWD')}
+        r = subprocess.run(['bash', SCRIPT, '--facts'], capture_output=True, text=True, cwd=base,
+                           stdin=subprocess.DEVNULL, env=dict(env, TMPDIR='rel/'), timeout=20)
+        f_ = dict(l.split('=', 1) for l in r.stdout.splitlines() if '=' in l)
+        self.assertEqual(r.stderr, '')
+        self.assertEqual(f_['slt'], f'{base}/rel/claude-sl-{os.getuid()}')
+        self.assertEqual(os.listdir(base), [], '--facts 不该建目录')
+
 
 class RefreshState(unittest.TestCase):
     """后台刷新的时间状态机：git 缓存的 TTL 与 HEAD 失效、残锁接管、色板失败退避、token 助手节流。
@@ -812,17 +827,54 @@ class RefreshState(unittest.TestCase):
             os.makedirs(slt, mode=0o700)
             os.makedirs(other)
             subprocess.run(['git', 'init', '-q', '.'], cwd=other, check=True, timeout=60, env=sb.env)
+            # 带上 transcript，让 token 助手也跑：它自己读环境里的 CLAUDE_SL_TMP，只在 bash 里改
+            # 局部变量而不回写环境的话，助手在 cd 之后会把状态文件写到 other/slt
+            tp = os.path.join(sb.dir, 'rel.jsonl')
+            with open(tp, 'w') as f:
+                f.write(json.dumps({'type': 'assistant', 'timestamp': '2026-10-28T06:00:00Z',
+                                    'message': {'id': 'm1', 'model': 'claude-opus-5-5',
+                                                'stop_reason': 'end_turn',
+                                                'usage': {'input_tokens': 10, 'output_tokens': 1,
+                                                          'cache_creation_input_tokens': 0,
+                                                          'cache_read_input_tokens': 0}}}) + '\n')
             env = dict(sb.env, CLAUDE_SL_TMP='slt')
-            r = subprocess.run(['bash', SCRIPT, '--refresh', other, '-', 'rel', 'sub'],
+            r = subprocess.run(['bash', SCRIPT, '--refresh', other, tp, 'rel', 'sub', '1.5'],
                                cwd=base, env=env, capture_output=True, timeout=60)
             self.assertEqual(r.returncode, 0)
             files = os.listdir(slt)
+            self.assertIn('claude-sl-tok-rel.cache', files)
+            self.assertIn('claude-statusline-rel.json', files, 'token 助手的状态文件没落在 base/slt')
             self.assertTrue(any(f.startswith('claude-sl-git-') for f in files),
                             f'git 缓存没写进 base/slt：{files}')
             self.assertFalse(any(f.startswith('claude-sl-lock-') for f in files),
                              '刷新锁留成了残锁')
             self.assertFalse(os.path.exists(os.path.join(other, 'slt')),
                              '相对路径被带到了 cd 之后的目录')
+
+    def test_relative_slt_reaches_the_spawned_refresh_as_absolute(self):
+        """同步路径先 cd 到工作目录、最后才派生后台刷新：环境里的 CLAUDE_SL_TMP 还是相对路径的话，
+        刷新进程会对着工作目录解析它，找不到缓存根就直接退出，git 缓存永远写不出来。"""
+        with Sandbox(conf_extra='status_page = off') as sb:
+            base, other = os.path.join(sb.dir, 'base'), os.path.join(sb.dir, 'other')
+            slt = os.path.join(base, 'slt')
+            os.makedirs(slt, mode=0o700)
+            os.makedirs(other)
+            subprocess.run(['git', 'init', '-q', '.'], cwd=other, check=True, timeout=60, env=sb.env)
+            env = {k: v for k, v in sb.env.items() if k != 'CLAUDE_SL_NO_REFRESH'}
+            r = subprocess.run(['bash', SCRIPT], input=json.dumps(sb.stdin(cwd=other)), cwd=base,
+                               env=dict(env, CLAUDE_SL_TMP='slt', COLUMNS='200'),
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                files = os.listdir(slt)
+                if any(f.startswith('claude-sl-git-') for f in files) \
+                        and not any(f.startswith('claude-sl-lock-') for f in files):
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail(f'后台刷新没把 git 缓存写进 base/slt（或锁没放）：{os.listdir(slt)}')
+            self.assertFalse(os.path.exists(os.path.join(other, 'slt')))
 
     def test_index_change_invalidates_git_cache_within_ttl(self):
         """git add 只改 .git/index、不动 HEAD：TTL 内也要重算，否则暂存的新文件最多晚 5 秒才显示。"""
