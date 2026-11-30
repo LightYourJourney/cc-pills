@@ -501,6 +501,22 @@ class Install(unittest.TestCase):
                 self.assertIn('互斥', r.stderr)
                 self.assertTrue(os.path.exists(installed), f'{args} 把已安装副本删了')
 
+    def test_unusable_target_refuses_before_touching_installed_copies(self):
+        """某个目标路径是目录 / 非普通文件时整体拒绝（12-01 用户裁定）：逐个处理的话前面的
+        文件已经覆盖、到这个才失败，主脚本与助手版本错开。"""
+        dst = os.path.join(self.dest, 'statusline-command.sh')
+        with open(dst, 'w') as f:
+            f.write('OLD-COPY\n')
+        os.makedirs(os.path.join(self.dest, 'statusline-theme.py'))   # 排在主脚本之后
+        r = self.run_sh()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('是目录', r.stderr)
+        self.assertIn('未安装任何副本', r.stderr)
+        with open(dst) as f:
+            self.assertEqual(f.read(), 'OLD-COPY\n', '目标不可用时改动了别的已安装副本')
+        self.assertFalse(os.path.exists(os.path.join(self.dest, 'statusline-tokens.py')))
+        self.assertFalse([n for n in os.listdir(self.dest) if '.bak.' in n], '留下了备份')
+
     def test_missing_source_file_refuses_before_touching_installed_copies(self):
         """src/ 缺文件时不能半装：cmp -s 对缺失的源返回 2（被当成「不同」），会先备份、
         再 cp 失败，留下半装状态和一个多余的 .bak。现在循环开始前整体拒绝、退出 1。"""

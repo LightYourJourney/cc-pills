@@ -109,19 +109,21 @@ install)
   check_deps || exit 1
   # 先确认源文件齐全：缺一个就在循环里半路失败（cmp -s 对缺失的源返回 2，被当成「不同」，
   # 先把线上副本备份、再 cp 失败），留下半装状态和一个多余备份
+  # 目标路径同理：某个是目录 / 非普通文件时逐个处理会先覆盖前面的、到它才失败，主脚本与
+  # 助手版本错开（12-01 用户裁定整体拒绝）。断链与指向普通文件的链接照常处理，不算不可用。
   for f in "${FILES[@]}"; do
     [ -f "$REPO/src/$f" ] || { echo "缺少源文件：$REPO/src/${f}（需要在完整的仓库里运行），未安装任何副本" >&2; exit 1; }
+    dst=$DEST/$f
+    if [ -d "$dst" ]; then
+      echo "安装失败：${dst} 是目录（不覆盖），未安装任何副本" >&2; exit 1
+    elif [ -e "$dst" ] && [ ! -f "$dst" ]; then
+      echo "安装失败：${dst} 不是普通文件，未安装任何副本" >&2; exit 1
+    fi
   done
   mkdir -p "$DEST" || exit 1
   rc=0
   for f in "${FILES[@]}"; do
     src=$REPO/src/$f; dst=$DEST/$f
-    if [ -d "$dst" ]; then
-      echo "  安装失败：${dst} 是目录（不覆盖）" >&2; rc=1; continue
-    fi
-    if [ -e "$dst" ] && [ ! -f "$dst" ]; then
-      echo "  安装失败：${dst} 不是普通文件" >&2; rc=1; continue
-    fi
     if [ -f "$dst" ] && ! cmp -s "$src" "$dst"; then
       if bak=$(mktemp "$dst.bak.$(date +%Y%m%d%H%M%S).XXXXXX") && cp -p "$dst" "$bak"; then
         echo "  备份旧副本 → $bak"
