@@ -140,7 +140,10 @@ export const register: Register = on => {
     if (tokens !== null && tokens > 0) {
       let s = `tok ${kfmt(tokens)}`
       if (rate !== null && rate >= 1) {
-        s += rate >= 1000 ? ` ↑${(Math.floor(rate / 100) / 10).toFixed(1)}k/s` : ` ↑${Math.round(rate)}/s`
+        // 999.5 起就走 k 格式（四舍五入到 0.1k）：否则 999.7 会被 round 成四位的 ↑1000/s
+        s += rate >= 999.5
+          ? ` ↑${(Math.round(rate / 100) / 10).toFixed(1)}k/s`
+          : ` ↑${Math.round(rate)}/s`
       }
       parts.push(s)
     }

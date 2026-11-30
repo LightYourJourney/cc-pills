@@ -294,6 +294,16 @@ test('a rate is dropped once the reading stops changing, and compaction resets i
   expect(await render({ id: 'hold', tokenCount: 45_000 })).toContain('↑1.0k/s')
 })
 
+test('a rate just below 1000 renders as 1.0k/s instead of 1000/s', async ($, on) => {
+  // kfmt 已防四位尾数，速率没防：999.7 tok/s 会被 round 成四位的 ↑1000/s
+  const [tick, render] = clocked($, on, 1_700_000_400_000)
+  await render({ id: 'r999', tokenCount: 100_000 })
+  tick(1000)
+  const text = await render({ id: 'r999', tokenCount: 100_999.7 })
+  expect(text).toContain('↑1.0k/s')
+  expect(text).not.toContain('↑1000/s')
+})
+
 test('a budget of two or three columns drops the description instead of a stub', async ($, on) => {
   const body = harness($, on)
   const bare = { tokenCount: 0, contextWindowSize: undefined, effort: undefined, startTime: undefined }

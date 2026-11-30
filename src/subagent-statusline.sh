@@ -35,9 +35,9 @@
 # ----------------------------------------------------------------------
 #   - ctx 段需 contextWindowSize/tokenCount（v2.1.205+，模型未解析时缺失）
 #   - effort 段需 v2.1.214+，继承会话档位时缺失
-#   - 时长段仅在 startTime 为可信 epoch 毫秒（>1e12）且任务 running/pending
-#     时显示；速率段仅在有上个变化点、间隔 ≥1s、读数增加且 ≥1 tok/s 时显示，读数
-#     不变时沿用上一段、10 秒后隐藏
+#   - 时长段仅在 startTime 为可信 epoch 毫秒（>1e12）且任务处于活跃态（running /
+#     pending / waiting / 空状态）时显示；速率段仅在有上个变化点、间隔 ≥1s、读数增加
+#     且 ≥1 tok/s 时显示，读数不变时沿用上一段、10 秒后隐藏
 #
 # 状态文件：显式 CLAUDE_SUBAGENT_SL_STATE 优先；否则跟随主栏缓存根——
 #   $CLAUDE_SL_TMP/claude-subagent-sl-<uid>.json（调用方建好目录），或
@@ -46,8 +46,10 @@
 #   覆盖别家条目）；抢锁超过 1s 就放弃本次写回。条目超 600s 剪枝，mkstemp/mktemp + mv
 #   原子替换，状态文件 0600；条目 = tokenCount 上次变化的 (t, k) 与那一段的速率 r，
 #   读数不变就不动（事件驱动的密集重跑不冲刷速率基线）。
-#   锁路径被普通文件 / 符号链接占住时先清掉再重试；残锁超过 5s 后回收，但有 owner 且
-#   持有者 PID 仍存活时只放弃本轮、不动别人的锁；超过 60s 的不看 PID 直接回收（PID 复用）。
+#   锁路径被普通文件 / 符号链接占住时先清掉再重试；mtime 取不到（锁刚被释放）就重试、不当 0；
+#   残锁超过 5s 后回收，但有 owner 且持有者 PID 仍存活时只放弃本轮、不动别人的锁；mtime 在
+#   未来（时钟回拨）时也按超过 5s 处理，但同样要看 PID；只有真实算出的锁龄超过 60s 才不看
+#   PID 直接回收（PID 复用）。
 #   锁里记 owner（PID.token），释放只删自己的锁。
 #   写回失败落 STATE.fail（单行 "epoch 原因码"），成功写回时删除；原因码供诊断工具解码。
 #   显式 CLAUDE_SUBAGENT_SL_STATE 时标记同样落在状态文件旁，生命周期归调用方。
@@ -111,7 +113,9 @@ is_obj "$prev" || prev='{}'
 initprev=$prev                              # 锁内重读后与它比较：未变就省一次 jq
 
 # ── 渲染各行 ────────────────────────────────────────────────────────────
-printf '%s' "$input" | jq -c --argjson prev "$prev" '
+# 渲染 jq 的第一行先输出它取的时刻，写回用同一个时刻：两边各取一次 now 时，中间抢锁的
+# 等待会让状态里记下的速率与刚显示的对不上（实测显示 ↑2.1k/s、状态记 1788）。
+rendered=$(printf '%s' "$input" | jq -nc --argjson prev "$prev" '
   # 显示宽度：与主栏 dw() 同一模型——1/2 字节 UTF-8 字符各占 1 列，3/4 字节占 2 列。
   # jq 的 length 数的是码点，中文与 emoji 只算 1，按它分预算会让中文描述超宽，
   # 面板于是把行尾（tok、ctx 剩余、时长）裁掉。
@@ -144,7 +148,13 @@ printf '%s' "$input" | jq -c --argjson prev "$prev" '
           | .s) as $pre
          | if $pre == "" then "" else ($pre + "…") end
     end;
-  (.columns | if type == "number" and . > 0 then . else 120 end) as $cols
+  # 只取第一条 input（-n + input）：多值 stdio 是输入违约、写回也拒收；按流处理会让 now
+  # 行每个值输出一次，多出来的数字行漏到 stdout。
+  input as $in
+  | now as $now
+  | $now,
+  ($in
+  | (.columns | if type == "number" and . > 0 then . else 120 end) as $cols
   | (.tasks // [])[]
   # 逐行兜底：某个 task 的字段类型不对（tokenCount 是字符串、description 是数字……）只让那一行
   # 回到默认渲染；不兜的话整个 jq 中止，坏行之后的行全部丢失
@@ -189,8 +199,9 @@ printf '%s' "$input" | jq -c --argjson prev "$prev" '
          elif (($p.r | type) == "number") and $dt < 10 then $p.r
          else null end
      else null end) as $r
+  # 999.5 起就走 k 格式（round 到 0.1k）：否则 999.7 会被 round 成四位的 ↑1000/s
   | (if $r == null or $r < 1 then null
-     elif $r >= 1000 then ((($r / 100) | floor) as $t | "↑\($t / 10 | floor).\($t % 10)k/s")
+     elif $r >= 999.5 then ((($r / 100) | round) as $t | "↑\($t / 10 | floor).\($t % 10)k/s")
      else "↑\($r | round)/s" end) as $rateS
 
   # ── 其余各段（纯文本，无 ANSI——面板会把转义码当字面文本显示）─────────
@@ -213,8 +224,13 @@ printf '%s' "$input" | jq -c --argjson prev "$prev" '
        (if $durS != null then $durS else empty end)
      ] | join(" · ")) as $tail
   | (if $st != "" and $st != "running" then " [\($st)]" else "" end) as $stTag
-  | (if $name != "" then "\($name) " else "" end) as $head
   | (if $tail != "" then "  — " + $tail else "" end) as $sepTail
+  # 名字也按显示宽度截断：名字优先级低于尾段，超宽时先裁名字，否则长名字会顶着整行超出 columns
+  | ($cols - ($sepTail | dw) - ($stTag | dw)) as $headBudget
+  | (if $name == "" then ""
+     else ($name | cut($headBudget - 1)) as $nm
+       | if $nm == "" then "" else ($nm + " ") end
+     end) as $head
 
   # ── 描述按剩余显示宽度截断（截断符 …）────────────────────────────────
   # 预算用各段实际拼出的字符串算，不再用魔法数（— 在 dw 里就算 2 列）；$tail 里有
@@ -225,14 +241,23 @@ printf '%s' "$input" | jq -c --argjson prev "$prev" '
 
   | select(($line + $stTag) != "")            # 什么都没有可显示：不输出，这一行回到默认渲染
   | { id: .id, content: ($line + $stTag) }
-  ) catch empty
-' 2>/dev/null
+  ) catch empty)
+' 2>/dev/null)
+# 第一行是渲染时刻，只喂给写回、不能出现在 stdout；渲染失败或没有行时什么都不打印。
+n=""
+case $rendered in
+  *$'\n'*) n=${rendered%%$'\n'*}; rendered=${rendered#*$'\n'} ;;
+  '') ;;
+  *) n=$rendered; rendered="" ;;
+esac
+[ -n "$rendered" ] && printf '%s\n' "$rendered"
 
 # ── 状态写回（共享合并、600s 剪枝、读数变化才推进基线、原子替换）────────
 # 读-改-写全程持锁，锁内重新读取状态：否则两个实例都用开始时的快照，后写者会覆盖
 # 先写者的条目。抢不到锁（1s）就放弃本次写回——宁少一帧速率，也不丢别人的更新。
 # 锁里记 owner（PID.token）：释放只删自己的锁；残锁超 5s 后回收，有 owner 且持有者
-# PID 仍存活时不抢（owner 缺失说明创建者没走到那步，直接回收），超过 60s 的一律回收。
+# PID 仍存活时不抢（owner 缺失说明创建者没走到那步，直接回收）；未来 mtime 同样看 PID，
+# 只有真实锁龄超过 60s 的一律回收（PID 复用）。
 sdir=${STATE%/*}; [ "$sdir" = "$STATE" ] && sdir=.
 # 写回失败落 STATE.fail（单行 "epoch 原因码"），供诊断工具读取，不再推演锁目录。
 # 标记是符号链接时先删链接本身：mv -f 对「指向目录的链接」会把文件搬进目标目录。
@@ -248,21 +273,30 @@ mark_fail() {
 }
 # 空 stdin（手工运行）没有可记的 task；目录不可写时 mkdir 必然失败——两种情况都不抢锁，
 # 免得白等 1 秒，也不把它们记成写回失败（后者由诊断的 缓存/后台刷新 报）。
-lock="$STATE.lock"; got=0; tried=0; nowsec=""
+lock="$STATE.lock"; got=0; tried=0
 if [ -n "$input" ] && [ "$state_ok" = 1 ] && [ ! -d "$STATE" ] && [ -d "$sdir" ] && [ -w "$sdir" ]; then
   tried=1
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     if mkdir "$lock" 2>/dev/null; then got=1; break; fi
-    [ -n "$nowsec" ] || nowsec=${EPOCHSECONDS:-$(date +%s)}   # 只在抢锁失败时才取时间
+    # 每次失败都重取：等待期间锁可能换主人，新锁的 mtime 会落在缓存的时刻之后
+    nowsec=${EPOCHSECONDS:-$(date +%s)}
     # 锁路径被普通文件 / 符号链接占住时 mkdir 永远失败：不是我们的锁，直接清掉重试。
     if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -d "$lock" ]; }; then
       rm -f "$lock" 2>/dev/null; continue
     fi
-    lt=$(mtime "$lock"); lt=${lt:-0}; [ "$lt" -gt "$nowsec" ] && lt=0
+    lt=$(mtime "$lock")
+    # 锁恰好在 mkdir 与 stat 之间被释放：取不到 mtime 不代表锁很老，重试。按 0 算会把锁龄
+    # 算成整个 epoch，跳过 PID 检查去 rm 一把刚被别人建起来的新锁。
+    [ -n "$lt" ] || { sleep 0.05; continue; }
+    if [ "$lt" -gt "$nowsec" ]; then
+      # 未来 mtime（时钟回拨 / 跨秒换主人）：按「超过 5 秒」处理，但仍要看 PID——
+      # 「超过 60 秒不看 PID」只适用于真实算出来的锁龄。
+      lt=$((nowsec - 5))
+    fi
     if [ $((nowsec - lt)) -ge 5 ]; then
-      # 超 5 秒或未来 mtime 的残锁：持有者 PID 还活着就继续等，否则回收（无 owner 说明创建者
-      # 没走到写 owner 那步）。超过 60 秒的不再看 PID：合法持有者只持锁几十毫秒，那个 PID 多半
-      # 已被无关的长寿进程复用——照旧等下去，所有会话的写回都会失败、每轮白等 1 秒，直到它退出。
+      # 超 5 秒的残锁：持有者 PID 还活着就继续等，否则回收（无 owner 说明创建者没走到写 owner
+      # 那步）。超过 60 秒的不再看 PID：合法持有者只持锁几十毫秒，那个 PID 多半已被无关的长寿
+      # 进程复用——照旧等下去，所有会话的写回都会失败、每轮白等 1 秒，直到它退出。
       owner=""; [ -f "$lock/owner" ] && owner=$(< "$lock/owner")
       pid=${owner%%.*}
       if [ $((nowsec - lt)) -lt 60 ]; then
@@ -284,16 +318,25 @@ if [ "$got" = 1 ]; then
   prev='{}'
   [ -f "$STATE" ] && [ ! -L "$STATE" ] && [ -O "$STATE" ] && prev=$(< "$STATE")
   [ "$prev" = "$initprev" ] || is_obj "$prev" || prev='{}'
-  new=$(printf '%s' "$input" | jq -c --argjson prev "$prev" '
-    now as $n
-    | ($prev | with_entries(select(
+  new=$(printf '%s' "$input" | jq -c --argjson prev "$prev" --argjson n "${n:-null}" '
+    def clean: gsub("[\r\n\t]+"; " ") | gsub("\\p{Cc}"; "") | sub("^ +"; "") | sub(" +$"; "");
+    now as $wall | ($n // $wall) as $n
+    # 本轮 input 里出现的 id 不参与 600 秒剪枝：剪掉后会被当成新条目按 $n 重建，读数没变
+    # 也把基线挪到了现在，下一次读数增加时会算出一个跨越整个剪枝窗口的假速率。
+    # 剪枝按写回时刻 $wall 而不是渲染时刻 $n：别家进程可能在本轮渲染之后写入条目，
+    # 按 $n 会把那些 t > $n 的新鲜条目当「未来时间戳」丢掉（并发写回实测丢条目）。
+    | (.tasks | if type == "array"
+         then [.[] | objects | select(.id | type == "string") | .id] else [] end) as $ids
+    | ($prev | with_entries(.key as $id | select(
         (.value | type == "object")
         and (.value.t | type == "number")
-        and (.value.t <= $n)
-        and (.value.t > ($n - 600))))) as $base
+        and (.value.t <= $wall)
+        and ((.value.t > ($wall - 600)) or (($ids | index($id)) != null))))) as $base
     | reduce ((.tasks | if type == "array" then .[] else empty end) | objects | select(.id | type == "string")) as $t
         ($base;
-         $t.id as $i | ($t.status // "running") as $s | $t.tokenCount as $c
+         # status 与渲染用同一个 clean 口径：直接拿原值比对时 " running" 会被当成已结束，
+         # 这一帧刚显示过速率、写回却把条目删掉。
+         $t.id as $i | ($t.status // "" | tostring | clean) as $s | $t.tokenCount as $c
          | if (["running", "", "pending", "waiting"] | index($s)) == null then del(.[$i])
            elif ($c | type) != "number" or $c < 0 then .[$i] //= {t: $n, k: null}
            elif (.[$i].k | type) != "number" then .[$i] = {t: $n, k: $c, r: null}

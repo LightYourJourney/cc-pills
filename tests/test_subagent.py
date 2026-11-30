@@ -5,6 +5,7 @@
 """
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -144,6 +145,44 @@ class SubagentState(unittest.TestCase):
             self.assertNotIn('a', json.load(f), '没有拿到锁却写回了状态')
         self.assertEqual(self.reason(st), 'busy', '抢锁失败没有落 busy 标记')
 
+    def test_future_mtime_lock_with_live_owner_is_not_stolen(self):
+        """mtime 落在当前时刻之后（跨秒换了主人 / 时钟回拨）不能当成「已经放了很久」：
+        仍要按残锁判据看 owner 的 PID。此前未来 mtime 被置 0，锁龄算成整个 epoch、跳过 PID
+        检查，直接把一把属主活着的锁 rm -rf 掉，两个实例同时读改写。"""
+        st = self.seeded()
+        lock = st + '.lock'
+        os.makedirs(lock)
+        with open(os.path.join(lock, 'owner'), 'w') as f:
+            f.write(f'{os.getpid()}.1')                  # 持有者（本测试进程）活着
+        future = time.time() + 3600
+        os.utime(lock, (future, future))
+        self.spawn(st, 'a').wait(timeout=60)
+        self.assertTrue(os.path.isdir(lock), '未来 mtime 的活锁被等锁方删掉了')
+        with open(st) as f:
+            self.assertNotIn('a', json.load(f), '没有拿到锁却写回了状态')
+        self.assertEqual(self.reason(st), 'busy', '抢锁失败没有落 busy 标记')
+
+    def test_missing_lock_mtime_is_retried_not_treated_as_zero(self):
+        """锁恰好在 mkdir 与 stat 之间被释放时 mtime 取不到：不能按 0 算（锁龄会变成整个
+        epoch、跳过 PID 检查），重试即可。用 OSTYPE=linux 让脚本走 PATH 上的 stat，前两次
+        （-c 与 -f 两条回退）注入失败，锁本身原样留着。"""
+        st = self.seeded()
+        lock = st + '.lock'
+        os.makedirs(lock)
+        with open(os.path.join(lock, 'owner'), 'w') as f:
+            f.write(f'{os.getpid()}.1')                  # 持有者活着
+        calls = os.path.join(self.d, 'stat-calls')
+        env = self.shim('stat', 'n=$(cat "' + calls + '" 2>/dev/null || echo 0)\n'
+                                'echo $((n + 1)) > "' + calls + '"\n'
+                                '[ "$n" -lt 2 ] && exit 1\n'
+                                'exec "$REAL" "$@"')
+        env['OSTYPE'] = 'linux'                           # 强制走 PATH 上的 stat
+        self.spawn(st, 'a', env=env).wait(timeout=60)
+        self.assertTrue(os.path.isdir(lock), '取不到 mtime 时把活锁删掉了')
+        with open(st) as f:
+            self.assertNotIn('a', json.load(f), '没有拿到锁却写回了状态')
+        self.assertEqual(self.reason(st), 'busy')
+
     def test_fresh_lock_without_owner_is_not_stolen(self):
         """刚建（不足 5 秒）、还没来得及写 owner 的锁属于另一个正在起步的实例：不能当残锁回收，
         否则两个实例会同时读改写。抢锁方放弃本次写回、记 busy，锁目录原样留着。"""
@@ -202,6 +241,80 @@ class SubagentState(unittest.TestCase):
         # 这一段的速率 = 400 tok /（4 s + 到 c 实际运行为止的耗时）；慢机器上耗时不定，按区间判
         slowest = 400 / (time.time() - now + 4)
         self.assertTrue(slowest - 1 <= d['c']['r'] <= 101, f"这一段的速率记成了 {d['c']['r']}")
+
+    def test_active_entry_past_600s_keeps_its_baseline(self):
+        """本轮 tasks 里出现的条目不能参与 600 秒剪枝：剪掉后会被当成新条目按当前时刻重建，
+        读数没变也会把基线挪到现在；650 秒前的条目在 100 秒后读数增加时会被当成 100 秒的
+        增量（显示 ↑500/s，实际距上个变化点 750 秒，应该不显示）。"""
+        st = os.path.join(self.d, 'p.json')
+        now = time.time()
+        old = now - 650
+        with open(st, 'w') as f:
+            json.dump({'a': {'t': old, 'k': 100000}}, f)
+        row = {'id': 'a', 'status': 'running', 'description': 'work', 'tokenCount': 100000}
+        self.panel({'columns': 120, 'tasks': [row]}, st)
+        with open(st) as f:
+            self.assertEqual(json.load(f)['a']['t'], old, '读数没变，600 秒剪枝却挪了基线')
+        time.sleep(1.1)                                  # 让下一轮距「旧基线」明显超过 600 秒
+        row['tokenCount'] = 150000
+        content = self.panel({'columns': 120, 'tasks': [row]}, st)[0]['content']
+        self.assertNotIn('↑', content, '距上个变化点已远超 600 秒，不该显示速率')
+
+    def test_recorded_rate_uses_the_same_instant_as_the_displayed_one(self):
+        """渲染与写回必须用同一个时刻：两边各取一次 now 时，中间几毫秒到几百毫秒的抢锁等待
+        会让状态里记下的速率与刚显示的对不上（实测显示 ↑2.1k/s、状态记 1788）。这里让写回
+        在渲染之后约 0.4 秒才开始（锁被本进程占着），两者必须仍然一致。"""
+        st = os.path.join(self.d, 'rate.json')
+        with open(st, 'w') as f:
+            json.dump({'a': {'t': time.time() - 10, 'k': 95000}}, f)
+        lock = st + '.lock'
+        os.makedirs(lock)
+        with open(os.path.join(lock, 'owner'), 'w') as f:
+            f.write(f'{os.getpid()}.1')
+        marker = os.path.join(self.d, 'rendered')
+        # 渲染那次 jq 带 --argjson prev，写回那次还带 with_entries：据此标记「渲染已开始」
+        env = self.shim('jq', 'case "$*" in *with_entries*) ;; '
+                              f'*"--argjson prev"*) : > "{marker}" ;; esac; exec "$REAL" "$@"')
+        p = os.path.join(self.d, 'in-rate.json')
+        with open(p, 'w') as f:
+            json.dump({'columns': 120, 'tasks': [{'id': 'a', 'status': 'running',
+                                                  'description': 'work', 'tokenCount': 100000}]}, f)
+        with open(p) as f:
+            child = subprocess.Popen(['bash', SCRIPT], stdin=f, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL,
+                                     env=dict(self.env, CLAUDE_SUBAGENT_SL_STATE=st, **env))
+        try:
+            for _ in range(1000):
+                if os.path.exists(marker):
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail('渲染没有开始')
+            time.sleep(0.4)
+            shutil.rmtree(lock)                          # 放锁：写回在这里才开始
+            out, _ = child.communicate(timeout=60)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        content = json.loads(out.decode().splitlines()[0])['content']
+        shown = int(re.search(r'↑(\d+)/s', content).group(1))
+        with open(st) as f:
+            recorded = json.load(f)['a']['r']
+        self.assertLessEqual(abs(round(recorded) - shown), 1,
+                             f'状态记 {recorded}，显示 ↑{shown}/s：写回用了自己的 now')
+
+    def test_write_back_uses_the_same_cleaned_status_as_the_renderer(self):
+        """渲染对 status 做了 tostring + clean，写回却用原值：status 为 " running" 时这一帧
+        照常显示速率，状态条目却被当成已结束 del 掉，下一帧速率凭空消失。"""
+        st = os.path.join(self.d, 'st.json')
+        now = time.time()
+        with open(st, 'w') as f:
+            json.dump({'a': {'t': now - 1, 'k': 1000, 'r': 500}}, f)
+        row = {'id': 'a', 'status': ' running', 'description': 'work', 'tokenCount': 1000}
+        self.assertIn('↑', self.panel({'columns': 120, 'tasks': [row]}, st)[0]['content'])
+        with open(st) as f:
+            self.assertIn('a', json.load(f), 'status 带空白被当成了非活跃，条目被删')
 
     def test_change_within_a_second_does_not_move_the_baseline(self):
         """读数变了、但距上个变化点不足 1 秒：不推进基线（太短的间隔算不出可信的速率，下一次
@@ -551,6 +664,70 @@ class SubagentState(unittest.TestCase):
             row = json.loads(out.splitlines()[0])['content']
             self.assertLessEqual(w(row), cols, f'{cols} 列时超宽：{row!r}')
             self.assertIn('ctx 剩75%', row, '行尾的 ctx 段不见了')
+
+    def test_long_agent_name_is_truncated_to_the_row_width(self):
+        """agent 名字也按显示宽度截断：24 个汉字的名字占 48 列，columns=60 时只截描述不够，
+        整行仍会超出 columns（名字优先级低于尾段，先裁名字）。"""
+        st = os.path.join(self.d, 'name.json')
+        tasks = {'columns': 60, 'tasks': [
+            {'id': 'n', 'name': '名' * 24, 'status': 'running', 'description': 'work',
+             'model': 'm', 'startTime': (time.time() - 30) * 1000,
+             'tokenCount': 1000, 'contextWindowSize': 1000000}]}
+        row = self.panel(tasks, st)[0]['content']
+        self.assertLessEqual(w(row), 60, f'名字没有参与截断，整行 {w(row)} 列：{row!r}')
+        self.assertIn('…', row, '名字没有被截断')
+        self.assertIn('ctx 剩99%', row, '名字挤掉了尾段')
+
+    def test_rate_just_below_1000_shows_as_1_0k(self):
+        """kfmt 已防四位尾数，速率没有：999.7 tok/s 四舍五入成 ↑1000/s。999.5 起就走 k 格式。"""
+        st = os.path.join(self.d, 'k.json')
+        now = time.time()
+        with open(st, 'w') as f:
+            json.dump({'a': {'t': now - 1, 'k': 100000, 'r': 999.7}}, f)
+        row = {'id': 'a', 'status': 'running', 'description': 'work', 'tokenCount': 100000}
+        content = self.panel({'columns': 120, 'tasks': [row]}, st)[0]['content']
+        self.assertIn('↑1.0k/s', content)
+        self.assertNotIn('↑1000/s', content)
+
+    def test_budget_under_four_columns_drops_the_description(self):
+        """预算不足 4 列不放描述：剩 2–3 列只能挤出「re…」这样的残片（与 mod 同阈值）。"""
+        st = os.path.join(self.d, 'budget.json')
+        bare = {'id': 'b', 'status': 'running', 'description': 'review the write path',
+                'model': 'opus-5', 'tokenCount': 0}
+        rows = {}
+        for cols in (14, 15):
+            rows[cols] = self.panel({'columns': cols, 'tasks': [bare]}, st)[0]['content']
+        self.assertEqual(rows[14], 'opus-5', '预算 3 列时仍放了描述残片')
+        self.assertEqual(rows[15], 'rev…  — opus-5')
+
+    def test_tab_is_folded_into_a_space(self):
+        """描述里的制表符折成一个空格（不能直接删掉，否则两个词粘在一起）。"""
+        st = os.path.join(self.d, 'tab.json')
+        content = self.panel({'columns': 120, 'tasks': [
+            {'id': 't', 'status': 'running', 'description': 'x\ty'}]}, st)[0]['content']
+        self.assertEqual(content, 'x y')
+
+    def test_c1_control_characters_are_stripped(self):
+        """\\p{Cc} 也剔除 C1（U+009B 即 CSI）：bash 的 [[:cntrl:]] 在 C locale 下只认单字节。"""
+        st = os.path.join(self.d, 'c1.json')
+        content = self.panel({'columns': 120, 'tasks': [
+            {'id': 'c', 'status': 'running', 'description': 'a\u009bb'}]}, st)[0]['content']
+        self.assertEqual(content, 'ab')
+
+    def test_leading_spaces_are_removed(self):
+        """描述开头的空格去掉（行首不能顶着一片空白）。"""
+        st = os.path.join(self.d, 'lead.json')
+        content = self.panel({'columns': 120, 'tasks': [
+            {'id': 'l', 'status': 'running', 'description': '  lead  '}]}, st)[0]['content']
+        self.assertEqual(content, 'lead')
+
+    def test_ellipsis_counts_as_one_column(self):
+        """截断符 … 在终端里占 1 列：按 2 列算会把刚好放得下的描述多裁一段。"""
+        st = os.path.join(self.d, 'ell.json')
+        content = self.panel({'columns': 18, 'tasks': [
+            {'id': 'e', 'status': 'running', 'description': 'a…bcdef',
+             'model': 'opus-5', 'tokenCount': 0}]}, st)[0]['content']
+        self.assertEqual(content, 'a…bcdef  — opus-5')
 
     def test_combining_marks_do_not_double_count(self):
         """2 字节的拉丁重音字符（é、ü）在终端里占 1 列，不能按宽字符算成 2。"""
