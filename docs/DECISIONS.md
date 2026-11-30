@@ -86,10 +86,12 @@
   `[ -ge ]` 直接报错。
 - **测试要能杀掉变异**（11-27）：每个行为改动旁边有一句话说明「删掉它会怎样」，用例瞄着那个后果写。
   写不出可观察差异的就是等价变异，记在 HISTORY 里而不是硬凑一个永远为真的断言（如迁移的 `-O`、
-  中转站库的 `-r`）。子进程调用一律带 `timeout=60`，挂住时用例失败而不是空等。
+  中转站库的 `-r`）。子进程调用一律带超时：单次渲染 / 刷新 60 s（`tests/_util.py` 的 `TIMEOUT`），
+  其余按用途另设上限（30 s / 20 s / 120 s / 每片 600 s），挂住时用例失败而不是空等。
 - **会话状态带版本与结构校验**（11-27）：`$SLT/claude-statusline-<sid>.json` 只认自身的 `v`，
-  与 `STATE_V` 不符即整体重扫（分片、后台）；版本相符时还要过 `valid_state` 的结构校验（四个
-  累计量的类型、`files` 的 off/fp、`pend` 的配对、`trk` 的 ew/lt/lv/t0、`unl` 的 8 列），任何
+  与 `STATE_V` 不符即整体重扫（分片、后台）；版本相符时还要过 `valid_state` 的结构校验（`ledger_db` 为
+  字符串或空、四个累计量的类型、`files` 的 off/fp/msgs/last_id、`pend` 的配对、`trk` 的 ew/lt/lv/t0、
+  `unl` 的 8 列），任何
   一处不符同样整份丢弃重扫。此前只比版本号：磁盘上一份形状不对的状态会让助手每轮抛异常，
   同步路径只看到「助手没有输出」，该会话永久不出数且没有任何提示。写回是原子替换，正常路径
   产不出坏形状，校验挡的是手工编辑、磁盘异常，以及将来改了结构却忘了升 `STATE_V`。落盘只跟进度走（11-17）：只在游标前进时落盘、只给刚扫过的文件重算
@@ -152,7 +154,8 @@
 | 早期 | 每组一种底色、告警时整块变色 | 同屏常有 4 个彩色胶囊，喧宾夺主 |
 | 第七版 | 中性底，按 14% 混入 profile 背景 | iTerm 透明度只提亮默认背景（#1e1f29 → 实测 #272a36），胶囊几乎融进背景 |
 | 第八版 | 全部同一种字色 | 相邻两项、相邻两胶囊都分不开 |
-| 第九版（现行） | 统一表面色 + 标签着色 + 三级信息层次 | 主次分明；胶囊底色统一时靠文字层级区分 |
+| 第九版（被第十版取代） | 统一表面色 + 标签着色 + 三级信息层次 | 主次分明；胶囊底色统一时靠文字层级区分 |
+| 第十版（现行） | 胶囊风格做成配置项 `pill_style`，默认 `tint`（同明度淡染：只换色相、彩度 = `pill_chroma`） | A–F 六种风格看完 iTerm 实渲染后全部保留为配置项；另有 tokyo-glass 融合方案 |
 
 - **标签着色 + 主次分层**（10-28）：标签用组色（ctx 绿 / 额度紫 / 费用青 / 尾段弱化），降饱和、
   避开黄红色相，彩度封顶在告警色的 75%；主值加粗；语义色只给需要注意的那一项。
@@ -220,7 +223,8 @@
   现状。替代品是 mod 的 `AgentRow` 渲染点，见下一节。
 - **迁移到 mod `cc-pills-agent-row`**（11-27）：`mods/agent-row`，分发用仓库根的
   `.claude-plugin/marketplace.json`（`/plugin install cc-pills-agent-row --marketplace
-  LightYourJourney/cc-pills`）。bash 面板保留一个版本作过渡；两者同时生效会画两行，所以
+  LightYourJourney/cc-pills`）。bash 面板保留到上游真正停用 `subagentStatusLine` 为止（11-30 用户裁定：只修 bug、不加功能；
+  此前写的是「保留一个版本作过渡」，而 1.0.9 之后已经又发了三个版本）；两者同时生效会画两行，所以
   README 要求装 mod 后删掉 `subagentStatusLine`。
   - **数据全部来自 `AgentInfo`**：描述取 `label`（模型写的进度摘要）否则 `description`，
     另加 model / effort / tokenCount / contextWindowSize / startTime / status。不再解析
@@ -395,7 +399,7 @@
     SC2034 / SC2154 整类关掉（变量靠 read 名单、`printf -v` 与跨文件 source 赋值）。
   - bash 4.2：源码编译 4.2.0（按版本缓存），放到 PATH 最前跑全量。源码包下载后先按固定 sha256 校验
     （11-20 用户裁定；值与 Homebrew 历史 bash 公式一致）。4.3 / 4.4 没有单独作业。
-  - python 3.9：用 `PY_MIN` 版本跑全量（11-20 起；此前下限只在 README 里声明）。
+  - python 3.9：按 `PY_MIN` 的值（3.9，yml 里写死）跑全量（11-20 起；此前下限只在 README 里声明）。
   - jq 1.6（11-27 起）：Debian 12 / Ubuntu 22.04 自带的版本，下载官方静态二进制并做固定 sha256
     校验后跑全量。jq 1.7 才放宽对象字面量里的表达式语法，1.6 对 `{k: $n + 1}` 直接报语法错误——
     加面板宽度函数时真踩到过，面板一行都不出。
@@ -403,7 +407,9 @@
 - **ubuntu 上的四个作业跳过并发写面板状态的用例**（10-31 实测）：`ubuntu-latest` 上两个独立进程能在约 2 µs
   内**都** `mkdir` 同一条路径成功，本地 Debian / Ubuntu 容器复现不出。Linux、bash 4.2、python 3.9、jq 1.6
   四个作业都设 `CCPILLS_SKIP_CONCURRENCY=1` 跳过 `test_concurrent_writes_do_not_lose_entries`，该用例由 macOS 全量
-  覆盖；锁语义没有为这台 runner 改写。证据细节见 HISTORY。
+  覆盖；锁语义没有为这台 runner 改写。另有 5 个要求 `/bin/bash` 是 3.x 的用例（`OldBash` 两项、
+  `test_runs_on_system_bash_3_2`、`test_runs_under_system_bash`、`test_installer_refuses_bash_3_2`）
+  也只在 macOS 上真跑，Linux 各作业自动跳过。证据细节见 HISTORY。
 
 ## 测试
 

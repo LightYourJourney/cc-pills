@@ -16,7 +16,7 @@
 # ⚠️ 上游已弃用这个设置键：Claude Code 2.1.330–2.1.332 的二进制里有
 #   「subagentStatusLine is deprecated in favor of mods and will stop working in a
 #   future release」，每个会话都会提示一次，官方文档也已删掉这一节。替代品是本仓库的 mod
-#   `mods/agent-row`（AgentRow 渲染点）；本脚本仅作过渡保留一个版本。
+#   `mods/agent-row`（AgentRow 渲染点）；本脚本保留到上游真正停用为止，只修 bug。
 #   - stdin：每个刷新 tick 一个 JSON 对象：columns（行可用宽度）+ tasks[]，
 #     每个 task 含 id/name/type/status/description/label/startTime/model/
 #     effort/contextWindowSize/tokenCount/tokenSamples/cwd

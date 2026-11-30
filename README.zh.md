@@ -42,12 +42,12 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
 |---|---|---|
 | macOS + Homebrew bash 5.x | 是 | 主目标 |
 | macOS 自带 `/bin/bash` 3.2 | 换壳 | 找 `/opt/homebrew/bin/bash` 等位置的 ≥4.2 重跑，找不到才退化成最简行 |
-| Linux（GNU coreutils） | 是 | Debian 12（bash 5.2 / Python 3.11）全量测试通过；CI 跑全量（并发写面板状态除外）；无 iTerm profile 时用内置主题 |
-| bash 4.2–4.4 | 是 | CI 在每次推送 main 与每个 PR 时，用源码编译的 bash 4.2.0 跑全量（并发写面板状态除外）；4.3 / 4.4 未单独跑。历史上修过 4.2 的空格式 `printf -v` 与秒级 `-nt` 两个差异 |
+| Linux（GNU coreutils） | 是 | Debian 12（bash 5.2 / Python 3.11）全量测试通过；CI 跑全量（并发写面板状态与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；无 iTerm profile 时用内置主题 |
+| bash 4.2–4.4 | 是 | CI 在每次推送 main 与每个 PR 时，用源码编译的 bash 4.2.0 跑全量（并发写面板状态与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；4.3 / 4.4 未单独跑。历史上修过 4.2 的空格式 `printf -v` 与秒级 `-nt` 两个差异 |
 | BSD `stat` / `mktemp` | 是 | `mktemp` 模板带 6 个 X，原子 `mv` |
 | `TMPDIR` 未设置 / 带尾斜杠 / 含空格与中文 | 是 | 归一后落到同一个私有根 |
-| python3 ≥ 3.9 | 是 | CI 在 Python 3.9 上跑全量（并发写面板用例除外）；低于 3.9 安装会拒绝，doctor 报 FAIL |
-| jq 1.6 | 是 | Debian 12 / Ubuntu 22.04 自带的版本，CI 单独一个作业跑全量（并发写面板用例除外）。1.7 才放宽对象字面量语法，1.6 对 `{k: $n + 1}` 直接报语法错误 |
+| python3 ≥ 3.9 | 是 | CI 在 Python 3.9 上跑全量（并发写面板用例与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；低于 3.9 安装会拒绝，doctor 报 FAIL |
+| jq 1.6 | 是 | Debian 12 / Ubuntu 22.04 自带的版本，CI 单独一个作业跑全量（并发写面板用例与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）。1.7 才放宽对象字面量语法，1.6 对 `{k: $n + 1}` 直接报语法错误 |
 
 ## 缓存
 
@@ -95,7 +95,7 @@ bash install.sh --with-subagent --with-conf
 
 > **面板已被上游弃用。** Claude Code 2.1.330–2.1.332 的提示原文是
 > `subagentStatusLine is deprecated in favor of mods and will stop working in a future
-> release`，每个会话警告一次，官方文档也已删掉这一节。脚本本身照常工作、保留一个版本作过渡；
+> release`，每个会话警告一次，官方文档也已删掉这一节。脚本本身照常工作，保留到上游真正停用为止（只修 bug、不加功能）；
 > 替代品是下面的 `cc-pills-agent-row` mod（`AgentRow` 渲染点），说明见 `docs/DECISIONS.md`。
 
 ### 面板的替代品：`cc-pills-agent-row`（mod）
@@ -113,7 +113,7 @@ Claude Code ≥ 2.1.330（更早的版本没核实过有没有 `AgentRow`）。
 
 装好后要停用 bash 面板：从 `settings.json` 删掉 `subagentStatusLine`，并删掉已安装的
 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh`（`install.sh --check` 以这个
-文件为准，留着会报「面板脚本已安装但未配置」）。bash 面板保留一个版本作过渡，重装即可换回。
+文件为准，留着会报「面板脚本已安装但未配置」）。bash 面板保留到上游真正停用为止，重装即可换回。
 
 复制安装意味着仓库是源、线上文件是快照：`git pull` 之后要重新跑一次 `bash install.sh`。
 `--with-conf` 只在还没有配置文件时写入示例配置。`bash install.sh --check` 检查两边是否一致；
@@ -225,7 +225,8 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 | CC Switch 供应商不唯一 / 日限额值非法 | WARN | `数据/CCSwitch库` |
 | 日限额未设置（当前供应商唯一） | SKIP | `数据/CCSwitch库` |
 | 订阅模式（不打开数据库） | SKIP | `数据/CCSwitch库` |
-| 已安装脚本坏掉 / 被换成占位脚本 | FAIL | `数据/stdin` |
+| 已安装副本答不出 `--facts`（旧版本，不执行；另有一条 `安装/副本-statusline-command.sh` WARN） | SKIP | `数据/stdin` |
+| 已安装副本能答 `--facts`，但渲染坏掉（无输出、透传 stdin 或输出恒定） | FAIL | `数据/stdin` |
 | 计费模式 | UNKNOWN | `数据/计费模式` |
 
 退出码：0 = 无 FAIL；1 = 有 FAIL 或诊断模块无法加载；2 = 参数错误。
@@ -236,7 +237,7 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 src/statusline-command.sh     主渲染器（bash）
 src/statusline-tokens.py      transcript 聚合、速率、额度节奏、中转站账本
 src/statusline-theme.py       色板生成与对比度验收
-src/subagent-statusline.sh    agent 面板里每个 subagent 的状态行（上游已弃用；过渡保留）
+src/subagent-statusline.sh    agent 面板里每个 subagent 的状态行（上游已弃用；保留到上游停用为止）
 mods/agent-row/               替代 subagentStatusLine 的 AgentRow mod
 .claude-plugin/               /plugin install 用的 marketplace 清单
 config/                       用户示例配置
@@ -245,6 +246,7 @@ tools/preview.sh              并排预览
 tools/doctor.sh               只读诊断（入口）
 tools/doctor/*.sh             检查分组：环境 / 安装 / 缓存 / 数据来源
 tools/lib/points_to.sh        install 与 doctor 共用的 settings 命令判定
+tools/lib/version.sh          install 与 doctor 共用的依赖版本比较（`ver_ge`）
 tests/                        单元 + 金样 + 性质 + 对比度矩阵测试
 .github/workflows/tests.yml   CI：macOS、Linux、bash 4.2、Python 3.9、jq 1.6 五个作业各跑全量，另有 shellcheck
 install.sh  run_tests.sh
@@ -261,7 +263,8 @@ UPDATE_GOLDEN=1 bash run_tests.sh render   # 有意改变渲染结果后更新�
 
 CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 PATH 里的 bash 换成源码编译的 4.2.0、把 python3 换成 3.9、把 jq 换成 1.6 再跑一遍（mod 的测试不在 CI 里：runner 上没有 `claude` CLI）。Linux、bash 4.2、Python 3.9 与 jq 1.6 的实测结论见上面的兼容性矩阵；其中
 「多进程并发写面板状态」用例在四个 ubuntu 作业上跳过——该 runner 的跨进程 `mkdir`
-可见性异常，锁语义无法在那里验证（证据见 [docs/DECISIONS.md](docs/DECISIONS.md)）。
+可见性异常，锁语义无法在那里验证；另有 5 个要求 `/bin/bash` 是 3.x 的用例也只在 macOS
+上真跑（证据见 [docs/DECISIONS.md](docs/DECISIONS.md)）。
 
 ## 精度声明
 

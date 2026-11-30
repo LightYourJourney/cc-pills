@@ -47,12 +47,12 @@ Chinese README: [README.zh.md](README.zh.md). Design rationale and past rulings:
 |---|---|---|
 | macOS + Homebrew bash 5.x | yes | primary target |
 | macOS stock `/bin/bash` 3.2 | re-exec | jumps to a ≥4.2 build at `/opt/homebrew/bin/bash` etc.; only without one does it fall back to the minimal line |
-| Linux (GNU coreutils) | yes | full suite passes on Debian 12 (bash 5.2 / Python 3.11); CI runs the full suite (except the concurrent panel-write case); built-in themes when there is no iTerm profile |
-| bash 4.2–4.4 | yes | CI runs the full suite on a source-built bash 4.2.0 on every push to main and every PR (except the concurrent panel-write case); 4.3 / 4.4 are not run separately. Two 4.2-only differences were found and fixed earlier: empty-format `printf -v` and second-granularity `-nt` |
+| Linux (GNU coreutils) | yes | full suite passes on Debian 12 (bash 5.2 / Python 3.11); CI runs the full suite (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS); built-in themes when there is no iTerm profile |
+| bash 4.2–4.4 | yes | CI runs the full suite on a source-built bash 4.2.0 on every push to main and every PR (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS); 4.3 / 4.4 are not run separately. Two 4.2-only differences were found and fixed earlier: empty-format `printf -v` and second-granularity `-nt` |
 | BSD `stat` / `mktemp` | yes | 6-X `mktemp` templates, atomic `mv` |
 | `TMPDIR` unset / trailing slash / spaces or CJK | yes | normalised to the same private root |
-| python3 ≥ 3.9 | yes | CI runs the full suite on Python 3.9 (except the concurrent panel-write case); below 3.9 the installer refuses and the diagnostic reports FAIL |
-| jq 1.6 | yes | What Debian 12 / Ubuntu 22.04 ship; CI runs the full suite on it in its own job (except the concurrent panel-write case). jq 1.7 relaxed object-literal syntax — 1.6 rejects `{k: $n + 1}` outright |
+| python3 ≥ 3.9 | yes | CI runs the full suite on Python 3.9 (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS); below 3.9 the installer refuses and the diagnostic reports FAIL |
+| jq 1.6 | yes | What Debian 12 / Ubuntu 22.04 ship; CI runs the full suite on it in its own job (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS). jq 1.7 relaxed object-literal syntax — 1.6 rejects `{k: $n + 1}` outright |
 
 ## Cache
 
@@ -108,8 +108,9 @@ installed the legacy bash panel.
 > **The subagent panel is deprecated upstream.** Claude Code 2.1.330–2.1.332 ships
 > `subagentStatusLine is deprecated in favor of mods and will stop working in a future
 > release`, warns once per session, and has dropped the section from the official docs. The
-> script itself still works and stays for one transition release; the replacement is the
-> `cc-pills-agent-row` mod below (`AgentRow` render point). See `docs/DECISIONS.md` for details.
+> script itself still works and stays until upstream actually stops calling it (bug fixes only);
+> the replacement is the `cc-pills-agent-row` mod below (`AgentRow` render point). See
+> `docs/DECISIONS.md` for details.
 
 ### The replacement: `cc-pills-agent-row` (a mod)
 
@@ -127,7 +128,7 @@ At the Claude Code prompt:
 Then retire the bash panel: remove `subagentStatusLine` from `settings.json` and delete the
 installed `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh` (`install.sh --check`
 keys off that file, and reports "panel installed but not configured" while it is there). The bash
-panel stays for one more version as a transition — reinstall to switch back.
+panel stays until upstream actually stops calling it — reinstall to switch back.
 
 Copy-install means the repo is the source of truth and the installed files are snapshots:
 re-run `bash install.sh` after pulling. `--with-conf` writes the example config only when you
@@ -196,7 +197,7 @@ bash tools/doctor.sh --dir <project dir>                  # git checks for that 
 The first line is the version (the installed copy's; both when it differs from the repo) —
 please include it in bug reports. Then one line per check — `[PASS] group/item  detail` — with PASS / WARN / FAIL / SKIP / UNKNOWN
 (UNKNOWN = undecidable without runtime stdin, SKIP = not applicable), a summary line, and a
-`修:` (fix) line whenever something needs doing. Exit code 0 = no FAIL, 1 = some FAIL or the
+`修：` (fix) line whenever something needs doing. Exit code 0 = no FAIL, 1 = some FAIL or the
 diagnostic modules cannot load, 2 = bad arguments.
 
 | Symptom | Look at |
@@ -246,7 +247,8 @@ The render path never calls the diagnostic, so refreshes do not get slower.
 | CC Switch provider not unique / invalid daily limit | WARN | `数据/CCSwitch库` |
 | Daily limit not set (single current provider) | SKIP | `数据/CCSwitch库` |
 | Subscription mode (database not opened) | SKIP | `数据/CCSwitch库` |
-| Installed script broken or replaced by a stub | FAIL | `数据/stdin` |
+| Installed copy cannot answer `--facts` (old version; not run, and `安装/副本-statusline-command.sh` warns) | SKIP | `数据/stdin` |
+| Installed copy answers `--facts` but renders badly (no output, passes stdin through, or always the same) | FAIL | `数据/stdin` |
 | Billing mode | UNKNOWN | `数据/计费模式` |
 
 Exit code: 0 = no FAIL, 1 = some FAIL or diagnostic modules cannot load, 2 = bad arguments.
@@ -257,7 +259,7 @@ Exit code: 0 = no FAIL, 1 = some FAIL or diagnostic modules cannot load, 2 = bad
 src/statusline-command.sh     main renderer (bash)
 src/statusline-tokens.py      transcript aggregation, rates, quota pacing, relay ledger
 src/statusline-theme.py       palette generation and contrast validation
-src/subagent-statusline.sh    the agent panel's per-subagent lines (deprecated upstream; transition copy)
+src/subagent-statusline.sh    the agent panel's per-subagent lines (deprecated upstream; kept until upstream stops calling it)
 mods/agent-row/               AgentRow mod replacing subagentStatusLine
 .claude-plugin/               marketplace manifest for /plugin install
 config/                       example user configuration
@@ -266,6 +268,7 @@ tools/preview.sh              side-by-side style preview
 tools/doctor.sh               read-only diagnostics (entry point)
 tools/doctor/*.sh             check groups: env / install / cache / data
 tools/lib/points_to.sh        settings-command matching shared by install and doctor
+tools/lib/version.sh          `ver_ge` dependency version comparison shared by install and doctor
 tests/                        unit + golden + property + contrast-matrix tests
 .github/workflows/tests.yml   CI: full suite on macOS, Linux, bash 4.2, Python 3.9 and jq 1.6, plus shellcheck
 install.sh  run_tests.sh
@@ -284,8 +287,8 @@ CI runs the full suite on macOS and on `ubuntu-latest`, plus once more with a so
 bash 4.2.0 first in PATH, once on Python 3.9, and once on jq 1.6 (the mod's tests are not in CI:
 the runners have no `claude` CLI). Linux, bash 4.2, Python 3.9 and jq 1.6 results are in the
 compatibility matrix above; the concurrent panel-write case is skipped on the four ubuntu
-jobs because that runner's cross-process `mkdir` visibility is not POSIX-consistent
-(evidence in [docs/DECISIONS.md](docs/DECISIONS.md)).
+jobs because that runner's cross-process `mkdir` visibility is not POSIX-consistent, and the
+five system-bash-3.2 cases only run on macOS (evidence in [docs/DECISIONS.md](docs/DECISIONS.md)).
 
 ## Accuracy caveats
 

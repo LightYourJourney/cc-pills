@@ -1,14 +1,14 @@
 # cc-pills 配置（由已安装的 statusline-command.sh 读取）
 # 位置：${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf
 # 格式：键 = 值；# 开头为注释。只认下面列出的键，值不合法会被忽略。
-# 修改后最多 2 秒生效（下一次状态栏刷新），无需重启 Claude Code。
+# 修改后在下一次状态栏刷新生效（改风格 / 主题 / 彩度时色板由后台重算，通常要多等一次刷新），无需重启 Claude Code。
 
 # ── 外观 ────────────────────────────────────────────────────────────────
 # theme = auto            # auto | tokyonight | dracula | catppuccin | onedark | nord
 # glyphs = nerd           # nerd | ascii（终端字体没有 Nerd Font 时用 ascii）
 # safe_margin = 4         # 预留给界面内置边距的列数
 # truncate_length = 3     # 目录保留的末尾段数
-# pill_style = tint       # 胶囊风格（改完 ≤2 秒生效）：
+# pill_style = tint       # 胶囊风格（改完在下一次状态栏刷新生效；改风格 / 主题 / 彩度时色板由后台重算，通常要多等一次刷新）：
 #                         #   tint   同明度淡染（默认）      cool   冷色系（蓝/靛/紫/青）
 #                         #   jewel  宝石色（深而纯）        glass  中性灰两档明暗交替
 #                         #   mono   单色深浅（主题紫）      pastel 粉彩亮块 + 深色字
