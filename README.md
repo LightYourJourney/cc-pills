@@ -89,13 +89,14 @@ is not recreated for you (the diagnostic reports FAIL).
 ```bash
 git clone https://github.com/LightYourJourney/cc-pills.git
 cd cc-pills
-bash install.sh --with-subagent --with-conf
+bash install.sh --with-conf
 ```
 
 `install.sh` copies the scripts into `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` (the panel
 script with `--with-subagent`, or when it is already installed) and checks the commands in `settings.json`.
-Merge the `statusLine` entry below into your settings. Add `subagentStatusLine` only if you
-installed the legacy bash panel.
+Merge the `statusLine` entry below into your settings. For the subagent panel, install the
+`cc-pills-agent-row` mod below; only on Claude Code < 2.1.330, or to keep the legacy bash panel,
+run `bash install.sh --with-subagent` and also add `subagentStatusLine`.
 
 ```json
 {
@@ -129,7 +130,7 @@ At the Claude Code prompt:
 Then retire the bash panel: remove `subagentStatusLine` from `settings.json` and delete the
 installed `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh` (`install.sh --check`
 keys off that file, and reports "panel installed but not configured" while it is there). The bash
-panel stays until upstream actually stops calling it — reinstall to switch back.
+panel stays until upstream actually stops calling it — reinstall with `--with-subagent` to switch back.
 
 Copy-install means the repo is the source of truth and the installed files are snapshots:
 re-run `bash install.sh` after pulling. `--with-conf` writes the example config only when you

@@ -78,12 +78,13 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
 ```bash
 git clone https://github.com/LightYourJourney/cc-pills.git
 cd cc-pills
-bash install.sh --with-subagent --with-conf
+bash install.sh --with-conf
 ```
 
 `install.sh` 把脚本复制到 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`（面板脚本在
 `--with-subagent` 或之前装过时），并检查 `settings.json` 中的命令。将下面的 `statusLine` 合入现有配置。
-使用旧版 bash 面板时，再加入 `subagentStatusLine`。
+subagent 面板请装下面的 `cc-pills-agent-row` mod；只有 Claude Code < 2.1.330 或想继续用旧版 bash 面板时，
+才跑 `bash install.sh --with-subagent` 并加入 `subagentStatusLine`。
 
 ```json
 {
@@ -114,7 +115,7 @@ Claude Code ≥ 2.1.330（更早的版本没核实过有没有 `AgentRow`）。
 
 装好后要停用 bash 面板：从 `settings.json` 删掉 `subagentStatusLine`，并删掉已安装的
 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh`（`install.sh --check` 以这个
-文件为准，留着会报「面板脚本已安装但未配置」）。bash 面板保留到上游真正停用为止，重装即可换回。
+文件为准，留着会报「面板脚本已安装但未配置」）。bash 面板保留到上游真正停用为止，带 `--with-subagent` 重装即可换回。
 
 复制安装意味着仓库是源、线上文件是快照：`git pull` 之后要重新跑一次 `bash install.sh`。
 `--with-conf` 只在还没有配置文件时写入示例配置。`bash install.sh --check` 检查两边是否一致；
