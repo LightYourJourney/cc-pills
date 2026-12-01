@@ -12,8 +12,17 @@ import subprocess
 import sys
 import unittest
 
-PARALLEL = ['test_render', 'test_theme', 'test_cache', 'test_freshness', 'test_install', 'test_doctor']
-SERIAL = ['test_tokens', 'test_subagent']
+
+def _mods(name, default):
+    """模块列表可用环境变量覆盖（逗号分隔）：test_parallel 拿临时目录里的假模块跑本文件的两道守卫。
+    未设时就是原先写死的列表。"""
+    v = os.environ.get(name)
+    return [m for m in v.split(',') if m] if v is not None else default
+
+
+PARALLEL = _mods('CCP_PARALLEL', ['test_render', 'test_theme', 'test_cache',
+                                  'test_freshness', 'test_install', 'test_doctor', 'test_parallel'])
+SERIAL = _mods('CCP_SERIAL', ['test_tokens', 'test_subagent'])
 
 
 def test_ids(mods):
@@ -52,12 +61,14 @@ def tally(text):
 
 
 def main():
-    here = os.path.dirname(os.path.abspath(__file__))
-    found = {f[:-3] for f in os.listdir(here) if f.startswith('test_') and f.endswith('.py')}
-    missing = found - set(PARALLEL) - set(SERIAL)
-    if missing:                                # 新加的模块必须归到某一段，不能被静默漏跑
-        print(f'未归段的测试模块：{" ".join(sorted(missing))}（加进 _parallel.py 的 PARALLEL 或 SERIAL）')
-        return 1
+    # 模块列表被环境变量覆盖时（test_parallel 用假模块跑守卫）不扫目录：那里验的不是归段
+    if 'CCP_PARALLEL' not in os.environ and 'CCP_SERIAL' not in os.environ:
+        here = os.path.dirname(os.path.abspath(__file__))
+        found = {f[:-3] for f in os.listdir(here) if f.startswith('test_') and f.endswith('.py')}
+        missing = found - set(PARALLEL) - set(SERIAL)
+        if missing:                            # 新加的模块必须归到某一段，不能被静默漏跑
+            print(f'未归段的测试模块：{" ".join(sorted(missing))}（加进 _parallel.py 的 PARALLEL 或 SERIAL）')
+            return 1
     if os.environ.get('CCPILLS_SERIAL') == '1':   # 全部串行 = 一片，走同一套汇总
         jobs = 1
     else:

@@ -14,9 +14,46 @@ if [ $# -gt 0 ]; then
   mods=(); for m in "$@"; do mods+=("test_$m"); done
   exec python3 -m unittest "${mods[@]}"
 fi
-# mod 的测试要支持 `plugin test` 的 claude CLI，CI runner 或旧版 CLI 上没有：有就跑，没有就跳过
-if command -v claude >/dev/null 2>&1 && claude plugin --help 2>/dev/null | grep -qw test; then
-  claude plugin test ../mods/agent-row || exit 1
+# 子进程一律带超时：claude CLI 卡住时不能让整套测试（和 CI）一直等下去。
+# macOS 自带没有 GNU timeout，而跑这套测试本来就要 python3，就用它包一层；
+# 超时按失败处理——打印说明并以 124 退出（与 GNU timeout 一致），由调用处决定怎么算失败。
+#   run_timeout [-q] <秒> <命令...>    -q：丢掉子进程的 stderr（探针用，避免旧版 CLI 的报错刷屏）
+run_timeout() {
+  local quiet=0
+  if [ "${1:-}" = '-q' ]; then quiet=1; shift; fi
+  local secs=$1; shift
+  python3 -c '
+import os, signal, subprocess, sys
+secs, quiet, cmd = float(sys.argv[1]), sys.argv[2] == "1", sys.argv[3:]
+p = subprocess.Popen(cmd, start_new_session=True,
+                     stderr=subprocess.DEVNULL if quiet else None)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)   # 连同孙进程一起杀：否则它们占着输出管道，外层 $(...) 会一直等
+    except OSError:
+        p.kill()
+    p.wait()
+    print("超时（上限 %g s）：%s" % (secs, " ".join(cmd)), file=sys.stderr)
+    sys.exit(124)
+' "$secs" "$quiet" "$@"
+}
+# mod 的测试要支持 `plugin test` 的 claude CLI，CI runner 或旧版 CLI 上没有：有就跑，没有就跳过。
+# 探针 30 s、实跑 600 s；探针超时按失败处理（不能当成「没有 CLI」静默跳过）。
+have_plugin_test=0
+if command -v claude >/dev/null 2>&1; then
+  help=$(run_timeout -q 30 claude plugin --help); rc=$?
+  if [ "$rc" -eq 124 ]; then
+    echo "失败：claude plugin --help 超时（上限 30 s），mods/agent-row 的测试未跑" >&2
+    exit 1
+  fi
+  if printf '%s\n' "$help" | grep -qw test; then
+    have_plugin_test=1
+  fi
+fi
+if [ "$have_plugin_test" = 1 ]; then
+  run_timeout 600 claude plugin test ../mods/agent-row || exit 1
 else
   echo "skip: 没有支持 plugin test 的 claude CLI，mods/agent-row 的测试未跑"
 fi
