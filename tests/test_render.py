@@ -477,6 +477,29 @@ class Robustness(unittest.TestCase):
                 self.assertEqual(br, 'tab-branch', f'{phase}：仓库根里的 tab 挤掉了分支字段（显示成 {br!r}）')
                 self.assertNotIn('\t', r.stdout, f'{phase}：tab 漏进了输出')
 
+    def test_newline_in_repo_root_does_not_shift_git_fields(self):
+        """仓库目录名含换行时，git_data 的 tab 分隔三段同样会被读歪：root 含 tab 和换行都要
+        记成 "-"。同步回退与缓存两条路径都断言分支正确（只处理 tab 时这里会失败）。"""
+        with Sandbox() as sb:
+            repo = os.path.join(sb.dir, 'de\nmo')
+            os.makedirs(repo)
+            subprocess.run(['git', 'init', '-q', '.'], cwd=repo, check=True, timeout=60, env=sb.env)
+            subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/nl-branch'], cwd=repo,
+                           check=True, timeout=60, env=sb.env)
+            d = sb.stdin()
+            del d['cwd']          # 让进程 cwd（带换行的仓库）说话
+            for phase in ('同步回退', '缓存'):
+                if phase == '缓存':
+                    sb.refresh(repo)
+                r = subprocess.run(['bash', SCRIPT], input=json.dumps(d), cwd=repo,
+                                   capture_output=True, text=True,
+                                   env=dict(sb.env, COLUMNS='220'), timeout=60)
+                o = strip(r.stdout)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), phase)
+                br = o.split(' ')[1].split('')[0].split(' ')[0]
+                self.assertEqual(br, 'nl-branch', f'{phase}：仓库根里的换行挤掉了分支字段（显示成 {br!r}）')
+                self.assertNotIn('\n', r.stdout, f'{phase}：换行漏进了输出')
+
     def test_control_chars_in_stdin_cwd_fall_back_to_process_cwd(self):
         """stdin 的目录字段含 tab / 换行时，jq 会把它们换成空格：拿改写后的路径去 cd，遇到同名
         空格目录就显示隔壁仓库的分支。这种字段必须当作没有，回落到进程 cwd。"""
@@ -500,6 +523,28 @@ class Robustness(unittest.TestCase):
             self.assertNotIn('my proj', o, '带 tab 的 stdin cwd 被改写成同名空格目录')
             self.assertIn('/w', o, '没有回落到进程 cwd')
             self.assertNotIn('\t', r.stdout)
+
+    def test_esc_in_stdin_cwd_falls_back_to_process_cwd(self):
+        """dirfield 的 \\p{Cc} 不能只认 tab / 换行：ESC（以及其它 C0）同样会在下面的 map 里
+        被删掉，"my\\x1bproj" 会变成隔壁 "myproj" 的路径，显示别家仓库的分支。"""
+        with Sandbox() as sb:
+            w = os.path.join(sb.dir, 'w')
+            os.makedirs(w)
+            escd = os.path.join(w, 'my\x1bproj')
+            plain = os.path.join(w, 'myproj')
+            for d, br in ((escd, 'esc-branch'), (plain, 'other-branch')):
+                os.makedirs(d)
+                subprocess.run(['git', 'init', '-q', '.'], cwd=d, check=True, timeout=60, env=sb.env)
+                subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/' + br], cwd=d,
+                               check=True, timeout=60, env=sb.env)
+                sb.refresh(d)
+            r = subprocess.run(['bash', SCRIPT], input=json.dumps(sb.stdin(cwd=escd)), cwd=w,
+                               capture_output=True, text=True,
+                               env=dict(sb.env, COLUMNS='220'), timeout=60)
+            o = strip(r.stdout)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertNotIn('other-branch', o, '带 ESC 的 stdin cwd 被删成隔壁仓库的路径，显示了别家分支')
+            self.assertIn('/w', o, '没有回落到进程 cwd')
 
     def test_home_with_trailing_slash_is_abbreviated(self):
         """HOME 带尾斜杠时 "$HOME"/* 变成 "…//*"，家目录下的路径永远匹配不上——比较前要
@@ -602,11 +647,13 @@ class Robustness(unittest.TestCase):
                 with open(tc, 'w') as f:
                     f.write('\n'.join(base + [f'X_L_CTX={value}']) + '\n')
 
-            for value in ('123', '00123'):
+            # 16 与 255 是合法边界（检查改成 -ge 17 / -le 254 时要失败）
+            for value, want in (('123', 123), ('00123', 123), ('16', 16), ('255', 255)):
                 set_override(value)
                 r = sb.render(sb.stdin(), env={'COLORTERM': ''}, raw=True)
                 self.assertEqual((r.returncode, r.stderr), (0, ''), f'X_L_CTX={value!r} 报错')
-                self.assertIn('38;5;123', r.stdout, f'X_L_CTX={value!r} 的色号没有被采用')
+                self.assertIn(f'38;5;{want}mctx', r.stdout,
+                              f'X_L_CTX={value!r} 的色号没有被采用')
                 self.assertTrue(re.search(r'[34]8;5;\d+m', r.stdout))
                 self.assertNotIn('38;2;', r.stdout)
 

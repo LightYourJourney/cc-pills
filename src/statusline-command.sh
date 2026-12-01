@@ -767,9 +767,6 @@ sgr() {   # sgr <变量名>：把 "R;G;B" 改写成当前色深的 SGR 片段
 : "${P_GIT:=$P_NEU}" "${P_MODEL:=$P_NEU}" "${P_CTX:=$P_NEU}" "${P_Q5:=$P_NEU}" "${P_Q7:=$P_NEU}"
 : "${P_USD:=$P_NEU}" "${P_TAIL:=$P_NEU}" "${T_MODEL:=$T_NEU}" "${T_TER:=$T_SEC}" "${T_CRIT:=$T_BAD}"
 : "${L_Q7:=$L_QUOTA}"
-# 256 色备用色号同样跟着旧键回退：T_MODEL / T_TER / T_CRIT / L_Q7 与各自的源键同色，
-# 回退后量化结果也一样，不能因为缺 X_ 行就漏掉复核结论
-: "${X_T_MODEL:=$X_T_NEU}" "${X_T_TER:=$X_T_SEC}" "${X_T_CRIT:=$X_T_BAD}" "${X_L_Q7:=$X_L_QUOTA}"
 if [ "$NC" = 0 ]; then
   for v in P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT L_CTX L_QUOTA L_Q7 L_USD T_WARN T_BAD T_MUTED T_DIM; do sgr "$v"; done
 fi

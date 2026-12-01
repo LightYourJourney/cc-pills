@@ -204,35 +204,74 @@ def xterm_rgb(i):
     return [CUBE6[n // 36], CUBE6[(n % 36) // 6], CUBE6[n % 6]]
 
 
+# 16–255 的 RGB / Lab / 相对亮度 / 彩度 / 色相角都是常量：每个不达标键都要扫 240 个色号，
+# 预计算一次后逐键复用（输出逐字节不变）；彩度与色相角供语义色的同色相筛选直接用。
+XTERM = tuple((i, xterm_rgb(i), lab(xterm_rgb(i))) for i in range(16, 256))
+XTERM_LUM = tuple(lum(c) for _, c, _ in XTERM)
+XTERM_CHROMA = tuple(math.hypot(v[1], v[2]) for _, _, v in XTERM)
+XTERM_HUE = tuple(math.degrees(math.atan2(v[2], v[1])) for _, _, v in XTERM)
+
+
+def contrast_lum(la, lb):
+    """两个相对亮度之间的 WCAG 对比度（与 contrast() 同式，省掉重复的 lum()）。"""
+    hi, lo = (la, lb) if la >= lb else (lb, la)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+# 语义色在 256 色里先保色相：浅底 tokyonight + tokyo-glass 上 T_BAD (126,73,92) 量化后
+# 不达标，旧规则「对全部胶囊达标且 Lab 最近」挑中灰 240 (88,88,88)——Lab 距离是最近，但
+# 红色语义没了；达标的暗红 52 (95,0,0) 只是 Lab 远一点。语义色改在「彩度 ≥ SEM_CHROMA_MIN
+# 且色相角与真彩值相差 ≤ SEM_HUE_MAX」的达标色号里取 Lab 最近（平局取小色号）；没有这样的
+# 候选（如 pastel 的粉彩语义色）再退到全体达标候选，仍没有才退「最差对比度最高」。
+SEM_CHROMA_MIN = 20     # CIELAB 彩度下限：20 以下肉眼看基本是灰
+SEM_HUE_MAX = 45        # 色相角容差（度）：±45° 内仍认作同一色相族
+SEMANTIC = ('T_WARN', 'T_BAD', 'T_CRIT')
+
+
+def hue_diff(a, b):
+    """两个 Lab 色相角（度）的最小夹角（0–180）。"""
+    d = abs(a - b) % 360
+    return min(d, 360 - d)
+
+
 def x256_overrides(out):
     """256 色复核：给定真彩色板 out=[(KEY, RGB)]，返回需要额外输出的 X_ 行。
 
     先把所有 P_ 量化成终端实际显示的色块；某个 T_/L_ 键量化后对任一 P_ 低于阈值
     （T_DIM 用 DIM_CONTRAST，其余 MIN_CONTRAST）时，在 16–255 里找一个对全部量化 P_
-    都达标、且与该键真彩值 Lab 距离最近的色号（平局取较小色号）；找不到就取「对全部 P_
-    最差对比度最高」的。没有问题的键不输出，真彩色行完全不受影响。"""
+    都达标、且与该键真彩值 Lab 距离最近的色号（平局取较小色号）；语义色先按色相过滤
+    （见 SEM_CHROMA_MIN / SEM_HUE_MAX）。找不到达标色号就取「对全部 P_ 最差对比度最高」的。
+    没有问题的键不输出，真彩色行完全不受影响。"""
     pills = [xterm_rgb(q256(c)) for k, c in out if k.startswith('P_')]
+    pill_lums = [lum(p) for p in pills]
     extra = []
     for k, c in out:
         if k[:2] not in ('T_', 'L_') or not pills:
             continue
         floor = DIM_CONTRAST if k == 'T_DIM' else MIN_CONTRAST
-        if min(contrast(xterm_rgb(q256(c)), p) for p in pills) >= floor:
+        q_lum = lum(xterm_rgb(q256(c)))
+        if min(contrast_lum(q_lum, p) for p in pill_lums) >= floor:
             continue
         want = lab(c)
+        want_hue = math.degrees(math.atan2(want[2], want[1]))
         best = None                     # (Lab 距离, 色号)：严格小于才换，平局保留较小色号
+        hue_best = None                 # 语义色：同色相族里的 Lab 最近
         fallback = None                 # (最差对比度, 色号)：严格大于才换，平局保留较小色号
-        for i in range(16, 256):
-            rgb_i = xterm_rgb(i)
-            worst = min(contrast(rgb_i, p) for p in pills)
+        for j, (i, rgb_i, lab_i) in enumerate(XTERM):
+            worst = min(contrast_lum(XTERM_LUM[j], p) for p in pill_lums)
             if fallback is None or worst > fallback[0]:
                 fallback = (worst, i)
             if worst < floor:
                 continue
-            d = math.dist(lab(rgb_i), want)
+            d = math.dist(lab_i, want)
             if best is None or d < best[0]:
                 best = (d, i)
-        extra.append(('X_' + k, best[1] if best else fallback[1]))
+            if k in SEMANTIC and XTERM_CHROMA[j] >= SEM_CHROMA_MIN \
+                    and hue_diff(XTERM_HUE[j], want_hue) <= SEM_HUE_MAX \
+                    and (hue_best is None or d < hue_best[0]):
+                hue_best = (d, i)
+        pick = hue_best or best or fallback
+        extra.append(('X_' + k, pick[1]))
     return extra
 
 

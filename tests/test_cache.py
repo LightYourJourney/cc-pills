@@ -284,10 +284,12 @@ class ContentSafety(CacheBase):
                 f.write(body + f'X_L_CTX={value}\n')
             return self.render('thx', {'CLAUDE_SL_TMP': slt, 'COLORTERM': ''}, raw=True)
 
-        for value in ('123', '00123'):
+        # 16 与 255 是合法边界（检查改成 -ge 17 / -le 254 时要失败）
+        for value, want in (('123', 123), ('00123', 123), ('16', 16), ('255', 255)):
             r = run(value)
             self.assertEqual((r.returncode, r.stderr), (0, ''), f'X_L_CTX={value!r} 报错')
-            self.assertIn('38;5;123', r.stdout, f'X_L_CTX={value!r} 没有被采用（前导零要按十进制读）')
+            self.assertIn(f'38;5;{want}mctx', r.stdout,
+                          f'X_L_CTX={value!r} 没有被采用（前导零要按十进制读）')
         for value in ('300', '15', 'abc', '1;2', '', '000300'):
             r = run(value)
             self.assertEqual((r.returncode, r.stderr), (0, ''), f'X_L_CTX={value!r} 报错')
@@ -296,19 +298,23 @@ class ContentSafety(CacheBase):
                           f'X_L_CTX={value!r} 被丢弃后没有回落正常量化')
             self.assertIn('42%', strip(r.stdout))
 
-    def test_theme_cache_x_alias_falls_back_to_source_key(self):
-        """T_MODEL / T_TER / T_CRIT / L_Q7 缺 X_ 行时沿用源键的备用色号（与 T_* 旧键回退同理）：
-        T_MODEL 与 T_NEU 同色，量化结果相同，不能因为缓存里只有 X_T_NEU 就漏掉复核结论。"""
+    def test_theme_cache_x_alias_does_not_fall_back_to_source_key(self):
+        """T_MODEL / T_TER / T_CRIT / L_Q7 缺 X_ 行时不能沿用源键的备用色号：tokyo-glass 的
+        T_MODEL 是冷蓝、T_TER 是三级灰、T_CRIT 是强红，各自与源键不同色；T_CRIT 缺 X_ 只说明
+        它自身量化后达标，不说明可以借用 T_BAD 的 X_。本键有值、没有 X_ 时按自身量化。"""
         slt = os.path.join(self.d, 'slt')
         os.makedirs(slt, mode=0o700)
         with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
             f.write('THEME=dracula/12/tint/v5\n'
-                    'P_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\nT_MODEL=230;230;230\n'
+                    'P_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\nT_MODEL=120;30;40\n'
                     'X_T_NEU=123\n')
         r = self.render('thx', {'CLAUDE_SL_TMP': slt, 'COLORTERM': ''}, raw=True)
         self.assertEqual((r.returncode, r.stderr), (0, ''))
-        self.assertIn('38;5;123mOpus 5.5', r.stdout,
-                      'X_T_MODEL 缺失时没有沿用 X_T_NEU（T_MODEL 仍按未复核的量化值着色）')
+        self.assertNotIn('38;5;123mOpus', r.stdout,
+                         'X_T_MODEL 缺失时借用了 X_T_NEU（T_MODEL 应按自身量化）')
+        self.assertIn(f'38;5;{theme.q256([120, 30, 40])}mOpus', r.stdout,
+                      'T_MODEL 有值但没有 X_ 时没有按自身量化')
+        self.assertIn('38;5;123m 42%', r.stdout, 'T_NEU 自己的 X_ 没有生效')
 
     def test_theme_cache_key_cannot_run_commands(self):
         """printf -v 的目标名来自缓存：数组下标里的 $(…) 会被求值，键必须先按字符集校验。"""
@@ -1237,6 +1243,36 @@ class RefreshState(unittest.TestCase):
         self.assertEqual(self.calls(marker), 1)
         run('relay')
         self.assertEqual(self.calls(marker), 2, '切到中转站后仍按旧签名跳过了 token 助手')
+
+
+class X256SemanticColors(unittest.TestCase):
+    """端到端：真实 theme.py 生成的 256 色备用色号必须按各自的键复核。
+
+    catppuccin + tokyo-glass 的默认深色背景上，T_BAD 量化后不达标（有 X_T_BAD），
+    强红 T_CRIT 自身量化已达标（没有 X_T_CRIT）——两者不能因为「同色回退」而共用 X_T_BAD：
+    ctx 96%（强红）与 91%（红）会变成同一个色号。"""
+
+    def test_tokyo_glass_crit_and_bad_have_distinct_256_sgr(self):
+        with Sandbox(style='tokyo-glass', conf_extra='theme = catppuccin') as sb:
+            th = sb.theme()
+            self.assertIn('X_T_BAD', th, '前提不成立：T_BAD 量化后应当不达标')
+            self.assertNotIn('X_T_CRIT', th, '前提不成立：T_CRIT 自身量化后应当达标、没有 X_')
+
+            def sgr(ctx):
+                r = sb.render(sb.stdin(ctx=ctx), env={'COLORTERM': ''}, raw=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), f'ctx {ctx}%')
+                m = re.search(r'\x1b\[([0-9;]*)m[^\x1b]*\b%d%%' % ctx, r.stdout)
+                self.assertIsNotNone(m, f'ctx {ctx}% 的着色片段没找到')
+                n = re.search(r'38;5;(\d+)', m.group(1))
+                self.assertIsNotNone(n, f'ctx {ctx}% 不是 256 色前景')
+                return int(n.group(1))
+
+            crit = sgr(96)
+            bad = sgr(91)
+            self.assertEqual(crit, theme.q256([int(x) for x in th['T_CRIT'].split(';')]),
+                             '强红档没有按 T_CRIT 自身的量化值着色')
+            self.assertEqual(bad, int(th['X_T_BAD']), '普通红档没有用 X_T_BAD')
+            self.assertNotEqual(crit, bad, 'ctx 96%（强红）与 91%（红）在 256 色下同色')
 
 
 if __name__ == '__main__':

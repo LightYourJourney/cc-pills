@@ -430,6 +430,63 @@ class Quantization256Coverage(unittest.TestCase):
             self.assertEqual([(k, v) for k, v in full if not k.startswith('X_')], base,
                              f'{name}/{st}: 256 复核改动了真彩行')
 
+    def test_non_semantic_x_uses_lab_nearest(self):
+        """非语义键（T_DIR / T_GIT / T_SEC …）仍按 Lab 距离最近选色号，而不是「最小达标色号」：
+        把选色的 `d = math.dist(...)` 改成 `d = i` 时，tokyonight + tint 浅底上的这三个键
+        会一起变成 44（亮青灰），量化后虽达标却离真彩值很远。"""
+        out = self.palette('tokyonight', 'tint', [0xf0, 0xf0, 0xf0], [30, 30, 30])
+        kv = dict(out)
+        xs = {k[2:]: v for k, v in out if k.startswith('X_')}
+        pills = [theme.xterm_rgb(theme.q256(c)) for k, c in out if k.startswith('P_')]
+        for key in ('T_DIR', 'T_GIT', 'T_SEC'):
+            self.assertIn(key, xs, f'{key} 应因量化后不达标而带 X_')
+            want = theme.lab(kv[key])
+            best = min(math.dist(theme.lab(theme.xterm_rgb(i)), want)
+                       for i in range(16, 256)
+                       if min(theme.contrast(theme.xterm_rgb(i), p) for p in pills) >= MIN_TEXT)
+            got = math.dist(theme.lab(theme.xterm_rgb(xs[key])), want)
+            self.assertLessEqual(got, best + 1e-9,
+                                 f'{key} 没取 Lab 最近的达标色号：{xs[key]} 距离 {got:.2f} > 最小 {best:.2f}')
+
+    def test_semantic_x_keeps_hue_on_light_glass(self):
+        """浅底 tokyonight + tokyo-glass 上 T_BAD / T_CRIT 量化后不达标：旧的「Lab 最近」会
+        选灰 240 (88,88,88)。语义色必须先保色相——X_ 色号的彩度 ≥ SEM_CHROMA_MIN、
+        与真彩值的 Lab 色相角差 ≤ SEM_HUE_MAX。"""
+        out = self.palette('tokyonight', 'tokyo-glass', [0xf0, 0xf0, 0xf0], [30, 30, 30])
+        kv = dict(out)
+        xs = {k[2:]: v for k, v in out if k.startswith('X_')}
+        for key in ('T_BAD', 'T_CRIT'):
+            self.assertIn(key, xs, f'{key} 应因量化后不达标而带 X_')
+            want_hue = math.degrees(math.atan2(theme.lab(kv[key])[2], theme.lab(kv[key])[1]))
+            L, a, b = theme.lab(theme.xterm_rgb(xs[key]))
+            self.assertGreaterEqual(math.hypot(a, b), theme.SEM_CHROMA_MIN,
+                                    f'{key} 的 X_={xs[key]} 彩度不足，语义色变成了灰')
+            self.assertLessEqual(theme.hue_diff(math.degrees(math.atan2(b, a)), want_hue),
+                                 theme.SEM_HUE_MAX, f'{key} 的 X_={xs[key]} 色相偏离真彩值')
+
+    def test_semantic_x_falls_back_when_no_hue_candidate(self):
+        """pastel 在深色主题背景上，胶囊（浅色块）要求文字很暗、对比度达标，达标色号里没有
+        彩度 / 色相合适的候选：此时回退到全体达标候选的 Lab 最近，结果仍须达标（可以是灰）。"""
+        out = self.palette('tokyonight', 'pastel', rgb(theme.THEMES['tokyonight']['bg']),
+                           [230, 230, 230])
+        kv = dict(out)
+        xs = {k[2:]: v for k, v in out if k.startswith('X_')}
+        self.assertIn('T_WARN', xs, '该组合的 T_WARN 量化后应不达标（前提）')
+        pills = [theme.xterm_rgb(theme.q256(c)) for k, c in out if k.startswith('P_')]
+        want_hue = math.degrees(math.atan2(theme.lab(kv['T_WARN'])[2], theme.lab(kv['T_WARN'])[1]))
+        cands = []
+        for i in range(16, 256):
+            c = theme.xterm_rgb(i)
+            if min(theme.contrast(c, p) for p in pills) < MIN_TEXT:
+                continue
+            L, a, b = theme.lab(c)
+            if math.hypot(a, b) >= theme.SEM_CHROMA_MIN and \
+                    theme.hue_diff(math.degrees(math.atan2(b, a)), want_hue) <= theme.SEM_HUE_MAX:
+                cands.append(i)
+        self.assertFalse(cands, '前提不成立：该组合存在同色相的达标候选')
+        worst = min(theme.contrast(theme.xterm_rgb(xs['T_WARN']), p) for p in pills)
+        self.assertGreaterEqual(worst, MIN_TEXT, '没有同色相候选时回退结果不达标')
+
     def test_unsatisfiable_cluster_falls_back_to_best_possible(self):
         """量化后胶囊明度簇若横跨死区（onedark + tint 在 #545454 上量化成 0.124–0.215），
         任何单一文字色都到不了 4.5（白 3.96 / 黑 3.48）：此时退而取「对全部 P_ 最差对比度
