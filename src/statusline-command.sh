@@ -415,6 +415,9 @@ fi
 git_data() {
   local root branch status
   root=$(git --no-optional-locks -c core.fsmonitor=false rev-parse --show-toplevel 2>/dev/null)
+  # root 里的 tab / 换行会把 tab 分隔的三段读歪（分支段显示成路径后半截）；它还要参与
+  # dir 的前缀比较，改写成空格的路径冒充不了真路径 → 记成 "-"（显示侧按无仓库处理）。
+  case "$root" in *$'\t'*|*$'\n'*) root="" ;; esac
   branch=$(git --no-optional-locks -c core.fsmonitor=false symbolic-ref --short HEAD 2>/dev/null)
   [ -z "$branch" ] && branch=$(git --no-optional-locks -c core.fsmonitor=false rev-parse --short HEAD 2>/dev/null)  # detached HEAD 回退短 SHA
   status=""
@@ -650,6 +653,10 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
   def num: if type == "number" then . else null end;
   def nn: if type == "number" and . >= 0 then . else null end;
   def obj: if type == "object" then . else {} end;          # 约束 18：类型不符当作缺失
+  # 目录字段含控制字符（\t \n 等 \p{Cc}）时按缺失处理，回落到进程 cwd：下面 map 里的
+  # gsub("[\t\n]"; " ") 会把 "my\tproj" 改写成 "my proj"，拿改写后的路径去 cd 会进同名
+  # 空格目录，显示别家的分支。改写过的路径不能当目录用；显示侧的剔除逻辑仍保留作兜底。
+  def dirfield: if type == "string" then (if test("\\p{Cc}") then "-" else . end) else . end;
   # + 0：把 -0.0 归一成 0（IEEE 的 -0 + 0 = +0），否则 round / tostring 会打出「-0」
   def clamp: (if . < 0 then 0 elif . > 100 then 100 else . end) + 0;
   # 额度取整：未满 100 的不进位到 100——「用尽」只在已用 ≥ 100% 时显示，99.6 不算
@@ -677,7 +684,7 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
   (if ($cw.used_percentage | num) != null then ($cw.used_percentage | clamp | round)
    elif ($cw.remaining_percentage | num) != null then (100 - $cw.remaining_percentage | clamp | round)
    else null end) as $ctx |
-  [ (($in.workspace | obj).current_dir // $in.cwd // "-"),
+  [ ((($in.workspace | obj).current_dir // $in.cwd // "-") | dirfield),
     (($in.model | obj).display_name // "-"),
     (($in.effort | obj).level // "-"),
     (if $ctx == null then "-" else ($ctx | tostring) end),

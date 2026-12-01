@@ -253,6 +253,20 @@ class ContentSafety(CacheBase):
         out = self.render('th', {'CLAUDE_SL_TMP': slt})
         self.assertNotIn('\x1b]0;', out, '色板缓存里的非数值被拼进了 SGR')
 
+    def test_theme_cache_rejects_non_numeric_weight(self):
+        """W_* 是字重 SGR，会原样拼进 "[<W_ACC>;38;…m"：缓存里写非数字（带真实 OSC）就是
+        注入点。数字校验不过时该项按没有处理，回落到默认字重 1。"""
+        slt = os.path.join(self.d, 'slt')
+        os.makedirs(slt, mode=0o700)
+        with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
+            f.write('THEME=dracula/12/tint/v4\n'
+                    'P_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\n'
+                    'W_ACC=1m\x1b]0;PWNED\x07\x1b[1\n')
+        out = self.render('thw', {'CLAUDE_SL_TMP': slt})
+        self.assertNotIn('PWNED', out, '色板缓存里的 W_* 非数值被拼进了 SGR')
+        self.assertNotIn('\x1b]', out, 'W_* 里的 OSC 序列进入了状态栏')
+        self.assertIn('42%', strip(out), '合法内容不应被整段丢弃')
+
     def test_theme_cache_key_cannot_run_commands(self):
         """printf -v 的目标名来自缓存：数组下标里的 $(…) 会被求值，键必须先按字符集校验。"""
         slt = os.path.join(self.d, 'slt')
@@ -779,7 +793,8 @@ class RefreshState(unittest.TestCase):
         """core.fsmonitor 是仓库 .git/config 里可写的命令：拷来的仓库能借它在每轮刷新里执行任意
         命令。状态栏的 git 调用一律关掉它。"""
         marker = os.path.join(self.sb.dir, 'fsmonitor-ran')
-        subprocess.run(['git', 'config', 'core.fsmonitor', f'touch {marker}; false'], cwd=self.sb.repo, check=True, timeout=60)
+        subprocess.run(['git', 'config', 'core.fsmonitor', f'touch {marker}; false'], cwd=self.sb.repo,
+                       check=True, timeout=60, env=self.sb.env)
         with open(os.path.join(self.sb.repo, 'f.txt'), 'w') as f:
             f.write('x')
         self.plant_git_cache('stale', age=60)

@@ -239,15 +239,18 @@ class Robustness(unittest.TestCase):
                 self.assertNotIn(bad, o, f'负数输入渲染出了 {bad!r}：{o!r}')
 
     def test_256_color_malformed_palette_and_edge_inputs(self):
-        """256 色畸形色板（08;09;10 / 缺段）、前导零 COLUMNS、负 hit_ratio、两位小数 t_hit、
+        """256 色畸形色板（08;09;10 / 缺段 / 四段）、前导零 COLUMNS、负 hit_ratio、两位小数 t_hit、
         超大费用、缺 r_today 与缺 t_out 均不得报错、溢出或伪造值。"""
         with Sandbox() as sb:
             tc = next(os.path.join(sb.tmp, f) for f in os.listdir(sb.tmp) if f.startswith('claude-sl-theme-'))
             with open(tc, 'w') as f:
-                f.write('THEME=dracula/12/tint/v4\nP_NEU=08;09;10\nP_CTX=08;09;10\nT_NEU=250;250;250\nT_DIM=;\n')
-            r = sb.render(sb.stdin(), cols='080', env={'COLORTERM': ''}, raw=True)
-            self.assertEqual((r.returncode, r.stderr), (0, ''), '256 色前导零或 COLUMNS=080 报错')
-            self.assertIn('ctx 42%', strip(r.stdout))
+                f.write('THEME=dracula/12/tint/v4\nP_NEU=08;09;10\nP_CTX=40;40;40;40\nT_NEU=250;250;250\nT_DIM=;\n')
+            # 四段色值必须被拒收：只剩三段才能进 $((10#…))，否则两种色深都报算术错误
+            for ct in ('truecolor', ''):
+                r = sb.render(sb.stdin(), cols='080', env={'COLORTERM': ct}, raw=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''),
+                                 f'COLORTERM={ct!r}：四段色值 / 前导零 / COLUMNS=080 报错')
+                self.assertIn('ctx 42%', strip(r.stdout))
             # 负 hit_ratio 隐藏；大额费用不溢出为负；t_hit=98.05 窄屏不误进位成 99%；缺 t_out 不留悬空 ↓
             d = sb.stdin('edge', cost=10 ** 17, cache=3000)
             d['prompt_cache']['hit_ratio'] = -0.055
@@ -352,7 +355,7 @@ class Robustness(unittest.TestCase):
         c1 = 'br\u009bX\u0085'
         with Sandbox() as sb:
             subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/' + c1],
-                           cwd=sb.repo, check=True, timeout=60)
+                           cwd=sb.repo, check=True, timeout=60, env=sb.env)
             sb.refresh(sb.repo)
             # 路径走的是 $PWD：stdin 的 cwd 在 jq 里已被剔除，所以用一个带 C1 的进程工作目录、
             # stdin 不给 cwd，让 cd -P . 后的 $PWD 原样带进来（这正是「$PWD 没有 jq 这一层」）
@@ -376,7 +379,7 @@ class Robustness(unittest.TestCase):
                 self.assertIn('qX', strip(r.stdout))
             # é = \xc3\xa9、U+00A0 = \xc2\xa0：不在 C1 范围，必须保留
             subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/caf\u00e9\u00a0x'],
-                           cwd=sb.repo, check=True, timeout=60)
+                           cwd=sb.repo, check=True, timeout=60, env=sb.env)
             sb.refresh(sb.repo)
             for loc in ('en_US.UTF-8', 'C'):
                 o = sb.render(sb.stdin(), env={'LC_ALL': loc, 'LANG': loc})
@@ -434,6 +437,69 @@ class Robustness(unittest.TestCase):
             self.assertNotIn('\n', r.stdout, f'CDPATH 的路径打印混进了输出：{r.stdout!r}')
             self.assertNotIn(other, r.stdout, 'CDPATH 解析出的绝对路径出现在输出里')
             self.assertIn('ctx 42%', strip(r.stdout))
+
+    def test_relative_cwd_that_looks_like_an_option(self):
+        """stdin 的目录字段也可以给相对路径："-P" / "-x" 会被 cd 当成选项（"-P" 单独一个时
+        cd 会回落到家目录）。-- 之后必须真的进那个目录，显示 …/w/-P、…/w/-x。"""
+        with Sandbox() as sb:
+            w = os.path.join(sb.dir, 'w')
+            for name in ('-P', '-x'):
+                os.makedirs(os.path.join(w, name))
+            for name in ('-P', '-x'):
+                r = subprocess.run(['bash', SCRIPT], input=json.dumps(sb.stdin(cwd=name)), cwd=w,
+                                   capture_output=True, text=True,
+                                   env=dict(sb.env, COLUMNS='220'), timeout=60)
+                o = strip(r.stdout)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), name)
+                self.assertIn('/w/' + name, o, f'{name}：相对目录被当成选项，cd 进了别的目录')
+                self.assertNotIn('~', o, f'{name}：cd 回落到家目录')
+
+    def test_tab_in_repo_root_does_not_shift_git_fields(self):
+        """仓库目录名含 tab 时，git_data 把 root 原样拼进 tab 分隔的三段，分支段会变成路径后半截
+        （同步回退与缓存两条路径都错）。root 含 tab / 换行时不能参与拼装，分支必须照常显示。"""
+        with Sandbox() as sb:
+            repo = os.path.join(sb.dir, 'de\tmo')
+            os.makedirs(repo)
+            subprocess.run(['git', 'init', '-q', '.'], cwd=repo, check=True, timeout=60, env=sb.env)
+            subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/tab-branch'], cwd=repo,
+                           check=True, timeout=60, env=sb.env)
+            d = sb.stdin()
+            del d['cwd']          # 让进程 cwd（带 tab 的仓库）说话
+            for phase in ('同步回退', '缓存'):
+                if phase == '缓存':
+                    sb.refresh(repo)
+                r = subprocess.run(['bash', SCRIPT], input=json.dumps(d), cwd=repo,
+                                   capture_output=True, text=True,
+                                   env=dict(sb.env, COLUMNS='220'), timeout=60)
+                o = strip(r.stdout)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), phase)
+                br = o.split(' ')[1].split('')[0].split(' ')[0]
+                self.assertEqual(br, 'tab-branch', f'{phase}：仓库根里的 tab 挤掉了分支字段（显示成 {br!r}）')
+                self.assertNotIn('\t', r.stdout, f'{phase}：tab 漏进了输出')
+
+    def test_control_chars_in_stdin_cwd_fall_back_to_process_cwd(self):
+        """stdin 的目录字段含 tab / 换行时，jq 会把它们换成空格：拿改写后的路径去 cd，遇到同名
+        空格目录就显示隔壁仓库的分支。这种字段必须当作没有，回落到进程 cwd。"""
+        with Sandbox() as sb:
+            w = os.path.join(sb.dir, 'w')
+            os.makedirs(w)
+            tabd = os.path.join(w, 'my\tproj')
+            spaced = os.path.join(w, 'my proj')
+            for d, br in ((tabd, 'tab-branch'), (spaced, 'space-branch')):
+                os.makedirs(d)
+                subprocess.run(['git', 'init', '-q', '.'], cwd=d, check=True, timeout=60, env=sb.env)
+                subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/' + br], cwd=d,
+                               check=True, timeout=60, env=sb.env)
+                sb.refresh(d)
+            r = subprocess.run(['bash', SCRIPT], input=json.dumps(sb.stdin(cwd=tabd)), cwd=w,
+                               capture_output=True, text=True,
+                               env=dict(sb.env, COLUMNS='220'), timeout=60)
+            o = strip(r.stdout)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertNotIn('space-branch', o, '带 tab 的 stdin cwd 被改写成空格目录，显示了隔壁仓库的分支')
+            self.assertNotIn('my proj', o, '带 tab 的 stdin cwd 被改写成同名空格目录')
+            self.assertIn('/w', o, '没有回落到进程 cwd')
+            self.assertNotIn('\t', r.stdout)
 
     def test_home_with_trailing_slash_is_abbreviated(self):
         """HOME 带尾斜杠时 "$HOME"/* 变成 "…//*"，家目录下的路径永远匹配不上——比较前要
@@ -529,9 +595,10 @@ class Robustness(unittest.TestCase):
                             '超长路径的 git 缓存没写进去')
             for p in ('x/y_z', 'x_y/z'):
                 os.makedirs(os.path.join(sb.dir, p))
-            subprocess.run(['git', 'init', '-q', '.'], cwd=os.path.join(sb.dir, 'x/y_z'), check=True, timeout=60)
+            subprocess.run(['git', 'init', '-q', '.'], cwd=os.path.join(sb.dir, 'x/y_z'), check=True,
+                           timeout=60, env=sb.env)
             subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/feat-collide'],
-                           cwd=os.path.join(sb.dir, 'x/y_z'), check=True, timeout=60)
+                           cwd=os.path.join(sb.dir, 'x/y_z'), check=True, timeout=60, env=sb.env)
             sb.refresh(os.path.join(sb.dir, 'x/y_z'))
             sb.refresh(os.path.join(sb.dir, 'x_y/z'))
             self.assertNotIn('feat-collide', strip(sb.render(sb.stdin(cwd=os.path.join(sb.dir, 'x_y/z')))))
@@ -554,7 +621,7 @@ class Robustness(unittest.TestCase):
     def test_cjk_branch_truncated_by_display_width(self):
         with Sandbox() as sb:
             subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/功能/超长中文分支名称测试显示宽度截断'],
-                           cwd=sb.repo, check=True, timeout=60)
+                           cwd=sb.repo, check=True, timeout=60, env=sb.env)
             sb.refresh(sb.repo)
             o = strip(sb.render(sb.stdin(), 80))
             br = o.split(' ')[1].split('')[0].split(' ')[0]
@@ -565,7 +632,8 @@ class Robustness(unittest.TestCase):
         """超长分支名缩到 20 列 + …（与「从全名逐字去尾」结果相同，但不按全名长度逐字量宽）。"""
         with Sandbox() as sb:
             name = 'feature/' + 'x' * 101
-            subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/' + name], cwd=sb.repo, check=True, timeout=60)
+            subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/' + name], cwd=sb.repo, check=True,
+                           timeout=60, env=sb.env)
             sb.refresh(sb.repo)
             o = strip(sb.render(sb.stdin(), 80))
             self.assertIn(' ' + name[:20] + '…', o)
@@ -580,7 +648,7 @@ class Semantics(unittest.TestCase):
             for name in ('Foo', 'foo'):
                 d = os.path.join(sb.dir, 'p', name)
                 os.makedirs(d)
-                subprocess.run(['git', 'init', '-q', '.'], cwd=d, check=True, timeout=60)
+                subprocess.run(['git', 'init', '-q', '.'], cwd=d, check=True, timeout=60, env=sb.env)
                 before = set(os.listdir(sb.tmp))
                 sb.refresh(d)
                 new = [f for f in set(os.listdir(sb.tmp)) - before if f.startswith('claude-sl-git-')]
@@ -595,8 +663,9 @@ class Semantics(unittest.TestCase):
         with Sandbox() as sb:
             d = os.path.join(sb.dir, 'fresh')
             os.makedirs(d)
-            subprocess.run(['git', 'init', '-q', '.'], cwd=d, check=True, timeout=60)
-            subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/feat'], cwd=d, check=True, timeout=60)
+            subprocess.run(['git', 'init', '-q', '.'], cwd=d, check=True, timeout=60, env=sb.env)
+            subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/feat'], cwd=d, check=True,
+                           timeout=60, env=sb.env)
             with open(os.path.join(d, 'u.txt'), 'w') as f:
                 f.write('x')
             o = strip(sb.render(sb.stdin(cwd=d)))
