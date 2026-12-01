@@ -220,6 +220,19 @@ check)
   ;;
 uninstall)
   rc=0; removed=()
+  # 卸载后的提示要用删除前的判定：~/.claude 是符号链接、settings 写的是解析后的真实路径时，
+  # 删完副本 -ef 就比不上，同一条命令会被改报成「路径不是安装副本」（安装时却报「已指向它」）。
+  pre_key=(); pre_name=(); pre_st=()
+  if [ "$SJ_BAD" != 1 ] && [ "$HAS_JQ" = 1 ]; then
+    for key in statusLine subagentStatusLine; do
+      c=$(settings_cmd "$SJ" "$key")
+      [ -n "$c" ] || continue
+      for f in "${FILES[@]}"; do
+        points_to "$c" "$f" "$DEST"; st=$?
+        pre_key+=("$key"); pre_name+=("$f"); pre_st+=("$st")
+      done
+    done
+  fi
   for f in "${FILES[@]}"; do
     dst=$DEST/$f
     [ -e "$dst" ] || [ -L "$dst" ] || continue
@@ -241,7 +254,14 @@ uninstall)
         c=$(settings_cmd "$SJ" "$key")
         [ -n "$c" ] || continue
         for dst in "${removed[@]}"; do
-          points_to "$c" "${dst##*/}" "$DEST"; st=$?
+          # 用删除前算好的结果（见循环前）：删完再比 inode 会把「指向它」误报成「路径不明」
+          st=1; i=0
+          while [ "$i" -lt "${#pre_st[@]}" ]; do
+            if [ "${pre_key[i]}" = "$key" ] && [ "${pre_name[i]}" = "${dst##*/}" ]; then
+              st=${pre_st[i]}; break
+            fi
+            i=$((i + 1))
+          done
           if [ "$st" = 0 ]; then
             echo "⚠ settings.json 的 $key 仍指向已删除的 ${dst}；请改回或删除该键" >&2
           elif [ "$st" = 2 ]; then

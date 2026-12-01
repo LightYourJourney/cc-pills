@@ -170,6 +170,24 @@ class Install(unittest.TestCase):
         r = self.run_sh('--check', settings=s, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_uninstall_warns_after_symlinked_dest_removal(self):
+        """~/.claude 是符号链接、settings 写解析后的真实路径：安装时报「已指向它」，卸载删完
+        文件后 -ef 就比不上，不能把同一条命令改报成「路径不是安装副本」——判定要用删除前的
+        结果（否则前后矛盾，用户会以为配置指向了别处）。"""
+        real = os.path.join(self.d, 'dotfiles', 'claude')
+        os.makedirs(real)
+        os.symlink(real, os.path.join(self.d, '.claude'))
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=os.path.join(self.d, '.claude'))
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        s = {'statusLine': {'type': 'command',
+                            'command': f'bash {real}/statusline-command.sh'}}
+        r = self.run_sh('--check', settings=s, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_sh('--uninstall', env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('仍指向已删除', r.stderr)
+        self.assertNotIn('路径不是安装副本', r.stderr)
+
     def test_points_to_accepts_home_with_trailing_slash(self):
         """HOME=$H/ 时 ~/.claude/… 与 $HOME/.claude/… 是同一个已安装副本：目录一侧归一化后
         两侧才比得上，否则 11-30 之前的 rc=0 会退回 rc=2。"""
@@ -247,6 +265,64 @@ class Install(unittest.TestCase):
         # 内层指向别处：只是同名文件，非 0
         self.assertNotEqual(self.points_to("bash -c '$HOME/other/statusline-command.sh'",
                                            home_dest, env=env), 0)
+
+    def test_points_to_unwraps_shell_paths_env_and_option_forms(self):
+        """-c 的 shell 不止裸名：按 basename 认 /bin/bash、/usr/local/bin/zsh，env 后面（可跟
+        VAR=值 赋值词）的 shell 也认；合并短选项只要含 c（-ce / -ec）、-o / +O 的参数词与
+        -- 长选项都不能挡住后面的 -c。不是 shell 的程序（/bin/echo）带 -c 不能误判；-c 之后
+        紧跟的词不是单引号参数时，它就是命令串本身。"""
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        inner = '$HOME/.claude/statusline-command.sh'
+        for cmd in (f"/bin/bash -c '{inner}'",
+                    f"/bin/sh -c '{inner}'",
+                    f"/usr/local/bin/zsh -c '{inner}'",
+                    f"bash -o pipefail -c '{inner}'",
+                    f"bash +O extglob -c '{inner}'",
+                    f"bash -ce '{inner}'",
+                    f"bash -ec '{inner}'",
+                    f"bash --norc -c '{inner}'",
+                    f"/usr/bin/env bash -c '{inner}'",
+                    f"/usr/bin/env VAR=1 bash -c '{inner}'"):
+            self.assertEqual(self.points_to(cmd, home_dest, env=env), 0, cmd)
+        # 不是 shell 的程序：-c 后面的单引号内容不是由 shell 展开的新命令
+        self.assertNotEqual(self.points_to(f"/bin/echo -c '{inner}'", home_dest, env=env), 0)
+        # -c 的下一个词不是单引号参数时，它就是命令串本身（这里的 --norc 是 -c 的参数，
+        # 后面的引号只是位置参数），不能继续把 --norc 当「跳过不清零」的长选项
+        self.assertEqual(self.points_to(f"bash -c --norc '{inner}'", home_dest, env=env), 2)
+        self.assertEqual(self.points_to(f"bash -c -o pipefail '{inner}'", home_dest, env=env), 2)
+
+    def test_points_to_is_fast_on_long_commands(self):
+        """20000 字符、大量空白 / 引号混合的命令：逐字符扫描在 /bin/bash 3.2 + UTF-8 下要十几秒
+        （命令里没有脚本名时 doctor 也被拖到一分钟）。现在按片段跳读；timeout 给 10 s，
+        避免慢机器误报，同时旧实现（>10 s）会被这条用例抓住。"""
+        if not os.path.exists('/bin/bash'):
+            self.skipTest('没有 /bin/bash')
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+
+        def long_cmd(head):
+            parts = ('  ', 'word', ' "dq x"', " 'sq y'", r' esc\ ap', '\t')
+            s = head
+            i = 0
+            while len(s) < 20000:
+                s += parts[i % len(parts)]
+                i += 1
+            return s[:20000]
+
+        # 不含脚本名 → rc=1；含脚本名但指向别处 → rc=2
+        for cmd, want in ((long_cmd('bash /usr/local/bin/other-panel.sh '), 1),
+                          (long_cmd('bash /elsewhere/statusline-command.sh '), 2)):
+            self.assertGreaterEqual(len(cmd), 19000)
+            r = subprocess.run(
+                ['/bin/bash', '-c', '. "$1"; points_to "$2" statusline-command.sh "$3"; echo $?',
+                 '_', os.path.join(REPO, 'tools', 'lib', 'points_to.sh'), cmd, home_dest],
+                capture_output=True, text=True, env=env, timeout=10)
+            self.assertEqual(int(r.stdout), want, r.stderr)
 
     def test_home_shortcuts_must_name_the_installed_file(self):
         """$HOME/.claude/ 与 ~/.claude/ 后面必须紧跟脚本名：子目录里的同名脚本、前缀黏住的
