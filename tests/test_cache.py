@@ -16,6 +16,7 @@ import time
 import unittest
 
 from _util import SCRIPT, TOKENS, Sandbox, color_of, run_facts, strip, tok_line
+from _util import THEME as theme
 
 
 class CacheBase(unittest.TestCase):
@@ -40,15 +41,16 @@ class CacheBase(unittest.TestCase):
     def private(self):
         return os.path.join(self.tmpdir, f'claude-sl-{os.getuid()}')
 
-    def render(self, sid='cachetest', env=None, cols=200):
+    def render(self, sid='cachetest', env=None, cols=200, raw=False):
         data = json.dumps({
             'session_id': sid, 'cwd': self.d, 'model': {'display_name': 'Opus 5.5'},
             'context_window': {'used_percentage': 42, 'total_input_tokens': 419000,
                                'context_window_size': 1000000},
             'cost': {'total_cost_usd': 17.54, 'total_api_duration_ms': 1000}})
         e = dict(self.env, COLUMNS=str(cols), CLAUDE_SL_NO_REFRESH='1', **(env or {}))
-        return subprocess.run(['bash', SCRIPT], input=data, capture_output=True,
-                              text=True, env=e, timeout=60).stdout
+        r = subprocess.run(['bash', SCRIPT], input=data, capture_output=True,
+                           text=True, env=e, timeout=60)
+        return r if raw else r.stdout
 
     def refresh(self, env):
         return subprocess.run(['bash', SCRIPT, '--refresh', self.d, '-', 'cachetest', 'sub'],
@@ -248,7 +250,7 @@ class ContentSafety(CacheBase):
         slt = os.path.join(self.d, 'slt')
         os.makedirs(slt, mode=0o700)
         with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-            f.write('THEME=dracula/12/tint/v4\n'
+            f.write('THEME=dracula/12/tint/v5\n'
                     'P_NEU=40;40;40\nP_CTX=x\x1b]0;pwn\x07\nT_NEU=230;230;230\n')
         out = self.render('th', {'CLAUDE_SL_TMP': slt})
         self.assertNotIn('\x1b]0;', out, '色板缓存里的非数值被拼进了 SGR')
@@ -259,7 +261,7 @@ class ContentSafety(CacheBase):
         slt = os.path.join(self.d, 'slt')
         os.makedirs(slt, mode=0o700)
         with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-            f.write('THEME=dracula/12/tint/v4\n'
+            f.write('THEME=dracula/12/tint/v5\n'
                     'P_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\n'
                     'W_ACC=1m\x1b]0;PWNED\x07\x1b[1\n')
         out = self.render('thw', {'CLAUDE_SL_TMP': slt})
@@ -267,13 +269,54 @@ class ContentSafety(CacheBase):
         self.assertNotIn('\x1b]', out, 'W_* 里的 OSC 序列进入了状态栏')
         self.assertIn('42%', strip(out), '合法内容不应被整段丢弃')
 
+    def test_theme_cache_x_override_validated_as_16_to_255(self):
+        """X_<键> 是 256 色备用色号，会原样进 "38;5;<n>"：只接受纯十进制 16–255。
+        越界 / 非数字 / 多段 / 空一律丢弃并回落正常量化（不报错）；前导零按 10# 读，
+        所以 00123 与 123 等价——若按 8# 读会变成 83。"""
+        slt = os.path.join(self.d, 'slt')
+        os.makedirs(slt, mode=0o700)
+        cache = os.path.join(slt, 'claude-sl-theme-term-other.cache')
+        body = ('THEME=dracula/12/tint/v5\n'
+                'P_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\nL_CTX=200;200;100\n')
+
+        def run(value):
+            with open(cache, 'w') as f:
+                f.write(body + f'X_L_CTX={value}\n')
+            return self.render('thx', {'CLAUDE_SL_TMP': slt, 'COLORTERM': ''}, raw=True)
+
+        for value in ('123', '00123'):
+            r = run(value)
+            self.assertEqual((r.returncode, r.stderr), (0, ''), f'X_L_CTX={value!r} 报错')
+            self.assertIn('38;5;123', r.stdout, f'X_L_CTX={value!r} 没有被采用（前导零要按十进制读）')
+        for value in ('300', '15', 'abc', '1;2', '', '000300'):
+            r = run(value)
+            self.assertEqual((r.returncode, r.stderr), (0, ''), f'X_L_CTX={value!r} 报错')
+            self.assertNotIn('38;5;123', r.stdout, f'X_L_CTX={value!r} 越界/非法值仍被采用')
+            self.assertIn(f'38;5;{theme.q256([200, 200, 100])}', r.stdout,
+                          f'X_L_CTX={value!r} 被丢弃后没有回落正常量化')
+            self.assertIn('42%', strip(r.stdout))
+
+    def test_theme_cache_x_alias_falls_back_to_source_key(self):
+        """T_MODEL / T_TER / T_CRIT / L_Q7 缺 X_ 行时沿用源键的备用色号（与 T_* 旧键回退同理）：
+        T_MODEL 与 T_NEU 同色，量化结果相同，不能因为缓存里只有 X_T_NEU 就漏掉复核结论。"""
+        slt = os.path.join(self.d, 'slt')
+        os.makedirs(slt, mode=0o700)
+        with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
+            f.write('THEME=dracula/12/tint/v5\n'
+                    'P_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\nT_MODEL=230;230;230\n'
+                    'X_T_NEU=123\n')
+        r = self.render('thx', {'CLAUDE_SL_TMP': slt, 'COLORTERM': ''}, raw=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertIn('38;5;123mOpus 5.5', r.stdout,
+                      'X_T_MODEL 缺失时没有沿用 X_T_NEU（T_MODEL 仍按未复核的量化值着色）')
+
     def test_theme_cache_key_cannot_run_commands(self):
         """printf -v 的目标名来自缓存：数组下标里的 $(…) 会被求值，键必须先按字符集校验。"""
         slt = os.path.join(self.d, 'slt')
         os.makedirs(slt, mode=0o700)
         marker = os.path.join(self.d, 'pwned')
         with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-            f.write('THEME=dracula/12/tint/v4\nP_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\n'
+            f.write('THEME=dracula/12/tint/v5\nP_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\n'
                     f'P_x[$(touch {marker})]=1;2;3\n')
         out = self.render('thk', {'CLAUDE_SL_TMP': slt})
         self.assertFalse(os.path.exists(marker), '色板缓存的键触发了命令执行')
@@ -288,7 +331,7 @@ class ContentSafety(CacheBase):
         color = re.compile(r'\x1b\[[0-9;]*[34]8;2;')
         for theme, colored in (('nord', False), ('dracula', True)):
             with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-                f.write(f'THEME={theme}/12/tint/v4\n{body}')
+                f.write(f'THEME={theme}/12/tint/v5\n{body}')
             out = self.render('thm', {'CLAUDE_SL_TMP': slt})
             self.assertIn('42%', strip(out))
             self.assertEqual(bool(color.search(out)), colored,
@@ -433,7 +476,7 @@ class Lifecycle(CacheBase):
                   'claude-statusline-old.json'):
             self.old(files[n])
         # 不在清理名单里的东西即使很旧也不能删
-        keep = {'claude-sl-theme-term-other.cache': 'THEME=dracula/12/tint/v4\n',
+        keep = {'claude-sl-theme-term-other.cache': 'THEME=dracula/12/tint/v5\n',
                 'claude-sl-status.cache': '1\tnone\n',
                 'claude-subagent-sl-%d.json' % os.getuid(): '{"t":{}}\n'}
         for n, body in keep.items():
@@ -1093,12 +1136,35 @@ class RefreshState(unittest.TestCase):
         with open(tc, 'w') as f:
             f.write('THEME=bogus\n')
         with open(tc + '.fail', 'w') as f:
-            f.write(f'{self.now - 5}\tTHEME=dracula/12/tint/v4\n')
+            f.write(f'{self.now - 5}\tTHEME=dracula/12/tint/v5\n')
         with open(os.path.join(self.sb.cfg, 'claude-statusline.conf'), 'w') as f:
             f.write('theme = nord\nstatus_page = off\n')
         env, marker = self.fake_python('exit 1')
         self.sb.refresh(self.sb.repo, env=env)
         self.assertEqual(self.calls(marker), 1, '切换主题后仍被旧配置的退避拦住')
+
+    def test_stale_palette_version_triggers_recompute(self):
+        """首行格式版本不符（v4 = 新增 X_* 之前的缓存）立即重算，不等 THEME_TTL 也不等失败退避；
+        版本相符且新鲜时不跑 python。新增 X_* 时必须把 PALETTE_V 从 4 升到 5，否则旧色板
+        （没有 256 色复核结论）会一直用到过期。"""
+        tc = next(os.path.join(self.sb.tmp, f) for f in os.listdir(self.sb.tmp)
+                  if f.startswith('claude-sl-theme-') and f.endswith('.cache'))
+
+        def set_version(v):
+            with open(tc) as f:
+                lines = f.read().split('\n')
+            lines[0] = re.sub(r'/v\d+$', f'/v{v}', lines[0])
+            with open(tc, 'w') as f:
+                f.write('\n'.join(lines))
+            os.utime(tc, (self.now, self.now))          # 只让版本触发重算，年龄保持新鲜
+
+        env, marker = self.fake_python('exit 1')
+        self.sb.refresh(self.sb.repo, env=env)
+        self.assertEqual(self.calls(marker), 0, '版本相符的新鲜色板被重算了')
+        set_version(4)
+        env, marker = self.fake_python('exit 1')
+        self.sb.refresh(self.sb.repo, env=env)
+        self.assertEqual(self.calls(marker), 1, '旧版本色板没有立即重算')
 
     # ── token 助手节流 ───────────────────────────────────────────────────
     def test_token_helper_skipped_when_inputs_unchanged(self):

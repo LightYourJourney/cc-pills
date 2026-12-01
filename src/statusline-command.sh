@@ -186,7 +186,8 @@ LOCK_STALE=30            # 后台刷新锁超过此秒数视为残锁
 CACHE_MAX_AGE=30         # 默认根内 token / skip / git 缓存、残留临时文件与空/仅含 owner 刷新锁目录的保留天数
                          # （会话状态另外要求记录里的 transcript 已不存在；后台每天清一次）
 PRUNE_GAP=86400          # 两次清理的最小间隔（秒）
-PALETTE_V=4              # 色板缓存格式版本：theme.py 新增 / 改名键时 +1，首行不符即重算
+PALETTE_V=5              # 色板缓存格式版本：theme.py 新增 / 改名键时 +1，首行不符即重算
+                         # v5：新增 X_*（256 色复核后的备用色号）
 JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=1                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
@@ -356,10 +357,10 @@ strip_c1() {
 relay_env() {
   case "${ANTHROPIC_BASE_URL:-}" in ''|https://api.anthropic.com|https://api.anthropic.com/*) return 1 ;; esac
 }
-# 读色板缓存 → P_* / T_* / L_* / W_*；NC=0 表示本轮可以上色，PAL_OK 是不看终端色深时的结论，
+# 读色板缓存 → P_* / T_* / L_* / W_* / X_*；NC=0 表示本轮可以上色，PAL_OK 是不看终端色深时的结论，
 # CDEPTH 是色深（2 真彩 / 5 256 色 / 0 无色）。同步路径与 --facts 共用这一份判定。
 load_palette() {
-  local k v
+  local k v n
   NC=1; cache_theme=""
   if [ "$SLT_OK" = 1 ] && cache_ok "$THEME_CACHE"; then
     while IFS='=' read -r k v || [ -n "$k" ]; do
@@ -367,6 +368,12 @@ load_palette() {
         *[!A-Z0-9_]*) ;;                            # 键要当 printf -v 的目标名：下标里的 $(…) 会被求值
         THEME)   cache_theme=$v ;;                  # 不可直接赋给 THEME：会覆盖脚本设定
         W_*)     case "$v" in ''|*[!0-9]*) ;; *) printf -v "$k" '%s' "$v" ;; esac ;;   # W_ = 字重 SGR
+        X_*)                                        # 256 色备用色号：纯十进制 16–255
+          case "$v" in ''|*[!0-9]*) ;; *)           # 先去掉前导 0，位数超限就不进 $((10#…))
+            n=${v#"${v%%[!0]*}"}; [ "${#n}" -le 3 ] &&
+              { n=$((10#${n:-0})); [ "$n" -ge 16 ] && [ "$n" -le 255 ] &&
+                printf -v "$k" '%s' "$n"; } ;;
+          esac ;;
         P_*|T_*|L_*)                                # 严格三段 R;G;B，防止 256 色算术报错
           case "$v" in ''|*[!0-9\;]*|*\;\;*|\;*|*\;|*\;*\;*\;*) ;;
             *\;*\;*) printf -v "$k" '%s' "$v" ;; esac ;;
@@ -739,8 +746,10 @@ load_palette
 c6() { if [ "$1" -lt 48 ]; then C6=0; elif [ "$1" -lt 115 ]; then C6=1; else C6=$(( ($1 - 35) / 40 )); fi
        [ "$C6" -gt 5 ] && C6=5; L6=$(( C6 ? 55 + 40 * C6 : 0 )); }
 sgr() {   # sgr <变量名>：把 "R;G;B" 改写成当前色深的 SGR 片段
-  local v=${!1} r g b ri gi bi cd gl gv gd
+  local v=${!1} r g b ri gi bi cd gl gv gd x=X_$1
   [ -z "$v" ] && return
+  # 256 色：色板生成时已复核过量化的对比度，有 X_<键> 时直接用它的色号
+  if [ "$CDEPTH" = 5 ] && [ -n "${!x}" ]; then printf -v "$1" '5;%s' "${!x}"; return; fi
   r=${v%%;*}; v=${v#*;}; g=${v%%;*}; b=${v#*;}
   r=$((10#${r:-0})); g=$((10#${g:-0})); b=$((10#${b:-0}))
   [ "$r" -gt 255 ] && r=255; [ "$g" -gt 255 ] && g=255; [ "$b" -gt 255 ] && b=255
@@ -758,6 +767,9 @@ sgr() {   # sgr <变量名>：把 "R;G;B" 改写成当前色深的 SGR 片段
 : "${P_GIT:=$P_NEU}" "${P_MODEL:=$P_NEU}" "${P_CTX:=$P_NEU}" "${P_Q5:=$P_NEU}" "${P_Q7:=$P_NEU}"
 : "${P_USD:=$P_NEU}" "${P_TAIL:=$P_NEU}" "${T_MODEL:=$T_NEU}" "${T_TER:=$T_SEC}" "${T_CRIT:=$T_BAD}"
 : "${L_Q7:=$L_QUOTA}"
+# 256 色备用色号同样跟着旧键回退：T_MODEL / T_TER / T_CRIT / L_Q7 与各自的源键同色，
+# 回退后量化结果也一样，不能因为缺 X_ 行就漏掉复核结论
+: "${X_T_MODEL:=$X_T_NEU}" "${X_T_TER:=$X_T_SEC}" "${X_T_CRIT:=$X_T_BAD}" "${X_L_Q7:=$X_L_QUOTA}"
 if [ "$NC" = 0 ]; then
   for v in P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT L_CTX L_QUOTA L_Q7 L_USD T_WARN T_BAD T_MUTED T_DIM; do sgr "$v"; done
 fi

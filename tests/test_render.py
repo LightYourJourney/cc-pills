@@ -244,7 +244,7 @@ class Robustness(unittest.TestCase):
         with Sandbox() as sb:
             tc = next(os.path.join(sb.tmp, f) for f in os.listdir(sb.tmp) if f.startswith('claude-sl-theme-'))
             with open(tc, 'w') as f:
-                f.write('THEME=dracula/12/tint/v4\nP_NEU=08;09;10\nP_CTX=40;40;40;40\nT_NEU=250;250;250\nT_DIM=;\n')
+                f.write('THEME=dracula/12/tint/v5\nP_NEU=08;09;10\nP_CTX=40;40;40;40\nT_NEU=250;250;250\nT_DIM=;\n')
             # 四段色值必须被拒收：只剩三段才能进 $((10#…))，否则两种色深都报算术错误
             for ct in ('truecolor', ''):
                 r = sb.render(sb.stdin(), cols='080', env={'COLORTERM': ct}, raw=True)
@@ -580,11 +580,50 @@ class Robustness(unittest.TestCase):
             self.assertNotIn('8;2;', o)
             self.assertNotRegex(o, r'\x1b\[[0-9;]*;m', '出现了缺颜色值的非法 SGR')
             # 每个 256 色索引都得是色板里某个颜色按 xterm 色块（六档 0/95/135/175/215/255，
-            # 不等距）与 24 级灰阶取最近的结果
+            # 不等距）与 24 级灰阶取最近的结果；X_<键> 是色板生成时复核过的备用色号，直接用
             want = {x256(*map(int, v.split(';'))) for v in sb.theme().values()
                     if re.fullmatch(r'\d+;\d+;\d+', v)}
+            want |= {int(v) for k, v in sb.theme().items() if k.startswith('X_')}
             got = {int(n) for n in re.findall(r'[34]8;5;(\d+)', o)}
             self.assertLessEqual(got, want, '256 色换算不是按 xterm 色块与灰阶取最近')
+
+    def test_256_color_x_override_and_malformed_values(self):
+        """色板生成时已复核过 256 色量化后的对比度：X_<键> 是给 CDEPTH=5 的备用色号。
+        越界 / 非数字 / 多段 / 空的一律忽略、回落正常量化且 stderr 为空；真彩完全忽略 X_。"""
+        with Sandbox() as sb:
+            tc = next(os.path.join(sb.tmp, f) for f in os.listdir(sb.tmp)
+                      if f.startswith('claude-sl-theme-'))
+            with open(tc) as f:
+                base = [l for l in f.read().split('\n') if not l.startswith('X_L_CTX=')]
+            ctx = next(l.split('=', 1)[1] for l in base if l.startswith('L_CTX='))
+            fallback = x256(*map(int, ctx.split(';')))
+
+            def set_override(value):
+                with open(tc, 'w') as f:
+                    f.write('\n'.join(base + [f'X_L_CTX={value}']) + '\n')
+
+            for value in ('123', '00123'):
+                set_override(value)
+                r = sb.render(sb.stdin(), env={'COLORTERM': ''}, raw=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), f'X_L_CTX={value!r} 报错')
+                self.assertIn('38;5;123', r.stdout, f'X_L_CTX={value!r} 的色号没有被采用')
+                self.assertTrue(re.search(r'[34]8;5;\d+m', r.stdout))
+                self.assertNotIn('38;2;', r.stdout)
+
+            # 真彩完全忽略 X_：仍输出 24 位色
+            r = sb.render(sb.stdin(), env={'COLORTERM': 'truecolor'}, raw=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertIn('38;2;', r.stdout)
+            self.assertNotIn('38;5;123', r.stdout, '真彩模式用了 256 色备用色号')
+
+            for value in ('300', '15', 'abc', '1;2', '', '000300'):
+                set_override(value)
+                r = sb.render(sb.stdin(), env={'COLORTERM': ''}, raw=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), f'X_L_CTX={value!r} 报错')
+                self.assertNotIn('38;5;123', r.stdout, f'X_L_CTX={value!r} 非法值仍被采用')
+                self.assertIn(f'38;5;{fallback}', r.stdout,
+                              f'X_L_CTX={value!r} 被丢弃后没有回落正常量化')
+                self.assertNotRegex(r.stdout, r'\x1b\[[0-9;]*;m', '出现了缺颜色值的非法 SGR')
 
     def test_long_paths_and_key_collisions(self):
         with Sandbox() as sb:

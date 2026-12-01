@@ -24,6 +24,9 @@
   T_WARN / T_BAD   语义色：提醒（黄）/ 危险（红），只用在需要注意的那一项文字上
   T_CRIT           强危险：已用 ≥ crit_at 或很快用完（tokyo-glass 为明显红；其余风格 = T_BAD）
   T_MUTED / T_DIM  尾段标签弱化字 / 分隔符
+  X_<KEY>          256 色终端的备用色号（16–255，见下）：仅当真彩色在 xterm 256 色量化后
+                   对某块胶囊不达标时才出现；bash 侧 CDEPTH=5 时优先用 5;<色号>，
+                   CDEPTH=2（真彩）完全忽略。P_/T_/L_/W_ 行本身保持真彩色不变
   W_ACC            会话费用的字重 SGR：1 加粗 / 22 常规（tokyo-glass 降为二级、不加粗）
 
   1. 终端识别（THEME=auto）：在 iTerm 里（TERM_PROGRAM=iTerm.app 或 LC_TERMINAL=iTerm2，
@@ -160,6 +163,77 @@ def lab(c):
 
 def mix(a, b, p):
     return [round(x * p / 100 + y * (100 - p) / 100) for x, y in zip(a, b)]
+
+
+# ── xterm 256 色量化（与 statusline-command.sh 的 c6 / sgr 逐字节一致）──
+# 色块六档 0/95/135/175/215/255（不等距）+ 灰阶 232–255（8 + 10k）：两者各取最近，
+# 再按平方距离择优，平局取色块。bash 侧是唯一在渲染时做量化的地方，这里只为「量化后
+# 复核对比度」复制一份；两边一致性由 tests/test_theme.py 的 q256_vs_bash_sgr 锁定。
+CUBE6 = (0, 95, 135, 175, 215, 255)
+
+
+def q256(c):
+    """(R,G,B) → xterm 256 色号（16–255），算法与 bash sgr() 相同。"""
+    r, g, b = c
+
+    def c6(v):
+        if v < 48:
+            i = 0
+        elif v < 115:
+            i = 1
+        else:
+            i = min((v - 35) // 40, 5)
+        return i, (55 + 40 * i if i else 0)
+    ri, rl = c6(r)
+    gi, gl6 = c6(g)
+    bi, bl = c6(b)
+    cd = (r - rl) ** 2 + (g - gl6) ** 2 + (b - bl) ** 2
+    # bash 的整数除法向零截断；avg-3 只在 0..2 时为负，截断后与「//」相差 1，再被钳成 0
+    k = min(max(int(((r + g + b) // 3 - 3) / 10), 0), 23)
+    gv = 8 + 10 * k
+    gd = (r - gv) ** 2 + (g - gv) ** 2 + (b - gv) ** 2
+    return 232 + k if gd < cd else 16 + 36 * ri + 6 * gi + bi
+
+
+def xterm_rgb(i):
+    """xterm 256 色号 16–255 → 该色块 / 灰阶的 RGB（终端实际显示的颜色）。"""
+    if i >= 232:
+        g = 8 + 10 * (i - 232)
+        return [g, g, g]
+    n = i - 16
+    return [CUBE6[n // 36], CUBE6[(n % 36) // 6], CUBE6[n % 6]]
+
+
+def x256_overrides(out):
+    """256 色复核：给定真彩色板 out=[(KEY, RGB)]，返回需要额外输出的 X_ 行。
+
+    先把所有 P_ 量化成终端实际显示的色块；某个 T_/L_ 键量化后对任一 P_ 低于阈值
+    （T_DIM 用 DIM_CONTRAST，其余 MIN_CONTRAST）时，在 16–255 里找一个对全部量化 P_
+    都达标、且与该键真彩值 Lab 距离最近的色号（平局取较小色号）；找不到就取「对全部 P_
+    最差对比度最高」的。没有问题的键不输出，真彩色行完全不受影响。"""
+    pills = [xterm_rgb(q256(c)) for k, c in out if k.startswith('P_')]
+    extra = []
+    for k, c in out:
+        if k[:2] not in ('T_', 'L_') or not pills:
+            continue
+        floor = DIM_CONTRAST if k == 'T_DIM' else MIN_CONTRAST
+        if min(contrast(xterm_rgb(q256(c)), p) for p in pills) >= floor:
+            continue
+        want = lab(c)
+        best = None                     # (Lab 距离, 色号)：严格小于才换，平局保留较小色号
+        fallback = None                 # (最差对比度, 色号)：严格大于才换，平局保留较小色号
+        for i in range(16, 256):
+            rgb_i = xterm_rgb(i)
+            worst = min(contrast(rgb_i, p) for p in pills)
+            if fallback is None or worst > fallback[0]:
+                fallback = (worst, i)
+            if worst < floor:
+                continue
+            d = math.dist(lab(rgb_i), want)
+            if best is None or d < best[0]:
+                best = (d, i)
+        extra.append(('X_' + k, best[1] if best else fallback[1]))
+    return extra
 
 
 INK = [20, 20, 28]                  # 浅色胶囊（pastel）上的墨色
@@ -351,7 +425,7 @@ def style_tokens(bg, neu, t, name, style, pc):
     kv = dict(out)
     out += [('T_MODEL', kv['T_NEU']), ('T_TER', kv['T_SEC']), ('T_CRIT', kv['T_BAD'])]
     out.append(('W_ACC', '1'))
-    return out
+    return out + x256_overrides(out)
 
 
 def _glass(bgs, put, flip=1, extra=0):
@@ -436,6 +510,8 @@ def glass_tokens(bgs, put):
             break
     for k, c in best[1]:
         put(k, c)
+    for k, v in x256_overrides(best[1]):
+        put(k, v)
     return best[2]
 
 
@@ -463,13 +539,16 @@ def main():
 
     style = STYLES[ps]
     lines = [f'THEME={want}/{pc}/{ps}/v{ver}', f'NAME={name}']
-    put = lambda k, c: lines.append(f'{k}=' + ';'.join(map(str, c)))
+
+    def put(k, c):
+        vals = c if isinstance(c, (list, tuple)) else [c]
+        lines.append(f'{k}=' + ';'.join(map(str, vals)))
     if style.get('tokens'):
         lines += glass_tokens([bg, rgb(t['bg'])], put)
         return write(out, lines)
     neu = term[2] if term else rgb(t['model'])        # 常态字 = 终端前景色
     for k, c in style_tokens(bg, neu, t, name, style, pc):
-        put(k, [c] if isinstance(c, str) else c)
+        put(k, c)
     write(out, lines)
 
 
