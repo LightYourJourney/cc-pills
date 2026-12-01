@@ -43,7 +43,8 @@
 #   $CLAUDE_SL_TMP/claude-subagent-sl-<uid>.json（调用方建好目录），或
 #   ${TMPDIR:-/tmp}/claude-sl-<uid>/claude-subagent-sl-<uid>.json（需要时 0700 创建）。
 #   多会话共享：读-改-写全程在同一把 mkdir 锁内，锁内重新读取后再合并（不会用旧快照
-#   覆盖别家条目）；抢锁超过 1s 就放弃本次写回。条目超 600s 剪枝，mkstemp/mktemp + mv
+#   覆盖别家条目）；抢锁超过 1s 就放弃本次写回。条目超 600s 剪枝（本轮输入里还在的条目
+#   不参与：剪掉后会被当成新条目重建，读数没变也把速率基线挪到现在），mkstemp/mktemp + mv
 #   原子替换，状态文件 0600；条目 = tokenCount 上次变化的 (t, k) 与那一段的速率 r，
 #   读数不变就不动（事件驱动的密集重跑不冲刷速率基线）。
 #   锁路径被普通文件 / 符号链接占住时先清掉再重试；mtime 取不到（锁刚被释放）就重试、不当 0；
@@ -175,7 +176,7 @@ rendered=$(printf '%s' "$input" | jq -nc --argjson prev "$prev" '
 
   # ── 运行时长（startTime 为 epoch 毫秒；非活跃态不显示；≥24h 用 XdYh）────
   | (if $live and ((.startTime // null) | type == "number") and (.startTime > 1e12)
-     then ((now - .startTime / 1000) | floor | if . < 0 then 0 else . end)
+     then (($now - .startTime / 1000) | floor | if . < 0 then 0 else . end)
      else null end) as $dur
   | (if $dur == null then null
      elif $dur < 60    then "\($dur)s"
@@ -192,7 +193,7 @@ rendered=$(printf '%s' "$input" | jq -nc --argjson prev "$prev" '
   | ($prev[.id] // null) as $p
   | (if $live and ($tc != null) and ($tc > 0) and ($p | type == "object")
         and (($p.t | type) == "number") and (($p.k | type) == "number")
-     then (now - $p.t) as $dt
+     then ($now - $p.t) as $dt
        | if $dt < 0 then null
          elif $tc != $p.k and $dt >= 1 then
            (if $tc > $p.k and $dt < 600 then (($tc - $p.k) / $dt) else null end)
@@ -225,19 +226,24 @@ rendered=$(printf '%s' "$input" | jq -nc --argjson prev "$prev" '
      ] | join(" · ")) as $tail
   | (if $st != "" and $st != "running" then " [\($st)]" else "" end) as $stTag
   | (if $tail != "" then "  — " + $tail else "" end) as $sepTail
-  # 名字也按显示宽度截断：名字优先级低于尾段，超宽时先裁名字，否则长名字会顶着整行超出 columns
+  # 名字也按显示宽度截断：名字优先级低于尾段，超宽时先裁名字，否则长名字会顶着整行超出 columns。
+  # 与描述同一个 4 列门槛：预留分隔空格后剩不到 4 列时只能挤出「r…」这样的 1 字符残片，宁可不放。
   | ($cols - ($sepTail | dw) - ($stTag | dw)) as $headBudget
   | (if $name == "" then ""
-     else ($name | cut($headBudget - 1)) as $nm
-       | if $nm == "" then "" else ($nm + " ") end
-     end) as $head
+     else ($headBudget - 1) as $nb
+       | if $nb < 4 then "" else ($name | cut($nb)) end
+     end) as $nm
+  # 名字后那个空格只在真有描述时才带：没有描述时行变成「名字＋两个空格＋—」，比有描述时多一个空格
+  | ($nm + (if $nm != "" then " " else "" end)) as $head
 
   # ── 描述按剩余显示宽度截断（截断符 …）────────────────────────────────
   # 预算用各段实际拼出的字符串算，不再用魔法数（— 在 dw 里就算 2 列）；$tail 里有
   # 「ctx 剩85%」这样的中文，按码点算预算会偏窄
   | ($cols - ($head | dw) - ($sepTail | dw) - ($stTag | dw)) as $budget
   | (if $desc == "" or $budget < 4 then "" else ($desc | cut($budget)) end) as $desc2
-  | (if ($head + $desc2) != "" then ($head + $desc2 + $sepTail) else $tail end) as $line
+  | (if $desc2 != "" then ($head + $desc2 + $sepTail)
+     elif $nm != "" then ($nm + $sepTail)
+     else $tail end) as $line
 
   | select(($line + $stTag) != "")            # 什么都没有可显示：不输出，这一行回到默认渲染
   | { id: .id, content: ($line + $stTag) }
@@ -289,7 +295,10 @@ if [ -n "$input" ] && [ "$state_ok" = 1 ] && [ ! -d "$STATE" ] && [ -d "$sdir" ]
     # 算成整个 epoch，跳过 PID 检查去 rm 一把刚被别人建起来的新锁。
     [ -n "$lt" ] || { sleep 0.05; continue; }
     if [ "$lt" -gt "$nowsec" ]; then
-      # 未来 mtime（时钟回拨 / 跨秒换主人）：按「超过 5 秒」处理，但仍要看 PID——
+      # 2 秒以内的未来：取完时刻后对方才跨进下一秒 mkdir 的新锁，可能还没写 owner——按新锁
+      # 等。owner 为空时下面不会进 PID 检查，折算成「超过 5 秒」会把这把活锁直接 rm 掉。
+      if [ $((lt - nowsec)) -le 2 ]; then sleep 0.05; continue; fi
+      # 更远的未来（时钟回拨）：按「超过 5 秒」处理，但仍要看 PID——
       # 「超过 60 秒不看 PID」只适用于真实算出来的锁龄。
       lt=$((nowsec - 5))
     fi

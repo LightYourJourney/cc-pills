@@ -317,6 +317,36 @@ test('a budget of two or three columns drops the description instead of a stub',
     status: 'failed' })).toBe('opus-5 [failed]')
 })
 
+test('characters the engine refuses in a body are stripped before next()', async ($, on) => {
+  // 引擎对 AgentRow 的 body 拒收图像占位符（U+10EEEE）、孤立代理项、行首与 U+2800 后紧跟的
+  // kitty 变音符：next(改写) 一报错，整行自定义渲染就丢了。oneLine 必须在交给引擎之前剔掉。
+  const body = harness($, on)
+  const bare = {
+    label: '', tokenCount: 0, contextWindowSize: undefined,
+    effort: undefined, startTime: undefined, model: 'opus-5',
+  }
+
+  expect(await body({ ...bare, description: '\u{10eeee}abc' })).toBe('abc  — opus-5')
+  expect(await body({ ...bare, description: '̅abc' })).toBe('abc  — opus-5')
+  // 孤立代理项（'ab\ud800c'）测不了：测试引擎持有的 description 与传进来的不是同一份，
+  // 原样透传 props 也会被当成改了 description 拒收
+  // U+2800 之后的组合变音符即使中间夹了普通字符也会被拒（引擎按图像占位符编码解析）
+  expect(await body({ ...bare, description: 'x⠀y̅z' })).toBe('x⠀yz  — opus-5')
+  expect(await body({ ...bare, description: '⠀̅x' })).toBe('⠀x  — opus-5')
+})
+
+test('ordinary emoji and combining accents survive oneLine', async ($, on) => {
+  // 剔代理项不能误伤成对的代理项（正常 emoji），行首门槛也不能碰词中的重音
+  const body = harness($, on)
+  const bare = {
+    label: '', tokenCount: 0, contextWindowSize: undefined,
+    effort: undefined, startTime: undefined, model: 'opus-5',
+  }
+
+  expect(await body({ ...bare, description: '\u{1f44d}\u{1f3fd} ok' })).toBe('👍🏽 ok  — opus-5')
+  expect(await body({ ...bare, description: 'café' })).toBe('café  — opus-5')
+})
+
 test('whitespace is folded the way the bash panel folds it', async ($, on) => {
   const text = await harness($, on)({ description: '  a   b\t\tc d\n ', label: '' })
   expect(text.startsWith('a   b c d  — ')).toBe(true)

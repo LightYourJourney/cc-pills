@@ -76,6 +76,27 @@ class SubagentState(unittest.TestCase):
         with open(st + '.fail') as f:
             return f.read().split()[1]
 
+    def fake_clock(self, start, step=1):
+        """可控时钟：bash 5 的 EPOCHSECONDS 在 BASH_ENV 里 unset 掉，脚本改走 PATH 上的假
+        date（每次返回当前值再前进 step）；sleep 换成空操作，20 次重试不必真等 1 秒。
+        这样「mtime 在未来」「等待期间跨秒」都能确定性复现，不靠抢秒边界。"""
+        b = tempfile.mkdtemp(dir=self.d, prefix='bin-')
+        tick = os.path.join(self.d, 'clock')
+        with open(tick, 'w') as f:
+            f.write(str(start))
+        with open(os.path.join(b, 'date'), 'w') as f:
+            f.write('#!/bin/sh\nn=$(cat "' + tick + '")\n'
+                    'printf "%s\\n" "$n"\n'
+                    'echo $((n + ' + str(step) + ')) > "' + tick + '"\n')
+        with open(os.path.join(b, 'sleep'), 'w') as f:
+            f.write('#!/bin/sh\nexit 0\n')
+        for name in ('date', 'sleep'):
+            os.chmod(os.path.join(b, name), 0o755)
+        envfile = os.path.join(self.d, 'bash-env')
+        with open(envfile, 'w') as f:
+            f.write('unset EPOCHSECONDS\n')
+        return {'PATH': b + os.pathsep + os.environ.get('PATH', ''), 'BASH_ENV': envfile}
+
     def shim(self, name, body):
         """在一个新的临时 bin 里放同名假命令（body 里用 $REAL 调真命令），返回带它的 PATH。"""
         b = tempfile.mkdtemp(dir=self.d, prefix='bin-')
@@ -196,6 +217,34 @@ class SubagentState(unittest.TestCase):
             self.assertNotIn('a', json.load(f), '没有拿到锁却写回了状态')
         self.assertEqual(self.reason(st), 'busy')
 
+    def test_future_mtime_lock_without_owner_is_not_stolen(self):
+        """等锁方取完 nowsec 后对方才跨进下一秒 mkdir、还没走到写 owner：锁的 mtime 落在等锁方
+        手里那个 nowsec 之后。此前把未来 mtime 一律折算成「已超 5 秒」，owner 缺失时 case 不进
+        等待分支、直接落到 rm -rf——活锁被当残锁删掉，两个进程同时持锁、丢条目。2 秒以内的
+        未来 mtime 按新锁继续等；更远的未来（时钟回拨）仍可回收，见 self_heal 用例。"""
+        st = self.seeded()
+        lock = st + '.lock'
+        os.makedirs(lock)
+        os.utime(lock, (1001, 1001))              # mtime 比脚本看到的 nowsec（1000）晚一秒
+        self.spawn(st, 'a', env=self.fake_clock(1000, step=0)).wait(timeout=60)
+        self.assertTrue(os.path.isdir(lock), '未来 mtime 且尚未写 owner 的新锁被当成残锁回收了')
+        self.assertEqual(os.listdir(lock), [], '别人的锁里被写了东西')
+        with open(st) as f:
+            self.assertNotIn('a', json.load(f), '没有拿到锁却写回了状态')
+        self.assertEqual(self.reason(st), 'busy', '抢锁失败没有落 busy 标记')
+
+    def test_lock_age_is_recomputed_on_every_failed_attempt(self):
+        """每次抢锁失败都重取时刻：没有 owner 的锁首次失败时只有 4 秒、等待中凑满 5 秒，就该按
+        残锁回收（创建者 mkdir 后立刻写 owner，5 秒还没写就是死在中间了）。只取一次的话锁龄一直
+        停在 4 秒，这一轮白等、记 busy。假时钟每读一次前进 1 秒。"""
+        st = self.seeded()
+        lock = st + '.lock'
+        os.makedirs(lock)
+        os.utime(lock, (996, 996))
+        self.spawn(st, 'a', env=self.fake_clock(1000)).wait(timeout=60)
+        with open(st) as f:
+            self.assertIn('a', json.load(f), '锁龄没有随等待重算，残锁没被回收')
+
     def test_release_only_removes_own_lock(self):
         """释放锁前核对 owner：写回期间锁被别人接管（owner 变了）时，退出不能把别人的锁删掉。
         用假 jq 在合并那一步把 owner 改写成别人的 token。"""
@@ -303,6 +352,35 @@ class SubagentState(unittest.TestCase):
             recorded = json.load(f)['a']['r']
         self.assertLessEqual(abs(round(recorded) - shown), 1,
                              f'状态记 {recorded}，显示 ↑{shown}/s：写回用了自己的 now')
+
+    def test_render_reads_duration_and_rate_from_the_same_instant(self):
+        """渲染里的时长与速率也必须用首行输出的 $now，而不是各自再调一次 jq 的 now——写回拿的
+        就是首行那个时刻。用假 jq 只把「now as $now」换成固定值（写回的 now as $wall 不动）：
+        时长与速率都得按这个固定值算。内部仍调 now 时时长会差到以 d 计、速率因间隔 >600 秒消失。"""
+        st = os.path.join(self.d, 'same.json')
+        with open(st, 'w') as f:
+            json.dump({'r': {'t': 1700000499, 'k': 100000}}, f)
+        b = tempfile.mkdtemp(dir=self.d, prefix='bin-')
+        p = os.path.join(b, 'jq')
+        with open(p, 'w') as f:
+            f.write('#!/bin/bash\nREAL=' + shutil.which('jq') + '\n'
+                    'args=("$@")\n'
+                    'i=$((${#args[@]} - 1))\n'
+                    'case ${args[$i]} in\n'
+                    "  *'now as $now'*)\n"
+                    "    args[$i]=$(printf '%s' \"${args[$i]}\" | "
+                    "sed 's/now as \\$now/1700000500 as $now/')\n"
+                    '    ;;\n'
+                    'esac\n'
+                    'exec "$REAL" "${args[@]}"\n')
+        os.chmod(p, 0o755)
+        env = {'PATH': b + os.pathsep + os.environ.get('PATH', '')}
+        row = {'id': 'r', 'name': 'agent', 'status': 'running', 'description': 'work',
+               'model': 'opus-5', 'startTime': 1_700_000_000_000,
+               'tokenCount': 101000, 'contextWindowSize': 1_000_000}
+        content = self.panel({'columns': 120, 'tasks': [row]}, st, env)[0]['content']
+        self.assertIn('8m20s', content, '时长没有用首行的 $now')
+        self.assertIn('↑1.0k/s', content, '速率没有用首行的 $now')
 
     def test_write_back_uses_the_same_cleaned_status_as_the_renderer(self):
         """渲染对 status 做了 tostring + clean，写回却用原值：status 为 " running" 时这一帧
@@ -515,10 +593,12 @@ class SubagentState(unittest.TestCase):
                                  env=dict(self.env, CLAUDE_SUBAGENT_SL_STATE=st), timeout=60).stdout
         self.assertIn('ctx 剩75%', out)
 
-    def panel(self, tasks, st):
+    def panel(self, tasks, st, env=None):
         """跑一次面板脚本（状态文件 st），返回输出的各行（已解析）。"""
+        e = dict(self.env, CLAUDE_SUBAGENT_SL_STATE=st)
+        e.update(env or {})
         r = subprocess.run(['bash', SCRIPT], input=json.dumps(tasks), capture_output=True, text=True,
-                           env=dict(self.env, CLAUDE_SUBAGENT_SL_STATE=st), timeout=60)
+                           env=e, timeout=60)
         return [json.loads(l) for l in r.stdout.splitlines()]
 
     def test_malformed_task_only_drops_that_row(self):
@@ -677,6 +757,24 @@ class SubagentState(unittest.TestCase):
         self.assertLessEqual(w(row), 60, f'名字没有参与截断，整行 {w(row)} 列：{row!r}')
         self.assertIn('…', row, '名字没有被截断')
         self.assertIn('ctx 剩99%', row, '名字挤掉了尾段')
+
+    def test_name_fragment_uses_the_description_threshold_and_keeps_two_spaces(self):
+        """名字残片与描述同一个 4 列门槛：剩 2–3 列只挤得出「r…」这样的 1 字符残片，宁可不放。
+        名字后面那个空格只在真有描述时才加，否则名字（或描述）与「—」之间会比有描述时多一个
+        空格（名字…＋两个空格＋—），无描述时变成三个空格。"""
+        st = os.path.join(self.d, 'nm.json')
+        base = {'id': 'n', 'name': 'reviewer', 'status': 'running', 'model': 'opus-5',
+                'tokenCount': 250000, 'contextWindowSize': 1000000}
+
+        def row(cols, desc='审查并发写'):
+            return self.panel({'columns': cols, 'tasks': [dict(base, description=desc)]}, st)[0]['content']
+
+        self.assertEqual(row(37), 'opus-5 · tok 250k · ctx 剩75%',
+                         '名字预算只剩 3 列时仍挤出了「r…」残片')
+        self.assertEqual(row(40), 'revi…  — opus-5 · tok 250k · ctx 剩75%',
+                         '名字与「—」之间应是两个空格')
+        self.assertEqual(row(80, ''), 'reviewer  — opus-5 · tok 250k · ctx 剩75%',
+                         '无描述时名字与「—」之间多了一个空格')
 
     def test_rate_just_below_1000_shows_as_1_0k(self):
         """kfmt 已防四位尾数，速率没有：999.7 tok/s 四舍五入成 ↑1000/s。999.5 起就走 k 格式。"""

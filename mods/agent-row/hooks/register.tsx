@@ -70,10 +70,21 @@ function num(v: unknown): number | null {
 }
 
 // 换行 / 制表折成一个空格，再剔除 C0/C1 控制字符（含 ESC \x1b）：AgentRow 的 body 会解析
-// ANSI，不能透传外部转义。口径与 bash 面板的 clean 逐字相同（连续空格、NBSP 等原样保留）。
+// ANSI，不能透传外部转义。口径与 bash 面板的 clean 相同（连续空格、NBSP 等原样保留）。
+// 引擎还会拒收 body 里的 U+10EEEE（图像占位符）、孤立代理项与 kitty 变音符（行首，或 U+2800
+// 之后的组合变音符）——next(改写) 一报错整行自定义渲染就丢了，所以在这里先剔掉。
 function oneLine(v: unknown): string {
   return typeof v === 'string'
-    ? v.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '').replace(/^ +| +$/g, '')
+    ? v.replace(/[\r\n\t]+/g, ' ')
+        .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+        // \p{Cs} 只命中孤立代理项：u 模式下成对代理项已是一个码点（正常 emoji 原样保留）
+        .replace(/[\u{10eeee}\p{Cs}]/gu, '')
+        // 行首的组合变音符没有基字符，引擎按 kitty 变音符拒收；顺带保留原有的行首空格剔除
+        .replace(/^[ \p{M}]+/u, '')
+        // U+2800 之后任意位置出现组合变音符都会被当图像占位符编码拒收（中间夹普通字符也一样），
+        // 故从第一个 U+2800 起把后面的 \p{M} 全部剔掉
+        .replace(/(\u2800[\s\S]*)/u, m => m.replace(/\p{M}/gu, ''))
+        .replace(/ +$/, '')
     : ''
 }
 
