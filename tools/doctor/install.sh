@@ -31,8 +31,8 @@ else
 fi
 
 # points_to 的判据在 tools/lib/points_to.sh（与 install.sh 共用）：0 明确指向已安装副本 / 2 只含文件名 / 1 未指向
-keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态>
-  local key=$1 f=$2 miss=$3 cmd st
+keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> [文件缺失时的修复建议]
+  local key=$1 f=$2 miss=$3 fix=${4:-bash install.sh} cmd st
   if [ "$SJ_OK" != 1 ]; then res "$SJ_STATE" "安装/$key" "settings.json 不可用，无法校验"; return; fi
   # command 是数组 / 对象时，jq -r 会把多行 JSON 整个吐出来；Claude Code 也只执行字符串命令
   case $(jq -r --arg k "$key" '.[$k].command | type' "$sj" 2>/dev/null) in
@@ -55,7 +55,7 @@ keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态>
          if [ -e "$DEST/$f" ] || [ -L "$DEST/$f" ]; then
            res FAIL "安装/$key" "命令指向 $DEST/${f}，但它不是普通文件" "检查安装路径后重装"
          else
-           res FAIL "安装/$key" "命令指向 $DEST/${f}，但该文件不存在" "bash install.sh"
+           res FAIL "安装/$key" "命令指向 $DEST/${f}，但该文件不存在" "$fix"
          fi
        fi ;;
     2) res FAIL "安装/$key" "命令里只有文件名、路径不明：$(printf '%s' "$cmd" | scrub)" "改成指向 $DEST/$f 的绝对路径" ;;
@@ -79,7 +79,11 @@ elif [ "$sub_installed" = 0 ] && { points_to "$sub_cmd" subagent-statusline.sh "
   # 配的是别的面板程序（命令里根本没有本项目的脚本名）：与本项目无关，不是故障
   res SKIP 安装/subagentStatusLine "面板脚本未安装；subagentStatusLine 配置的是别的程序"
 else
-  keycheck subagentStatusLine subagent-statusline.sh "$([ "$sub_installed" = 1 ] && echo WARN || echo FAIL)"
+  # 面板脚本没装：建议可照做的修复。普通 bash install.sh 不装面板（install.sh:43 只看
+  # --with-subagent），照旧提示会陷入「装完 FAIL 依旧」的死循环；改用 mod 则不需要这份脚本。
+  keycheck subagentStatusLine subagent-statusline.sh \
+    "$([ "$sub_installed" = 1 ] && echo WARN || echo FAIL)" \
+    "删掉 settings.json 的 subagentStatusLine，改用 mod（/plugin install cc-pills-agent-row --marketplace LightYourJourney/cc-pills）；或 bash install.sh --with-subagent"
 fi
 
 for f in statusline-command.sh statusline-tokens.py statusline-theme.py subagent-statusline.sh; do

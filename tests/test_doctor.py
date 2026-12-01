@@ -481,6 +481,24 @@ class Doctor(unittest.TestCase):
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '安装/subagentStatusLine'), 'WARN')
 
+    def test_subagent_fix_suggests_with_subagent(self):
+        """面板脚本没装、settings 却指向它：修复建议必须可照做——普通 bash install.sh 不装
+        面板（install.sh:43），照旧提示会让用户装完 FAIL 依旧；建议里要带 --with-subagent，
+        并给出改用 mod 的替代。主栏键的建议不受影响。"""
+        self.sb.install(subagent=False, settings=False)
+        self.sb.write_settings({'statusLine': {'type': 'command',
+                                               'command': f'bash {self.sb.dest}/statusline-command.sh'},
+                                'subagentStatusLine': {'type': 'command',
+                                                       'command': f'bash {self.sb.dest}/subagent-statusline.sh'}})
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '安装/subagentStatusLine'), 'FAIL')
+        fixes = [line.strip() for line in r.stdout.splitlines() if line.strip().startswith('修：')]
+        panel_fixes = [f for f in fixes if 'subagentStatusLine' in f]
+        self.assertTrue(panel_fixes, r.stdout)
+        self.assertIn('--with-subagent', panel_fixes[0])
+        self.assertIn('cc-pills-agent-row', panel_fixes[0])
+        self.assertEqual(self.sb.status(r, '安装/statusLine'), 'PASS', r.stdout)
+
     def test_third_party_panel_is_skipped_when_ours_is_not_installed(self):
         """面板没装、subagentStatusLine 配的是别的程序：与本项目无关，不能报 FAIL 让人换掉它；
         install --check 也不算失败。命令里提到本项目脚本名（装漏了）仍是 FAIL。"""
@@ -1502,6 +1520,26 @@ class Doctor(unittest.TestCase):
                      '--secret ***'),
             absent=('A1', 'B2', 'C3', 'D4', 'E5', 'F6', 'G7', 'H8', 'I9'))
 
+    def test_scrub_pass_and_pwd_names(self):
+        """12-01 用户裁定：pass / pwd 作为名字片段加入名单，与 password / secret / token 同等
+        对待——变量、export、JSON、YAML、--flag 各形态都要抹。例外：shell 的工作目录变量
+        PWD / OLDPWD（整名）的值是路径不是密钥，原样保留。"""
+        self.assert_scrub(
+            'DB_PASS=hunter2 MYSQL_PWD=hunter2 DB_PWD=hunter2',
+            present=('DB_PASS=***', 'MYSQL_PWD=***', 'DB_PWD=***'), absent=('hunter2',))
+        self.assert_scrub('export DB_PASS=hunter2', present=('export DB_PASS=***',),
+                          absent=('hunter2',))
+        self.assert_scrub('{"pass": "hunter2"}', present=('"pass": "***"',),
+                          absent=('hunter2',))
+        self.assert_scrub('pass: hunter2', present=('pass: ***',), absent=('hunter2',))
+        self.assert_scrub('--pass hunter2 --pass=hunter2 --db-pwd hunter2',
+                          present=('--pass ***', '--pass=***', '--db-pwd ***'),
+                          absent=('hunter2',))
+        # 例外：PWD / OLDPWD 是 shell 的工作目录，值是路径，整名原样保留
+        for text in ('PWD=/Users/x/proj', 'OLDPWD=/tmp',
+                     'PWD=/Users/x/proj OLDPWD=/tmp'):
+            self.assertEqual(self.assert_scrub(text), text)
+
     def test_scrub_expanded_token_prefixes(self):
         """Slack / GitLab / npm / Stripe / AWS 令牌前缀（都带左边界）。"""
         text = ('xoxb-1234567890-abcdefghij xoxp-1234567890-abcdefghij '
@@ -1532,6 +1570,23 @@ class Doctor(unittest.TestCase):
         out = self.assert_scrub(text, present=('api_key',), absent=('abc123secret',))
         self.assertIn(r'\"api_key\": \"***\"', out, out)
 
+    def test_scrub_json_and_python_mixed_quotes(self):
+        """JSON / Python 字典里键与值各自的引号可以是单引号或双引号，混用（{"api_key": '…'}、
+        {'api_key': "…"}）也不能漏抹：只抹值，键名与引号结构保留。"""
+        for text in ('{"api_key": \'abcdef123456\'}',
+                     "{'api_key': \"abcdef123456\"}"):
+            with self.subTest(text=text):
+                self.assert_scrub(text, present=('api_key',), absent=('abcdef123456',))
+        self.assertEqual(self.assert_scrub('{"api_key": \'abcdef123456\'}'),
+                         '{"api_key": \'***\'}')
+        self.assertEqual(self.assert_scrub("{'api_key': \"abcdef123456\"}"),
+                         "{'api_key': \"***\"}")
+
+    def test_scrub_json_bare_numeric_value(self):
+        """名单内的键跟裸数字值（{"token": 123456789012345}）同样要抹：不是所有 JSON 都加引号。"""
+        self.assertEqual(self.assert_scrub('{"token": 123456789012345}', absent=('123456789012345',)),
+                         '{"token": ***}')
+
     def test_scrub_curl_user_password(self):
         """curl 的 -u / --user：只抹冒号后的密码，保留用户名与参数名；= 与空格两种分隔都算。
         没有冒号（curl 会提示输入密码）不动；-u 只认前面是空白或行首，foo-u 不是参数。"""
@@ -1547,6 +1602,21 @@ class Doctor(unittest.TestCase):
         plain = 'curl -u admin --user bob foo-u carol:dave'
         self.assertEqual(self.assert_scrub(plain), plain)
 
+    def test_scrub_curl_password_with_the_other_quote(self):
+        """密码里带另一种引号（-u "admin:hun'ter" / -u 'admin:hun"ter'）时按开头那个引号配对、
+        抹到同一种引号为止：不能停在密码里的另一种引号上留下尾巴。"""
+        for text, want in (('curl -u "admin:hun\'ter"', 'curl -u "admin:***"'),
+                           ("curl -u 'admin:hun\"ter'", "curl -u 'admin:***'")):
+            with self.subTest(text=text):
+                self.assertEqual(self.assert_scrub(text, absent=('hun', 'ter"', "ter'")), want)
+
+    def test_scrub_bash_u_is_not_curl_user(self):
+        """bash -u 是 nounset 开关，不是 curl 的 --user：后面 ${CLAUDE_CONFIG_DIR:-…} 里的冒号
+        不能被当成 user:pass 抹掉，路径必须原样留下（否则用户没法照着修）。curl -u 仍照常抹。"""
+        text = 'bash -u "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"'
+        self.assertEqual(self.assert_scrub(text), text)
+        self.assert_scrub('curl -u admin:secret', present=('curl -u admin:***',), absent=('secret',))
+
     def test_scrub_basic_scheme_and_json_auth_key(self):
         """Basic 与 Bearer 同样处理；JSON 键名含 auth 的带引号值也要抹（键名保留）。"""
         self.assert_scrub('Basic dXNlcjpwYXNz', present=('Basic ***',), absent=('dXNlcjpwYXNz',))
@@ -1558,6 +1628,12 @@ class Doctor(unittest.TestCase):
             absent=('topsecret', 'tok999'))
         # 反例：Basic 后面不是空格（普通单词）不动
         self.assertEqual(self.assert_scrub('Basicity abc'), 'Basicity abc')
+
+    def test_scrub_bearer_with_extra_spaces(self):
+        """scheme 与令牌之间允许一个或多个空白：Bearer  abc 也要抹掉。"""
+        self.assert_scrub('Bearer  abc', present=('Bearer  ***',), absent=('abc',))
+        self.assert_scrub('Authorization: Bearer   tok_xyz',
+                          present=('Authorization: Bearer   ***',), absent=('tok_xyz',))
 
     def test_scrub_yaml_key_value(self):
         """YAML：键名含 key/token/secret/password/auth 时抹冒号后的值，保留键名与冒号；
@@ -1641,12 +1717,12 @@ class Doctor(unittest.TestCase):
             self.assertEqual(self._points_to_verdict(cmd), want, cmd)
 
     def test_config_dir_forms_count_as_pointing(self):
-        """运行时展开到已安装目录的几种写法都算指向（默认值只认默认目录）。"""
+        """运行时展开到已安装目录的几种写法都算指向（默认值只认默认目录）。
+        双引号里的 ~ 不展开（bash 3.2 / 5 实测都是 No such file），默认值写成 ~ 的不算。"""
         self.sb.install(subagent=False, settings=False)
         home = self.sb.env['HOME']
         forms = ['bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"',
                  'bash "${CLAUDE_CONFIG_DIR}/statusline-command.sh"',
-                 'bash "${CLAUDE_CONFIG_DIR:-~/.claude}/statusline-command.sh"',
                  'bash "${CLAUDE_CONFIG_DIR:-' + home + '/.claude}/statusline-command.sh"']
         # 一种走 doctor 与 install --check 全程；其余直接调两者共用的 points_to，省掉 6 个子进程
         self.assertEqual(self._points_to_verdict(forms[0]), 'PASS', forms[0])
@@ -1655,6 +1731,9 @@ class Doctor(unittest.TestCase):
                             '_', os.path.join(REPO, 'tools', 'lib', 'points_to.sh'), self.sb.dest, *forms[1:]],
                            capture_output=True, text=True, env=self.sb.env, timeout=30)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+        # 反例：默认值写成 ~ 时 bash 不会展开，命令跑的是字面的 "~/.claude/…"（不存在）
+        self.assertEqual(self._points_to_verdict(
+            'bash "${CLAUDE_CONFIG_DIR:-~/.claude}/statusline-command.sh"'), 'FAIL')
 
     def test_panel_fail_codes_match_doctor(self):
         """面板写出的原因码与 doctor 解码的集合必须相等（也等于测试用的文案表）。"""

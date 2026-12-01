@@ -130,9 +130,25 @@ class Install(unittest.TestCase):
         s = {'statusLine': {'type': 'command',
                             'command': 'bash "$HOME/.claude/statusline-command.sh"'},
              'subagentStatusLine': {'type': 'command',
-                                    'command': 'bash "~/.claude/subagent-statusline.sh"'}}
+                                    'command': 'bash ~/.claude/subagent-statusline.sh'}}
         r = self.run_sh('--check', settings=s, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_double_quoted_tilde_is_not_expanded(self):
+        """双引号里的 ~ 不展开（/bin/bash 3.2 与 bash 5 实测都是 No such file）：
+        bash "~/.claude/…" 与 CLAUDE_CONFIG_DIR 未设时的 bash "${CLAUDE_CONFIG_DIR:-~/.claude}/…"
+        跑的不是安装副本，只能算「路径不明」（rc=2），不能判成指向。"""
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        env = dict(self.env, HOME=self.d)
+        env.pop('CLAUDE_CONFIG_DIR', None)          # 未设：默认值 ~ 才是实际执行的那一段
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        for cmd in ('bash "~/.claude/statusline-command.sh"',
+                    'bash "${CLAUDE_CONFIG_DIR:-~/.claude}/statusline-command.sh"'):
+            self.assertEqual(self.points_to(cmd, home_dest, env=env), 2, cmd)
+        # 对照：$HOME 写法在双引号里照常展开，仍算指向
+        self.assertEqual(self.points_to('bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"',
+                                        home_dest, env=env), 0)
 
     def points_to(self, cmd, dest, env=None):
         r = subprocess.run(['bash', '-c', '. "$1"; points_to "$2" statusline-command.sh "$3"; echo $?',
@@ -164,17 +180,73 @@ class Install(unittest.TestCase):
                     'bash $HOME/.claude/statusline-command.sh'):
             self.assertEqual(self.points_to(cmd, dest, env=env), 0, cmd)
 
+    def test_points_to_follows_paths_with_spaces_and_quotes(self):
+        """真实路径含空格 / 单引号时，引号段整段、反斜杠转义的空格都要按一个路径词比 inode：
+        按空白与引号硬切会让这些等价写法退回 rc=2（doctor 误报 FAIL、--check rc=1）。"""
+        # 1) ~/.claude 是符号链接，settings 写解析后的真实路径，目录名带空格
+        real = os.path.join(self.d, 'real dot', 'claude')
+        os.makedirs(real)
+        os.symlink(real, os.path.join(self.d, '.claude'))
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=os.path.join(self.d, '.claude'))
+        lnk = os.path.join(self.d, '.claude')
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        real_sh = os.path.join(real, 'statusline-command.sh')
+        for cmd in (f'bash "{real_sh}"', f"bash '{real_sh}'",
+                    'bash ' + real_sh.replace(' ', r'\ ')):
+            self.assertEqual(self.points_to(cmd, lnk, env=env), 0, cmd)
+        # 2) 非默认 DEST 带空格：命令用反斜杠转义
+        cfgdir = os.path.join(self.d, 'cfg dir')
+        os.makedirs(cfgdir)
+        env2 = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=cfgdir)
+        self.assertEqual(self.run_sh(env=env2).returncode, 0)
+        cmd = 'bash ' + os.path.join(cfgdir, 'statusline-command.sh').replace(' ', r'\ ')
+        self.assertEqual(self.points_to(cmd, cfgdir, env=env2), 0, cmd)
+        # 3) 真实路径本身含单引号，只能写在双引号里
+        apos = os.path.join(self.d, "it's claude")
+        os.makedirs(apos)
+        env3 = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=apos)
+        self.assertEqual(self.run_sh(env=env3).returncode, 0)
+        cmd = 'bash "%s"' % os.path.join(apos, 'statusline-command.sh')
+        self.assertEqual(self.points_to(cmd, apos, env=env3), 0, cmd)
+
     def test_single_quoted_variable_forms_are_not_pointing(self):
-        """单引号里的 $HOME / ~ 不会展开，命令跑的不是安装副本；引号里的字面绝对路径仍算。"""
+        """单引号里的 $HOME / ~ / $CLAUDE_CONFIG_DIR 不会展开，命令跑的不是安装副本；
+        引号里的字面绝对路径仍算。"""
         home_dest = os.path.join(self.d, '.claude')
         os.makedirs(home_dest, exist_ok=True)
         env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
         self.assertEqual(self.run_sh(env=env).returncode, 0)
         for cmd in ("bash '$HOME/.claude/statusline-command.sh'",
-                    "bash '~/.claude/statusline-command.sh'"):
+                    "bash '~/.claude/statusline-command.sh'",
+                    "bash '$CLAUDE_CONFIG_DIR/statusline-command.sh'",
+                    "bash '${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh'"):
             self.assertEqual(self.points_to(cmd, home_dest, env=env), 2, cmd)
         self.assertEqual(self.points_to(f"bash '{home_dest}/statusline-command.sh'",
                                         home_dest, env=env), 0)
+
+    def test_points_to_unwraps_shell_dash_c(self):
+        """settings 写成 <shell> -c '…' 包一层：内层 shell 会展开单引号里的 $HOME / ~，命令
+        能跑，不能因为「单引号里不展开」判成路径不明（doctor 会报 FAIL）。内层当另一条命令
+        再判；sh|bash|zsh|dash 的 -c 与 -lc / -ic 这种合并短选项（末字母是 c）都算。"""
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        for cmd in ("bash -c '$HOME/.claude/statusline-command.sh'",
+                    "sh -c 'exec \"$HOME/.claude/statusline-command.sh\"'",
+                    "bash -lc '~/.claude/statusline-command.sh'",
+                    "zsh -ic '$HOME/.claude/statusline-command.sh'",
+                    "dash -c '$HOME/.claude/statusline-command.sh'"):
+            self.assertEqual(self.points_to(cmd, home_dest, env=env), 0, cmd)
+        # 内层双引号里的 ~ 不展开，仍只是文件名 → rc=2
+        self.assertEqual(self.points_to('bash -c \'"~/.claude/statusline-command.sh"\'',
+                                        home_dest, env=env), 2)
+        # 没有 -c：单引号里的 $HOME 不会展开，不能当成指向
+        self.assertEqual(self.points_to("echo '$HOME/.claude/statusline-command.sh'",
+                                        home_dest, env=env), 2)
+        # 内层指向别处：只是同名文件，非 0
+        self.assertNotEqual(self.points_to("bash -c '$HOME/other/statusline-command.sh'",
+                                           home_dest, env=env), 0)
 
     def test_home_shortcuts_must_name_the_installed_file(self):
         """$HOME/.claude/ 与 ~/.claude/ 后面必须紧跟脚本名：子目录里的同名脚本、前缀黏住的
