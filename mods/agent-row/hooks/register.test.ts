@@ -330,9 +330,14 @@ test('characters the engine refuses in a body are stripped before next()', async
   expect(await body({ ...bare, description: '̅abc' })).toBe('abc  — opus-5')
   // 孤立代理项（'ab\ud800c'）测不了：测试引擎持有的 description 与传进来的不是同一份，
   // 原样透传 props 也会被当成改了 description 拒收
-  // U+2800 之后的组合变音符即使中间夹了普通字符也会被拒（引擎按图像占位符编码解析）
-  expect(await body({ ...bare, description: 'x⠀y̅z' })).toBe('x⠀yz  — opus-5')
-  expect(await body({ ...bare, description: '⠀̅x' })).toBe('⠀x  — opus-5')
+  // 紧跟 U+2800 的 kitty 变音符仍会被拒，但 oneLine 把 U+2800 换成普通空格后就不再触发：
+  // 后面的文字（含组合变音符）原样保留
+  expect(await body({ ...bare, description: 'x⠀y̅z' })).toBe('x y̅z  — opus-5')
+  expect(await body({ ...bare, description: '⠀̅x' })).toBe('x  — opus-5')
+  // U+2800 之后的普通组合变音符、天城文元音、泰文元音、VS16 引擎都能收，不能连带剔掉
+  expect(await body({ ...bare, description: '⠀ हिन्दी' })).toBe('हिन्दी  — opus-5')
+  expect(await body({ ...bare, description: 'x⠀ café' })).toBe('x  café  — opus-5')
+  expect(await body({ ...bare, description: '⠀ ❤️' })).toBe('❤️  — opus-5')
 })
 
 test('ordinary emoji and combining accents survive oneLine', async ($, on) => {

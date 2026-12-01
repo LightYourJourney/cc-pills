@@ -233,6 +233,32 @@ class SubagentState(unittest.TestCase):
             self.assertNotIn('a', json.load(f), '没有拿到锁却写回了状态')
         self.assertEqual(self.reason(st), 'busy', '抢锁失败没有落 busy 标记')
 
+    def test_future_mtime_exactly_two_seconds_without_owner_is_not_stolen(self):
+        """2 秒窗口的上边界：mtime 恰好比 nowsec 晚 2 秒仍算「对方刚跨秒建的新锁」，没有 owner
+        也不能当残锁回收；抢锁方放弃本轮并记 busy。把 -le 2 改成 -le 1 时这把锁会被直接 rm 掉。"""
+        st = self.seeded()
+        lock = st + '.lock'
+        os.makedirs(lock)
+        os.utime(lock, (1002, 1002))              # 脚本看到的 nowsec 恒为 1000
+        self.spawn(st, 'a', env=self.fake_clock(1000, step=0)).wait(timeout=60)
+        self.assertTrue(os.path.isdir(lock), '2 秒以内未来 mtime 的无主新锁被当成残锁回收了')
+        self.assertEqual(os.listdir(lock), [], '别人的锁里被写了东西')
+        with open(st) as f:
+            self.assertNotIn('a', json.load(f), '没有拿到锁却写回了状态')
+        self.assertEqual(self.reason(st), 'busy', '抢锁失败没有落 busy 标记')
+
+    def test_future_mtime_three_seconds_without_owner_is_reclaimed(self):
+        """2 秒窗口之外：mtime 比 nowsec 晚 3 秒时按超过 5s 的残锁处理（owner 缺失），回收后本轮
+        正常写入。把 -le 2 改成 -le 3000 时窗口被放大，这把锁会被一直当新锁等下去、只落 busy。"""
+        st = self.seeded()
+        lock = st + '.lock'
+        os.makedirs(lock)
+        os.utime(lock, (1003, 1003))              # 脚本看到的 nowsec 恒为 1000
+        self.spawn(st, 'a', env=self.fake_clock(1000, step=0)).wait(timeout=60)
+        self.assertFalse(os.path.exists(lock), '2 秒窗口之外的无主锁没有被回收')
+        with open(st) as f:
+            self.assertIn('a', json.load(f), '回收残锁后没有写回条目')
+
     def test_lock_age_is_recomputed_on_every_failed_attempt(self):
         """每次抢锁失败都重取时刻：没有 owner 的锁首次失败时只有 4 秒、等待中凑满 5 秒，就该按
         残锁回收（创建者 mkdir 后立刻写 owner，5 秒还没写就是死在中间了）。只取一次的话锁龄一直
@@ -771,10 +797,16 @@ class SubagentState(unittest.TestCase):
 
         self.assertEqual(row(37), 'opus-5 · tok 250k · ctx 剩75%',
                          '名字预算只剩 3 列时仍挤出了「r…」残片')
+        self.assertEqual(row(38), '审…  — opus-5 · tok 250k · ctx 剩75%',
+                         '名字预算只剩 3 列（门槛 <4）时挤出了名字残片')
         self.assertEqual(row(40), 'revi…  — opus-5 · tok 250k · ctx 剩75%',
                          '名字与「—」之间应是两个空格')
         self.assertEqual(row(80, ''), 'reviewer  — opus-5 · tok 250k · ctx 剩75%',
                          '无描述时名字与「—」之间多了一个空格')
+        # 无描述时名字后不接空格，42 列正好放得下完整名字＋尾段；预留那 1 列会把名字裁成「review…」
+        self.assertEqual(row(42, ''),
+                         'reviewer  — opus-5 · tok 250k · ctx 剩75%',
+                         '无描述时仍为名字后的空格预留了 1 列，本可完整放下的名字被裁掉')
 
     def test_rate_just_below_1000_shows_as_1_0k(self):
         """kfmt 已防四位尾数，速率没有：999.7 tok/s 四舍五入成 ↑1000/s。999.5 起就走 k 格式。"""
