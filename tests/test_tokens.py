@@ -550,6 +550,22 @@ class Trackers(Base):
         out = self.fields(self.run_tok(tp, 'nan', 'cost=nan', 'th=50').stdout)
         self.assertEqual(out[IDX['rate']], '-', 'cost=nan 不得污染 rate 输出')
 
+    def test_huge_cost_does_not_overflow_rate_to_inf(self):
+        """cost 接近 DBL_MAX 时 r 本身有限，但 ×3600 换成 $/h 会溢出成 inf，fmt_usd 就输出
+        「$inf/h」。折算后不有限按「没有速率」处理（与 r 不有限时一致）。
+        复现：预置 t0=now−130、lv=0，再喂 cost=1.7976931348623157e+308。"""
+        tp = self.write('big.jsonl', [line('m1', 1, 1, 'end_turn')])
+        self.run_tok(tp, 'big')                    # 先跑一轮拿到合法的状态文件骨架
+        now = int(time.time())
+        p = os.path.join(self.d, 'claude-statusline-big.json')
+        st = self.state('big')
+        st['trk']['cost'] = {'ew': 0.0, 'lt': now - 130, 'lv': 0.0, 't0': now - 130, 'ep': 'stdin'}
+        with open(p, 'w') as f:
+            json.dump(st, f)
+        out = self.fields(self.run_tok(tp, 'big', 'fmt=1', 'cost=1.7976931348623157e+308').stdout)
+        self.assertEqual(out[IDX['rate']], '-', '溢出成 inf 的速率被当成有效值输出')
+        self.assertNotIn('inf', '\n'.join(out).lower(), '输出里出现了 inf')
+
     def test_clock_rollback_after_window_start_resets_baseline(self):
         """now 落在「窗口起点之后、上次读数之前」（t0 ≤ now < lt）：基线必须重置。
         只拦 now < t0 时，这次回拨被当成正常的增量计算，EWMA 与 t0 仍是回拨前的窗口——
@@ -945,6 +961,27 @@ class Relay(Base):
         self.assertTrue(r.stdout.strip(), '探针读不出路径带 # ? 的库')
         self.assertEqual(sorted(os.listdir(self.d)), sorted(['a#b?c', 'claude-statusline-ro.json', 'ro.jsonl']),
                          '在截断后的路径上建出了新文件（读写打开）')
+
+    def test_double_slash_db_path_reads_and_stays_read_only(self):
+        """HOME=/ 时 CCSWITCH_DB 是「//.cc-switch/…」：路径以 // 开头若写成「file:」+ 路径，
+        // 会被当成 URI 的主机名（invalid uri authority），账本整轮读不出。"""
+        now = int(time.time())
+        db = '/' + self.make_db(now)               # 绝对路径前再加一个 / → //…
+        tp = self.write('ds.jsonl', [line('m1', 1000, 100, 'end_turn')])
+        out = self.fields(self.run_tok(tp, 'ds', f'relay={db}').stdout)
+        self.assertNotEqual(out[IDX['rcost']], '-', '路径以 // 开头的库读不出账本')
+        r = subprocess.run([sys.executable, PATH, '--provider-state', db], capture_output=True, text=True,
+                           env=self.env, timeout=60)
+        self.assertTrue(r.stdout.strip(), '探针读不出路径以 // 开头的库')
+        # 仍只读打开：同一 URI 上写必须被拒绝（读写打开会在地址前多出的 / 上另建库）
+        conn = sqlite3.connect(self.t.ro_uri(db), uri=True)
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute("insert into providers values('x', 'claude', 1, '1', '')")
+        finally:
+            conn.close()
+        self.assertEqual(sorted(os.listdir(self.d)), sorted(['cc.db', 'claude-statusline-ds.json', 'ds.jsonl']),
+                         '在双斜杠路径上建出了新文件（读写打开）')
 
     def test_ledger_reads_share_one_snapshot(self):
         """账本的几条 SELECT 要在同一个读事务里：autocommit 下每条各看各的已提交状态，CC Switch

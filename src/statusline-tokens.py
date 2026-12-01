@@ -870,7 +870,9 @@ def main():
         return                                 # 未追平不出数（约束 2）
     # 中转站读库失败时追踪器停在上一次账本读数，不能当现值输出（与上面喂追踪器同一条件）
     r = rate(st, 'cost', now) if (relay or (cost is not None and not relay_path)) else None
-    rate_s = fmt_usd(r * 3600) if r is not None else '-'
+    # r 有限也可能在折算 $/h 时溢出（cost 接近 DBL_MAX）：按「没有速率」处理，
+    # 否则 fmt_usd 会把 inf 格式化成「$inf/h」
+    rate_s = fmt_usd(r * 3600) if r is not None and math.isfinite(r * 3600) else '-'
     d = {'in': fmt(st['in'] + st['cw'] + st['cr']), 'out': fmt(st['out']),
          'rate': rate_s, 'comp': str(st['comp'])}
     for k in ('q5', 'q7'):
