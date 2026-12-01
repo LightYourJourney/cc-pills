@@ -498,6 +498,15 @@ def _finite(v):
     return f if math.isfinite(f) else 0.0
 
 
+def _ledger_sum(v):
+    """账本求和结果：非有限（SUM 溢出 / 库里存了 inf）按读库失败处理，抛错让上层隐藏账本字段。
+    经 _finite 折成 0 会让会话 / 今日费用静默变成 $0.00。"""
+    f = float(v)
+    if not math.isfinite(f):
+        raise ValueError('nonfinite ledger sum')
+    return f
+
+
 def provider_today(conn, pid, midnight, day):
     """当前供应商今日可归属费用 = 明细行 + 当日 rollup（与上游 check_provider_limits 同口径）。
     明细按 provider_id 精确过滤；provider_id='_session' 的会话日志不可归属，天然不在内。"""
@@ -560,7 +569,7 @@ def relay_ledger(db, sid, st, now, midnight):
             'SELECT COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0), '          # CC Switch 以 TEXT 存 Decimal
             'COALESCE(SUM(COALESCE(CAST(total_cost_usd AS REAL), 0) = 0 AND input_tokens + output_tokens > 0), 0) '
             "FROM proxy_request_logs WHERE session_id = ? AND app_type = 'claude'", (sid,)).fetchone()
-        cost = _finite(cost)
+        cost = _ledger_sum(cost)
         tail = tail_today = 0.0
         cache = {}
         for e in unl.values():
@@ -592,9 +601,14 @@ def relay_ledger(db, sid, st, now, midnight):
                 "WHERE app_type = 'claude' AND date = ?", (day,)).fetchone()[0]
         except sqlite3.OperationalError:
             today_roll = 0.0
-        today_global = _finite(today_all) + _finite(today_roll) + tail_today
+        today_global = _ledger_sum(today_all) + _ledger_sum(today_roll) + tail_today
+        total = cost + tail
+        # 单价 × token 或两个有限数相加都可能溢出成 inf：按读库失败处理，不输出 inf
+        # （bash 的 money 会把 inf 渲染成 $0.00，等于把巨额花费显示成免费）
+        if not (math.isfinite(total) and math.isfinite(today_global)):
+            raise ValueError('nonfinite ledger cost')
         return {
-            'cost': cost + tail,
+            'cost': total,
             'unpriced': int(unpriced),
             'today_global': today_global,
             'today_cur': cur,

@@ -924,6 +924,86 @@ class Relay(Base):
         self.assertEqual(self.t._finite(float('nan')), 0.0)
         self.assertAlmostEqual(self.t._finite('2.5'), 2.5)
 
+    def test_nonfinite_tail_cost_hides_ledger_fields(self):
+        """价格表里 1e300 单价能过 find_pricing（有限、非负），配一条 1e9 input 的未入账消息
+        就把自算尾部算成 inf。账本字段必须按读库失败隐藏：输出 inf 时 bash 的 money 会把它
+        渲染成 $0.00，等于把一笔巨额花费显示成免费。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        c = sqlite3.connect(db)
+        c.execute("insert into model_pricing values('claude-huge', 1e300, 25, 0.5, 6.25)")
+        c.commit()
+        c.close()
+        o = json.loads(line('mhuge', 10 ** 9, 0, 'end_turn', ts=iso_utc(now - 60)))
+        o['message']['model'] = 'claude-huge'
+        tp = self.write('rp.jsonl', [json.dumps(o)])
+        r = self.run_tok(tp, 'r1', f'relay={db}')
+        out = self.fields(r.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(out, '非有限的尾部费用让整个会话不出数')
+        self.assertNotIn('inf', ' '.join(out), '费用字段里出现了 inf')
+        self.assertEqual(out[IDX['rcost']], '-', '会话费用非有限时仍输出了 inf / 被当成 0')
+        self.assertEqual(out[IDX['rtoday']], '-', '今日费用非有限时仍输出了 inf / 被当成 0')
+
+    def test_overflowing_session_sum_is_not_treated_as_zero(self):
+        """账本 SUM 溢出（两条 1.5e308 相加）时 SQLite 返回 (inf,)：不能经 _finite 当成 0，
+        否则会话费用静默变成 $0.00。行放在昨天，只让会话 SUM 溢出（今日 SUM 不溢出）。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        c = sqlite3.connect(db)
+        for i in range(2):
+            c.execute("insert into proxy_request_logs values(?, 'r1', 'p', 'claude', 'session_log', 200, ?, "
+                      "10, 1, 0, 0, '1.5e308')", (f'ov{i}', now - 86400 * 2))
+        c.commit()
+        c.close()
+        tp = self.write('ovs.jsonl', [line('m1', 1000, 100, 'end_turn', ts=iso_utc(now - 60))])
+        r = self.run_tok(tp, 'r1', f'relay={db}')
+        out = self.fields(r.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(out, '会话求和溢出让整个会话不出数')
+        self.assertNotIn('inf', ' '.join(out), '费用字段里出现了 inf')
+        self.assertEqual(out[IDX['rcost']], '-', '账本 SUM 溢出被当成 0')
+
+    def test_overflowing_today_sum_is_not_treated_as_zero(self):
+        """别人的会话里两条 1.5e308：本会话账本和仍有限，只有今日 SUM 溢出。今日费用不能
+        经 _finite 折成 0（静默 $0.00），按读库失败隐藏账本字段。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        c = sqlite3.connect(db)
+        for i in range(2):
+            c.execute("insert into proxy_request_logs values(?, 'other', 'p', 'claude', 'session_log', 200, ?, "
+                      "10, 1, 0, 0, '1.5e308')", (f'ovt{i}', now))
+        c.commit()
+        c.close()
+        tp = self.write('ovt.jsonl', [line('m1', 1000, 100, 'end_turn', ts=iso_utc(now - 86400 * 2))])
+        r = self.run_tok(tp, 'r1', f'relay={db}')
+        out = self.fields(r.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(out, '今日求和溢出让整个会话不出数')
+        self.assertNotIn('inf', ' '.join(out), '费用字段里出现了 inf')
+        self.assertEqual(out[IDX['rtoday']], '-', '今日 SUM 溢出被当成 0')
+        self.assertEqual(out[IDX['rcost']], '-', '读库失败时账本字段应一起隐藏')
+
+    def test_overflowing_rollup_sum_is_not_treated_as_zero(self):
+        """今日费用还包含 usage_daily_rollups：汇总表的 SUM 溢出同样按读库失败处理。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        c = sqlite3.connect(db)
+        c.execute('create table usage_daily_rollups(provider_id text, app_type text, date text, '
+                  'total_cost_usd text)')
+        day = time.strftime('%Y-%m-%d', time.localtime(now))
+        for i in range(2):
+            c.execute("insert into usage_daily_rollups values('p', 'claude', ?, '1.5e308')", (day,))
+        c.commit()
+        c.close()
+        tp = self.write('ovr.jsonl', [line('m1', 1000, 100, 'end_turn', ts=iso_utc(now - 86400 * 2))])
+        r = self.run_tok(tp, 'r1', f'relay={db}')
+        out = self.fields(r.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(out, '汇总求和溢出让整个会话不出数')
+        self.assertNotIn('inf', ' '.join(out), '费用字段里出现了 inf')
+        self.assertEqual(out[IDX['rtoday']], '-', '汇总 SUM 溢出被当成 0')
+
     def test_unreadable_db_hides_rate_instead_of_freezing_it(self):
         """库读不了时追踪器停在上一次账本读数：不能把那个旧速率当现值输出（bash 侧每轮都
         刷新 .ts，陈旧判据拦不住它）。"""
