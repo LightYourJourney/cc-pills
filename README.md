@@ -94,14 +94,20 @@ bash install.sh --with-conf
 
 `install.sh` copies the scripts into `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` (the panel
 script with `--with-subagent`, or when it is already installed) and checks the commands in `settings.json`.
-Merge the `statusLine` entry below into your settings. For the subagent panel, install the
-`cc-pills-agent-row` mod below; only on Claude Code < 2.1.330, or to keep the legacy bash panel,
-run `bash install.sh --with-subagent` and also add `subagentStatusLine`.
+Merge the `statusLine` entry below into your settings.
 
 ```json
 {
   "statusLine": { "type": "command",
-                  "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\"" },
+                  "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\"" }
+}
+```
+
+For the subagent panel, install the `cc-pills-agent-row` mod below. Only on Claude Code < 2.1.330,
+or to keep the legacy bash panel, run `bash install.sh --with-subagent` and also add:
+
+```json
+{
   "subagentStatusLine": { "type": "command",
                           "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh\"" }
 }
@@ -186,11 +192,11 @@ live session's caches.
 When an item disappears, the line loses its colours, or nothing renders at all, run the
 diagnostic first. It never modifies your config, cache or database content, makes no network
 requests, never dumps the environment, and scrubs credentials out of the `settings.json` command
-before printing it (so does `install.sh`): token prefixes (`sk-…` / `ghp_…` / `xoxb-…` / `glpat-…` /
-`npm_…` / `AKIA…`), variables whose name ends in `KEY` / `TOKEN` / `PASSWORD` / `PASSWD` / `SECRET`
-plus `PAT` / `AUTH` / `BEARER` (case-insensitive; quoted, escaped and multi-line values included),
-flags such as `--api-key …` / `--client-secret=…`, `"apiKey": "…"`-style JSON fragments, URL
-credentials and query parameters, API-key and `Authorization` headers, and `Bearer …`.
+before printing it (so does `install.sh`): token prefixes (`sk-…` / `ghp_…` / `AKIA…` / `AIza…` /
+`hf_…` and similar), variables, flags and JSON / YAML / Python keys named like a key, token,
+password / pass / pwd or secret (`PWD` / `OLDPWD` are kept: they hold paths), URL credentials and
+query parameters, `curl -u user:pass`, API-key and `Authorization` headers, and `Bearer` / `Basic`
+values. The full list is in `docs/DECISIONS.md` (Chinese).
 Its only write is a throwaway temp dir;
 a WAL-mode SQLite database may get `-wal`/`-shm` sidecars on read-only open, exactly as the
 renderer's own read does.

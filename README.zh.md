@@ -83,13 +83,19 @@ bash install.sh --with-conf
 
 `install.sh` 把脚本复制到 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`（面板脚本在
 `--with-subagent` 或之前装过时），并检查 `settings.json` 中的命令。将下面的 `statusLine` 合入现有配置。
-subagent 面板请装下面的 `cc-pills-agent-row` mod；只有 Claude Code < 2.1.330 或想继续用旧版 bash 面板时，
-才跑 `bash install.sh --with-subagent` 并加入 `subagentStatusLine`。
 
 ```json
 {
   "statusLine": { "type": "command",
-                  "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\"" },
+                  "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\"" }
+}
+```
+
+subagent 面板请装下面的 `cc-pills-agent-row` mod。只有 Claude Code < 2.1.330 或想继续用旧版 bash 面板时，
+才跑 `bash install.sh --with-subagent`，并另外加入：
+
+```json
+{
   "subagentStatusLine": { "type": "command",
                           "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh\"" }
 }
@@ -165,10 +171,10 @@ bash tools/preview.sh tint tokyo-glass
 
 状态栏少了一项、整行无色、或者干脆不显示时，先跑诊断。它不改写你的配置 / 缓存 / 数据库
 内容，不联网，不打印环境变量全集；`settings.json` 里的命令行会先抹掉凭据再显示（`install.sh`
-同样）：令牌前缀（`sk-…` / `ghp_…` / `xoxb-…` / `glpat-…` / `npm_…` / `AKIA…`）、名字以 `KEY` /
-`TOKEN` / `PASSWORD` / `PASSWD` / `SECRET` 结尾的变量与 `PAT` / `AUTH` / `BEARER`（大小写不敏感，
-值可带引号、转义或跨行）、`--api-key …` / `--client-secret=…` 这类参数、`"apiKey": "…"` 这类 JSON
-片段、URL 凭据与 query 参数、API key 与 `Authorization` 请求头、`Bearer …`。
+同样）：令牌前缀（`sk-…` / `ghp_…` / `AKIA…` / `AIza…` / `hf_…` 等）、名字像 key / token /
+password / pass / pwd / secret 的变量、参数与 JSON / YAML / Python 键（`PWD` / `OLDPWD` 是路径，保留）、
+URL 凭据与 query 参数、`curl -u 用户:密码`、API key 与 `Authorization` 请求头、`Bearer` / `Basic` 值。
+完整名单见 `docs/DECISIONS.md`。
 唯一的写是冒烟用的临时目录（跑完即删）；WAL 模式的 SQLite 只读打开时
 可能生成 `-wal`/`-shm` 旁文件，与渲染脚本自己的读取方式相同。
 
