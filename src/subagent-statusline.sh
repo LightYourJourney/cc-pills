@@ -235,7 +235,6 @@ rendered=$(printf '%s' "$input" | jq -nc --argjson prev "$prev" '
      else ($headBudget - (if $desc != "" then 1 else 0 end)) as $nb
        | if $nb < 4 then "" else ($name | cut($nb)) end
      end) as $nm
-  # 名字后那个空格只在真有描述时才带：没有描述时行变成「名字＋两个空格＋—」，比有描述时多一个空格
   | ($nm + (if $nm != "" then " " else "" end)) as $head
 
   # ── 描述按剩余显示宽度截断（截断符 …）────────────────────────────────
@@ -244,7 +243,8 @@ rendered=$(printf '%s' "$input" | jq -nc --argjson prev "$prev" '
   | ($cols - ($head | dw) - ($sepTail | dw) - ($stTag | dw)) as $budget
   | (if $desc == "" or $budget < 4 then "" else ($desc | cut($budget)) end) as $desc2
   | (if $desc2 != "" then ($head + $desc2 + $sepTail)
-     elif $nm != "" then ($nm + $sepTail)
+     # 没有描述时，名字可以占满预算，连同原先预留的分隔空格。
+     elif $name != "" and $headBudget >= 4 then (($name | cut($headBudget)) + $sepTail)
      else $tail end) as $line
 
   | select(($line + $stTag) != "")            # 什么都没有可显示：不输出，这一行回到默认渲染

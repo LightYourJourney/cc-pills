@@ -34,7 +34,13 @@ SCENES=(
   "截图（5h 将提前用完、7d 88%）|18|175000|58|88|3500|none|in=118M out=736k rate=\$13/h comp=1 q5lv=warn q5out=2h00m q7lv=high q7out=16h21m hit=98.6 msgs=517"
   "告警（ctx 96%、5h 82%、7d 97%、cache 已冷、Claude major）|96|960000|82|97|cold|major|in=118M out=736k rate=\$24/h comp=1 q5lv=warn q5out=36m q7lv=bad q7out=3h42m hit=98.6 msgs=517"
 )
-TOK_V=$("$BASH" "$SRC/statusline-command.sh" --facts </dev/null | sed -n 's/^tok_v=//p')   # 缓存格式版本问渲染脚本
+RENDERER=$SRC/statusline-command.sh
+facts=$("$BASH" "$RENDERER" --facts </dev/null) || exit 1
+TOK_V=$(sed -n 's/^tok_v=//p' <<< "$facts")
+if [ -z "$TOK_V" ]; then
+  echo "渲染脚本未提供 token 缓存版本：$RENDERER" >&2
+  exit 1
+fi
 cwd_json=$(jq -n --arg dir "$PWD" '$dir') || exit 1
 mk() {   # mk <sid> <ctx%> <ctx tok> <5h%> <7d%> <cache>
   local exp=$((now + ${6/cold/0})) warm=true
@@ -56,7 +62,7 @@ for st in "${STYLES[@]}"; do
   mkdir -p "$work/$st"
   { grep -Ev '^[[:space:]]*(pill_style|status_page)' "$CONF" 2>/dev/null; printf '\npill_style = %s\nstatus_page = on\n' "$st"; } > "$work/$st/claude-statusline.conf"
   printf '%s\n' "$now" > "$work/$st/claude-sl-status.try"
-  CLAUDE_SL_TMP="$work/$st" XDG_CONFIG_HOME="$work/$st" "$BASH" "$SRC/statusline-command.sh" --refresh "$PWD" - "slpv-init" sub
+  CLAUDE_SL_TMP="$work/$st" XDG_CONFIG_HOME="$work/$st" "$BASH" "$RENDERER" --refresh "$PWD" - "slpv-init" sub || exit 1
   for j in $(seq 0 $((i - 1))); do cp "$work/claude-sl-tok-slpv-$j.cache" "$work/$st/"; done
 done
 
@@ -68,7 +74,7 @@ for sc in "${SCENES[@]}"; do
     printf '\033[2m  %s 列\033[22m\n' "$cols"
     for st in "${STYLES[@]}"; do
       printf '%s\t%s\n' "$now" "$status" > "$work/$st/claude-sl-status.cache"
-      line=$(CLAUDE_SL_TMP="$work/$st" CLAUDE_SL_NO_REFRESH=1 XDG_CONFIG_HOME="$work/$st" COLUMNS=$cols "$BASH" "$SRC/statusline-command.sh" < "$work/s$i.json")
+      line=$(CLAUDE_SL_TMP="$work/$st" CLAUDE_SL_NO_REFRESH=1 XDG_CONFIG_HOME="$work/$st" COLUMNS=$cols "$BASH" "$RENDERER" < "$work/s$i.json") || exit 1
       printf '  %-12s %s\n' "$st" "$line"
     done
   done

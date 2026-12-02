@@ -330,6 +330,7 @@ fi
 # 缓存读取前确认：是普通文件、可读、不是符号链接、且属于当前用户。跨用户预置的同名
 # 文件一律不读（-f / -r / -L / -O 都是内建，不 fork）。
 cache_ok() { [ -f "$1" ] && [ -r "$1" ] && [ ! -L "$1" ] && [ -O "$1" ]; }
+# 缓存里的十进制时间戳在算术前限制到 18 位，防止整数回绕后被当成新鲜。
 # not_future <时间戳> <变量名>：落在未来的时间戳（时钟回拨遗留）按 0 = 很旧算。所有
 # 节流都以「now - 时间戳」判新旧，不夹的话回拨多久，缓存、清理、状态页与残锁就冻结多久。
 not_future() { if [ "${1:-0}" -gt "$now" ]; then printf -v "$2" '%s' 0; else printf -v "$2" '%s' "${1:-0}"; fi; }
@@ -515,7 +516,7 @@ if [ "${1:-}" = "--refresh" ]; then
   tm=$(mtime "$THEME_CACHE"); not_future "$tm" tm; tage=$(( now - tm ))
   failf="${THEME_CACHE}.fail"; ft=0; fw=""
   cache_ok "$failf" && IFS=$'\t' read -r ft fw < "$failf"
-  case "$ft" in ''|*[!0-9]*) ft=0 ;; *) ft=$((10#$ft)) ;; esac
+  case "$ft" in ''|*[!0-9]*|???????????????????*) ft=0 ;; *) ft=$((10#$ft)) ;; esac
   not_future "$ft" ft
   # 退避期间用户改了主题/风格配置（THEME_WANT 变化）则跳过旧配置的退避，立即重算
   [ -n "$fw" ] && [ "$fw" != "$THEME_WANT" ] && ft=0
@@ -542,7 +543,7 @@ if [ "${1:-}" = "--refresh" ]; then
     gc="${SLT}/claude-sl-git-${key}.cache"; need=1
     if cache_ok "$gc"; then
       groot=""; gts=0; IFS=$'\t' read -r groot _ _ gts < "$gc"
-      case "$gts" in ''|*[!0-9]*) gts=0 ;; *) gts=$((10#$gts)) ;; esac
+      case "$gts" in ''|*[!0-9]*|???????????????????*) gts=0 ;; *) gts=$((10#$gts)) ;; esac
       not_future "$gts" gts
       if [ $((now - gts)) -lt "$GIT_TTL" ]; then
         need=0
@@ -564,7 +565,7 @@ if [ "${1:-}" = "--refresh" ]; then
     skipf="${SLT}/claude-sl-skip-${skey}"
     lsig=""; lts=0
     cache_ok "$skipf" && IFS=$'\t' read -r lsig lts < "$skipf"
-    case "$lts" in ''|*[!0-9]*) lts=0 ;; *) lts=$((10#$lts)) ;; esac
+    case "$lts" in ''|*[!0-9]*|???????????????????*) lts=0 ;; *) lts=$((10#$lts)) ;; esac
     not_future "$lts" lts
     if [ "$sig" != "$lsig" ] || [ $((now - lts)) -ge "$TOK_MIN_GAP" ]; then
       args=("th=${WARN_AT},${BAD_AT}" "fmt=${TOK_V}")
@@ -586,7 +587,7 @@ if [ "${1:-}" = "--refresh" ]; then
   # claude 状态页：先写尝试时刻再拉取（多会话并发时最多重复一次，幂等）
   try=${SLT}/claude-sl-status.try
   last=0; cache_ok "$try" && read -r last < "$try"
-  case "$last" in ''|*[!0-9]*) last=0 ;; *) last=$((10#$last)) ;; esac
+  case "$last" in ''|*[!0-9]*|???????????????????*) last=0 ;; *) last=$((10#$last)) ;; esac
   not_future "$last" last
   if [ "$STATUS_PAGE" = on ] && [ $((now - last)) -ge "$STATUS_TTL" ]; then
     put "$try" status-try "$now"
@@ -804,7 +805,7 @@ if [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && { [ -e "${tokf}.ts" ] || [ -L "${tokf}.
   if [ -f "${tokf}.ts" ] && [ ! -L "${tokf}.ts" ] && cache_ok "${tokf}.ts"; then
     tok_ts=""; read -r tok_ts < "${tokf}.ts"
     case "$tok_ts" in
-      ''|*[!0-9]*) tok_ok=0 ;;                    # 坏的 .ts：按陈旧处理，等刷新重写
+      ''|*[!0-9]*|???????????????????*) tok_ok=0 ;;                    # 坏的 .ts：按陈旧处理，等刷新重写
       *) tok_ts=$((10#$tok_ts)); not_future "$tok_ts" tok_ts
          [ $((now - tok_ts)) -gt "$TOK_STALE" ] && tok_ok=0 ;;
     esac
@@ -852,7 +853,7 @@ case "$comp" in ''|*[!0-9]*|??????????*) comp="" ;; *) comp=$((10#$comp)) ;; esa
 st_ind=""
 if [ "$STATUS_PAGE" = on ] && [ "$SLT_OK" = 1 ] && cache_ok "${SLT}/claude-sl-status.cache"; then
   IFS=$'\t' read -r st_ts st_ind < "${SLT}/claude-sl-status.cache"
-  case "$st_ts" in ''|*[!0-9]*) st_ind="" ;;
+  case "$st_ts" in ''|*[!0-9]*|???????????????????*) st_ind="" ;;
     *) st_ts=$((10#$st_ts)); not_future "$st_ts" st_ts
        [ $((now - st_ts)) -gt "$STATUS_STALE" ] && st_ind="" ;; esac
 fi

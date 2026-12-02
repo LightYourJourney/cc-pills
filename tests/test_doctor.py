@@ -822,6 +822,17 @@ class Doctor(unittest.TestCase):
         old = time.time() - TOK_STALE - 600
         os.utime(tok, (old, old))
 
+    def test_stale_cache_warns_while_only_subagent_is_active(self):
+        env = self.sb.healthy(tok_age=TOK_STALE + 60)
+        main = self.stale_cache('doctor', transcript_age=TOK_STALE + 50)
+        child = os.path.join(self.sb.d, 'active-agent.jsonl')
+        with open(child, 'w') as f:
+            f.write('{}\n')
+        self.session_state(body=json.dumps({'files': {main: {}, child: {}}}))
+        r = self.sb.run(env=env)
+        self.assertEqual(self.sb.status(r, '缓存/token'), 'WARN')
+        self.assertIn('TOK_STALE', self.sb.detail(r, '缓存/token'))
+
     def test_stale_cache_of_idle_session_passes(self):
         """会话已结束（transcript 也超过 TOK_STALE 没写过）时缓存陈旧是常态，不是故障：不报 WARN，
         只在 PASS 里点一句（此前每次 doctor 都因已结束的会话报 WARN）。"""
@@ -866,15 +877,15 @@ class Doctor(unittest.TestCase):
             f.write(f'{int(time.time() - TOK_STALE - 60)}\n')
         return tp
 
-    def test_tp_line_decides_activity(self):
-        """缓存里有 tp= 时按它判活跃，不再去读会话状态（状态里说活跃也以 tp= 为准）。"""
+    def test_main_transcript_activity_when_state_only_lists_idle_child(self):
+        """状态里只记有闲置子任务时，tp= 仍能识别主会话重新开始写入。"""
         env = self.sb.healthy(tok_age=None)
-        self.session_state(transcript_age=30)                    # 会话状态里的 transcript 刚写过……
+        self.session_state(transcript_age=TOK_STALE + 60)
         os.rename(os.path.join(self.sb.home, 'proj', 'doctor.jsonl'),
                   os.path.join(self.sb.home, 'proj', 'sub.jsonl'))
         self.session_state(body=json.dumps({'v': 9, 'files': {
             os.path.join(self.sb.home, 'proj', 'sub.jsonl'): {'off': 3}}}))
-        self.stale_cache('doctor', transcript_age=TOK_STALE + 50)  # ……tp= 指的主 transcript 早已不写
+        self.stale_cache('doctor', transcript_age=TOK_STALE + 50)
         r = self.sb.run(env=env)
         self.assertEqual(self.sb.status(r, '缓存/token'), 'PASS')
         self.assertIn('闲置', self.sb.detail(r, '缓存/token'))

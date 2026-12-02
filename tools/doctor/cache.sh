@@ -87,19 +87,19 @@ fi
 # （tok_ok=0，派生项隐藏）。没有 .ts 的旧缓存本轮按「新鲜」处理，但后台刷新会按缓存 mtime
 # 补写 .ts，下一轮就判陈旧并隐藏派生项（3a8679e）；这里报的是刷新前这段静默陈旧。
 # 陈旧缓存的会话是否仍活跃：它的任一 transcript 在 TOK_STALE 内写过。已结束的会话缓存陈旧是常态
-# （不再刷新），不该报 WARN。transcript 路径先看缓存里的 tp= 行（1.0.7 起生产者写，只记主 transcript），
-# 没有就回落会话状态记的全部文件（含 subagent）。判断不了（没有状态文件 / 没有 jq / 解析失败 / files
-# 不是对象或为空）按活跃处理——宁可多报一条，不漏掉后台停更。
+# （不再刷新），不该报 WARN。合并 tp= 里的主 transcript 与会话状态记录的所有路径（含 subagent）。
+# 两处都读不到路径时按活跃处理。
 sess_paths() {  # sess_paths <token 缓存路径> → 全局 SP：transcript 路径（换行分隔）；判断不了返回 1
-  local k v sid st
+  local k v sid st files
   SP=""
   { while IFS='=' read -r k v; do [ "$k" = tp ] && SP=$v; done < "$1"; } 2>/dev/null
-  [ -n "$SP" ] && return 0
   sid=${1##*/claude-sl-tok-}; sid=${sid%.cache}
   st="$SLT/claude-statusline-$sid.json"
-  [ -L "$st" ] && return 1
-  [ -f "$st" ] && [ -r "$st" ] || return 1        # FIFO 之类会让 jq 挂住；不在或不可读时同样判断不了
-  SP=$(jq -r '.files | if type == "object" and length > 0 then keys[] else error end' "$st" 2>/dev/null)
+  if [ -n "$jq" ] && [ -f "$st" ] && [ -r "$st" ] && [ ! -L "$st" ] && [ -O "$st" ]; then
+    files=$(jq -sr --arg main "$SP" 'select(length == 1) | .[0].files | objects | keys[] | select(. != $main)' "$st" 2>/dev/null) &&
+      [ -n "$files" ] && SP=${SP:+$SP$'\n'}$files
+  fi
+  [ -n "$SP" ]
 }
 tok_newest=-1; tok_n=0; tok_notmine=0; tok_unreadable=0; tok_tsbad=0; tok_malformed=0; tok_link=0
 tok_old_ts=0; tok_no_ts_old=0; tok_idle=0
@@ -122,7 +122,7 @@ for f in "$SLT"/claude-sl-tok-*.cache; do
   if [ -f "$ts" ] && [ -r "$ts" ] && [ ! -L "$ts" ] && [ -O "$ts" ]; then
     tv=""; { read -r tv < "$ts"; } 2>/dev/null
     case "$tv" in
-      ''|*[!0-9]*) tok_tsbad=$((tok_tsbad + 1)); t=0 ;;
+      ''|*[!0-9]*|???????????????????*) tok_tsbad=$((tok_tsbad + 1)); t=0 ;;
       *) t=$((10#$tv)); [ "$t" -gt "$NOW" ] && t=0
          [ $(( NOW - t )) -gt "$TOK_STALE" ] && stale=old_ts ;;
     esac
@@ -216,7 +216,7 @@ for f in "$SLT"/claude-sl-git-*.cache; do
   [ -f "$f" ] || continue
   gcache_n=$((gcache_n + 1))
   _t=""; { IFS=$'\t' read -r _r _b _s _t < "$f"; } 2>/dev/null    # 4 段：根 / 分支 / 旗标 / 写入时刻
-  case "$_t" in ''|*[!0-9]*) gcache_bad=$((gcache_bad + 1)) ;; esac
+  case "$_t" in ''|*[!0-9]*|???????????????????*) gcache_bad=$((gcache_bad + 1)) ;; esac
 done
 fi
 if [ -z "$git" ]; then
@@ -252,7 +252,7 @@ elif [ ! -r "$stf" ]; then
 else
   st_ts=""; st_ind=""; { IFS=$'\t' read -r st_ts st_ind < "$stf"; } 2>/dev/null
   case "$st_ts" in
-    ''|*[!0-9]*) res WARN 缓存/状态页 "状态缓存格式损坏：服务状态项会被隐藏" "删掉它，后台会重新拉取" ;;
+    ''|*[!0-9]*|???????????????????*) res WARN 缓存/状态页 "状态缓存格式损坏：服务状态项会被隐藏" "删掉它，后台会重新拉取" ;;
     *) if [ -z "$st_ind" ]; then
          res WARN 缓存/状态页 "状态缓存缺少 indicator：服务状态项会被隐藏" "删掉它，后台会重新拉取"
        else
@@ -368,7 +368,7 @@ elif [ -L "$pmark" ] || { [ -e "$pmark" ] && [ ! -f "$pmark" ]; }; then
 elif [ -e "$pmark" ]; then
   ft=""; why=""; { read -r ft why < "$pmark"; } 2>/dev/null
   # 读不出 / 非数字 / 写在未来的时间戳都按「刚刚」算；10# 免得前导 0 被当成八进制
-  case "$ft" in ''|*[!0-9]*) ft=$NOW ;; *) ft=$((10#$ft)); [ "$ft" -gt "$NOW" ] && ft=$NOW ;; esac
+  case "$ft" in ''|*[!0-9]*|???????????????????*) ft=$NOW ;; *) ft=$((10#$ft)); [ "$ft" -gt "$NOW" ] && ft=$NOW ;; esac
   age=$(( NOW - ft )); [ "$age" -lt 0 ] && age=0
   case "$why" in
     busy)  why="抢锁超时" ;;
@@ -394,7 +394,7 @@ if [ "$SLT_OK" = 1 ]; then
     res WARN 缓存/退避 "退避文件是符号链接，渲染不会读取：色板生成失败时会每轮重试" "rm -f \"$failf\""
   elif [ -e "$failf" ]; then
     ft=""; [ -f "$failf" ] && { IFS=$'\t' read -r ft _ < "$failf"; } 2>/dev/null   # 非普通文件（FIFO 会挂住）不读，按「刚刚」
-    case "$ft" in ''|*[!0-9]*) ft=$NOW ;; *) ft=$((10#$ft)); [ "$ft" -gt "$NOW" ] && ft=$NOW ;; esac
+    case "$ft" in ''|*[!0-9]*|???????????????????*) ft=$NOW ;; *) ft=$((10#$ft)); [ "$ft" -gt "$NOW" ] && ft=$NOW ;; esac
     if [ "$COLOUR_OK" = 1 ]; then
       # 渲染侧只有「首行与配置不符」时才让 .fail 阻止重试；色板有效时退避不影响任何渲染
       res WARN 缓存/退避 "色板生成上次失败（$(( NOW - ft ))s 前）；当前色板缓存有效，渲染不受影响，后台按 THEME_TTL 重试"

@@ -796,10 +796,10 @@ class SubagentState(unittest.TestCase):
             return self.panel({'columns': cols, 'tasks': [dict(base, description=desc)]}, st)[0]['content']
 
         self.assertEqual(row(37), 'opus-5 · tok 250k · ctx 剩75%',
-                         '名字预算只剩 3 列时仍挤出了「r…」残片')
+                         '开头只剩 3 列时应隐藏名字与描述')
         self.assertEqual(row(38), '审…  — opus-5 · tok 250k · ctx 剩75%',
                          '名字预算只剩 3 列（门槛 <4）时挤出了名字残片')
-        self.assertEqual(row(40), 'revi…  — opus-5 · tok 250k · ctx 剩75%',
+        self.assertEqual(row(40), 'revie…  — opus-5 · tok 250k · ctx 剩75%',
                          '名字与「—」之间应是两个空格')
         self.assertEqual(row(80, ''), 'reviewer  — opus-5 · tok 250k · ctx 剩75%',
                          '无描述时名字与「—」之间多了一个空格')
@@ -807,6 +807,8 @@ class SubagentState(unittest.TestCase):
         self.assertEqual(row(42, ''),
                          'reviewer  — opus-5 · tok 250k · ctx 剩75%',
                          '无描述时仍为名字后的空格预留了 1 列，本可完整放下的名字被裁掉')
+        self.assertEqual(row(42), 'reviewer  — opus-5 · tok 250k · ctx 剩75%',
+                         '描述放不下时应把分隔空格的预算还给名字')
 
     def test_rate_just_below_1000_shows_as_1_0k(self):
         """kfmt 已防四位尾数，速率没有：999.7 tok/s 四舍五入成 ↑1000/s。999.5 起就走 k 格式。"""

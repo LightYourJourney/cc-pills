@@ -66,6 +66,19 @@ class Freshness(unittest.TestCase):
             self.assertEqual(r.stderr, '')
             self.assertNotIn('m517', strip(r.stdout))
 
+    def test_overflowing_cache_timestamps_do_not_wrap_into_the_present(self):
+        with Sandbox(status='major') as sb:
+            sb.write_tok('wrap', rate='$99/h', msgs='517')
+            wrapped = (1 << 64) + int(time.time())
+            for name, suffix in [('claude-sl-tok-wrap.cache.ts', ''), ('claude-sl-status.cache', '\tmajor')]:
+                with open(os.path.join(sb.tmp, name), 'w') as f:
+                    f.write(f'{wrapped}{suffix}\n')
+            rendered = sb.render(sb.stdin('wrap', q5=20), raw=True)
+            self.assertEqual(rendered.stderr, '')
+            self.assertNotIn('$99/h', strip(rendered.stdout))
+            self.assertNotIn('major', strip(rendered.stdout))
+            self.assertIn('ctx 42%', strip(rendered.stdout))
+
     def test_future_ts_is_stale_not_fresh(self):
         """时钟回拨留下的未来时间戳按「很旧」处理：否则 now - ts 为负，缓存永远「新鲜」，
         陈旧值在回拨期间一直冒充当前值。"""

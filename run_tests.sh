@@ -29,32 +29,42 @@ p = subprocess.Popen(cmd, start_new_session=True,
                      stderr=subprocess.DEVNULL if quiet else None)
 try:
     sys.exit(p.wait(timeout=secs))
-except subprocess.TimeoutExpired:
+except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
     try:
         os.killpg(p.pid, signal.SIGKILL)   # 连同孙进程一起杀：否则它们占着输出管道，外层 $(...) 会一直等
     except OSError:
         p.kill()
     p.wait()
+    if isinstance(exc, KeyboardInterrupt):
+        sys.exit(130)
     print("超时（上限 %g s）：%s" % (secs, " ".join(cmd)), file=sys.stderr)
     sys.exit(124)
 ' "$secs" "$quiet" "$@"
 }
 # mod 的测试要支持 `plugin test` 的 claude CLI，CI runner 或旧版 CLI 上没有：有就跑，没有就跳过。
 # 探针 30 s、实跑 600 s；探针超时按失败处理（不能当成「没有 CLI」静默跳过）。
-have_plugin_test=0
-if command -v claude >/dev/null 2>&1; then
+run_plugin_tests() (
+  # 临时 Claude 配置避免读取本机的用户设置与插件，关闭 CLI 的非必要联网。
+  local cfg help rc
+  cfg=$(mktemp -d "${TMPDIR:-/tmp}/ccpills-plugin-test.XXXXXX") || exit 1
+  trap 'rm -rf -- "$cfg"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  export CLAUDE_CONFIG_DIR="$cfg" CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
   help=$(run_timeout -q 30 claude plugin --help); rc=$?
   if [ "$rc" -eq 124 ]; then
     echo "失败：claude plugin --help 超时（上限 30 s），mods/agent-row 的测试未跑" >&2
     exit 1
   fi
-  if printf '%s\n' "$help" | grep -qw test; then
-    have_plugin_test=1
+  if [ "$rc" -eq 0 ] && printf '%s\n' "$help" | grep -qw test; then
+    run_timeout 600 claude plugin test ../mods/agent-row
+  else
+    echo "skip: 当前 claude CLI 未提供 plugin test，mods/agent-row 的测试未跑"
   fi
-fi
-if [ "$have_plugin_test" = 1 ]; then
-  run_timeout 600 claude plugin test ../mods/agent-row || exit 1
+)
+if command -v claude >/dev/null 2>&1; then
+  run_plugin_tests || exit 1
 else
-  echo "skip: 没有支持 plugin test 的 claude CLI，mods/agent-row 的测试未跑"
+  echo "skip: 未找到 claude CLI，mods/agent-row 的测试未跑"
 fi
 exec python3 _parallel.py

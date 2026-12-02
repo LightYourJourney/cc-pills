@@ -493,14 +493,9 @@ def provider_probe(db):
         conn.close()
 
 
-def _finite(v):
-    f = float(v)
-    return f if math.isfinite(f) else 0.0
-
-
 def _ledger_sum(v):
     """账本求和结果：非有限（SUM 溢出 / 库里存了 inf）按读库失败处理，抛错让上层隐藏账本字段。
-    经 _finite 折成 0 会让会话 / 今日费用静默变成 $0.00。"""
+    折成 0 会让会话 / 今日费用静默变成 $0.00。"""
     f = float(v)
     if not math.isfinite(f):
         raise ValueError('nonfinite ledger sum')
@@ -514,18 +509,23 @@ def provider_today(conn, pid, midnight, day):
         "SELECT COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0) FROM proxy_request_logs "
         "WHERE provider_id = ? AND app_type = 'claude' AND created_at >= ?",
         (pid, int(midnight))).fetchone()[0]
-    roll = 0.0
+    return _ledger_sum(_ledger_sum(detail) + daily_rollup(conn, day, pid))
+
+
+def daily_rollup(conn, day, pid=None):
+    """读取当天汇总。旧库确实没有表时返回 0，其它查询失败由调用方处理。"""
+    query = ("SELECT COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0) FROM usage_daily_rollups "
+             "WHERE app_type = 'claude' AND date = ?")
+    params = (day,)
+    if pid is not None:
+        query += " AND provider_id = ?"
+        params += (pid,)
     try:
-        roll = conn.execute(
-            "SELECT COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0) FROM usage_daily_rollups "
-            "WHERE provider_id = ? AND app_type = 'claude' AND date = ?",
-            (pid, day)).fetchone()[0]
+        return _ledger_sum(conn.execute(query, params).fetchone()[0])
     except sqlite3.OperationalError as e:
-        # 只有「旧库没有汇总表」可以按 0；锁 / 列漂移等是未知，交给上层隐藏限额。
         if 'no such table: usage_daily_rollups' not in str(e):
             raise
-        roll = 0.0
-    return _finite(detail) + _finite(roll)
+        return 0.0
 
 
 def relay_ledger(db, sid, st, now, midnight):
@@ -536,7 +536,8 @@ def relay_ledger(db, sid, st, now, midnight):
         # 下面几条 SELECT 放进同一个读事务：autocommit 下每条各看各的已提交状态，CC Switch 在
         # 「是否已入账」与「求和」之间提交一批会话日志时，同一批消息会被账本与自算尾部各算一次
         conn.execute('BEGIN')
-        unl = st['unl']
+        # 读事务保证查询口径一致。内存里也先保留旧尾部，整轮对账成功再提交改动。
+        unl = st['unl'].copy()
         ids = list(unl)
         for i in range(0, len(ids), 500):      # 会话日志已入账：request_id = 'session:<message.id>'
             chunk = ids[i:i + 500]
@@ -564,7 +565,9 @@ def relay_ledger(db, sid, st, now, midnight):
             if hit:
                 unl.pop(mid)
             elif now - e[U_TS] > PROXY_SETTLE:
-                e[U_DIRECT] = 1                       # 久未匹配：定为直连，之后只等会话日志入账
+                direct = list(e)                      # 久未匹配：暂按直连，只等会话日志入账
+                direct[U_DIRECT] = 1
+                unl[mid] = direct
         cost, unpriced = conn.execute(
             'SELECT COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0), '          # CC Switch 以 TEXT 存 Decimal
             'COALESCE(SUM(COALESCE(CAST(total_cost_usd AS REAL), 0) = 0 AND input_tokens + output_tokens > 0), 0) '
@@ -589,25 +592,17 @@ def relay_ledger(db, sid, st, now, midnight):
         try:
             pid, lim = current_provider(conn)
             cur = provider_today(conn, pid, midnight, day) if (pid and lim is not None) else None
-        except sqlite3.OperationalError:           # 无法可靠归属：隐藏限额，不拿未知当 0
+        except (sqlite3.OperationalError, ValueError):   # 无法可靠归属时隐藏限额
             pid, lim, cur = None, None, None
         today_all = conn.execute(
             "SELECT COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0) FROM proxy_request_logs "
             "WHERE created_at >= ? AND app_type = 'claude'", (int(midnight),)).fetchone()[0]
-        today_roll = 0.0
         try:
-            today_roll = conn.execute(
-                "SELECT COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0) FROM usage_daily_rollups "
-                "WHERE app_type = 'claude' AND date = ?", (day,)).fetchone()[0]
+            today_global = _ledger_sum(_ledger_sum(today_all) + daily_rollup(conn, day) + tail_today)
         except sqlite3.OperationalError:
-            today_roll = 0.0
-        today_global = _ledger_sum(today_all) + _ledger_sum(today_roll) + tail_today
-        total = cost + tail
-        # 单价 × token 或两个有限数相加都可能溢出成 inf：按读库失败处理，不输出 inf
-        # （bash 的 money 会把 inf 渲染成 $0.00，等于把巨额花费显示成免费）
-        if not (math.isfinite(total) and math.isfinite(today_global)):
-            raise ValueError('nonfinite ledger cost')
-        return {
+            today_global = None
+        total = _ledger_sum(cost + tail)
+        result = {
             'cost': total,
             'unpriced': int(unpriced),
             'today_global': today_global,
@@ -615,6 +610,8 @@ def relay_ledger(db, sid, st, now, midnight):
             'limit': lim,
             'provider_id': pid,
         }
+        st['unl'] = unl
+        return result
     finally:
         conn.close()
 
@@ -909,7 +906,7 @@ def main():
         d['rcost'], d['runpriced'] = f"{relay['cost']:.4f}", str(relay['unpriced'])
         cur_ok = relay['limit'] is not None and relay['today_cur'] is not None
         shown = relay['today_cur'] if cur_ok else relay['today_global']
-        d['rtoday'] = f'{shown:.4f}'
+        d['rtoday'] = f'{shown:.4f}' if shown is not None else '-'
         d['rlimit'] = f"{relay['limit']:.4f}" if relay['limit'] is not None else '-'
     else:
         d['rcost'] = d['runpriced'] = d['rtoday'] = d['rlimit'] = '-'

@@ -918,11 +918,35 @@ class Relay(Base):
         finally:
             conn.close()
 
-    def test_finite_filters_nonfinite_ledger_sums(self):
-        """账本求和结果非有限（数据库里存了 inf）时按 0：直接输出 inf 会让费用段溢出。"""
-        self.assertEqual(self.t._finite(float('inf')), 0.0)
-        self.assertEqual(self.t._finite(float('nan')), 0.0)
-        self.assertAlmostEqual(self.t._finite('2.5'), 2.5)
+    def test_failed_reconciliation_does_not_advance_ledger_state(self):
+        now = int(time.time())
+        db = self.make_db(now)
+        with sqlite3.connect(db) as conn:
+            conn.execute("insert into proxy_request_logs values('session:settled', 'r1', '_session', "
+                         "'claude', 'session_log', 200, ?, 1000, 100, 0, 0, '0.0075')", (now - 120,))
+            conn.execute("update proxy_request_logs set total_cost_usd = '1e999' where request_id = 'session:old'")
+        tp = self.write('reconcile.jsonl', [
+            line('settled', 1000, 100, 'end_turn', ts=iso_utc(now - 120)),
+            line('direct', 2, 3, 'end_turn', ts=iso_utc(now - 1800))])
+        out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
+        self.assertEqual(out[IDX['rcost']], '-')
+        unl = self.state('r1')['unl']
+        self.assertEqual(set(unl), {'settled', 'direct'})
+
+        with sqlite3.connect(db) as conn:
+            conn.execute("delete from proxy_request_logs where request_id = 'session:settled'")
+            conn.execute("update proxy_request_logs set total_cost_usd = '30' where request_id = 'session:old'")
+        out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
+        self.assertGreater(float(out[IDX['rcost']]), 30.0075)
+
+    def test_failed_late_query_does_not_mark_tail_as_direct(self):
+        now = int(time.time())
+        db = self.make_db(now)
+        with sqlite3.connect(db) as conn:
+            conn.execute("update proxy_request_logs set total_cost_usd = '1e999'")
+        tp = self.write('direct.jsonl', [line('d', 4, 8, 'end_turn', ts=iso_utc(now - 1800))])
+        self.run_tok(tp, 'r1', f'relay={db}')
+        self.assertEqual(self.state('r1')['unl']['d'][self.t.U_DIRECT], 0)
 
     def test_nonfinite_tail_cost_hides_ledger_fields(self):
         """价格表里 1e300 单价能过 find_pricing（有限、非负），配一条 1e9 input 的未入账消息
@@ -1374,7 +1398,8 @@ class DailyLimit(Base):
         out = self.fields(self.run_tok(tp, 'l8', f'relay={db}').stdout)
         self.assertEqual(out[IDX['rlimit']], '-')
         self.assertEqual(out[IDX['dlv']], '-')
-        self.assertEqual(out[IDX['rtoday']], '42.0000')
+        self.assertEqual(out[IDX['rtoday']], '-')
+        self.assertNotEqual(out[IDX['rcost']], '-')
 
     def test_limit_includes_rollup_excludes_tail(self):
         """日限额分子含 usage_daily_rollups；不含尚未入账的尾部（尾部将记为 _session）。"""
