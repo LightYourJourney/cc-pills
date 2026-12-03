@@ -109,8 +109,8 @@ export const register: Register = on => {
       } else if (tokens !== null) {
         const prev = seen.get(id)
         const dt = prev ? now - prev.t : 0
-        if (!prev || dt < 0) {
-          // 首次见到，或时钟回拨：从这里起算
+        if (!prev || dt < 0 || tokens < prev.k) {
+          // 首次读数、时钟回拨或上下文压缩，从当前读数重新起算。
           seen.set(id, { t: now, k: tokens, r: null })
           if (seen.size > 256) {
             for (const [k, v] of seen) {
@@ -118,8 +118,8 @@ export const register: Register = on => {
             }
           }
         } else if (tokens !== prev.k && dt >= 1000) {
-          // 读数变了：这一段的速率 = 增量 / 距上个变化点的时间；读数回落（压缩）或隔太久不算
-          const r = tokens > prev.k && dt < 600_000 ? (tokens - prev.k) / (dt / 1000) : null
+          // 读数增加：以两个变化点的间隔计算，间隔过久时重新取样。
+          const r = dt < 600_000 ? (tokens - prev.k) / (dt / 1000) : null
           seen.set(id, { t: now, k: tokens, r })
           rate = r
         } else if (prev.r !== null && dt < RATE_HOLD) {

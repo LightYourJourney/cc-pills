@@ -190,9 +190,9 @@ rendered=$(printf '%s' "$input" | jq -nc --argjson prev "$prev" '
   | (if $live and ($tc != null) and ($tc > 0) and ($p | type == "object")
         and (($p.t | type) == "number") and (($p.k | type) == "number")
      then ($now - $p.t) as $dt
-       | if $dt < 0 then null
-         elif $tc != $p.k and $dt >= 1 then
-           (if $tc > $p.k and $dt < 600 then (($tc - $p.k) / $dt) else null end)
+       | if $dt < 0 or $tc < $p.k then null
+         elif $tc > $p.k and $dt >= 1 then
+           (if $dt < 600 then (($tc - $p.k) / $dt) else null end)
          elif (($p.r | type) == "number") and $dt < 10 then $p.r
          else null end
      else null end) as $r
@@ -346,11 +346,12 @@ if [ "$got" = 1 ]; then
          $t.id as $i | ($t.status // "" | tostring | clean) as $s | $t.tokenCount as $c
          | if (["running", "", "pending", "waiting"] | index($s)) == null then del(.[$i])
            elif ($c | type) != "number" or $c < 0 then .[$i] //= {t: $n, k: null}
-           elif (.[$i].k | type) != "number" then .[$i] = {t: $n, k: $c, r: null}
-           # 读数变了且距上个变化点 ≥1s 才推进基线，并记下这一段的速率（与渲染同一条式子）
-           elif $c != .[$i].k and ($n - .[$i].t) >= 1 then
+           # 压缩立即重置速率；晚拿到锁的旧采样不能回写覆盖更近的基线。
+           elif (.[$i].k | type) != "number" or ($c < .[$i].k and $n >= .[$i].t)
+             then .[$i] = {t: $n, k: $c, r: null}
+           elif $c > .[$i].k and ($n - .[$i].t) >= 1 then
              (.[$i].k) as $k | ($n - .[$i].t) as $dt
-             | .[$i] = {t: $n, k: $c, r: (if $c > $k and $dt < 600 then (($c - $k) / $dt) else null end)}
+             | .[$i] = {t: $n, k: $c, r: (if $dt < 600 then (($c - $k) / $dt) else null end)}
            else . end)
   ' 2>/dev/null)
   case $new in *$'\n'*) new="" ;; esac       # stdin 违约给了多个对象：多行结果不能落盘

@@ -294,6 +294,10 @@ test('a rate is dropped once the reading stops changing, and compaction resets i
   expect(await render({ id: 'hold', tokenCount: 40_000 })).not.toContain('↑')
   tick(5000)
   expect(await render({ id: 'hold', tokenCount: 45_000 })).toContain('↑1.0k/s')
+  tick(250)
+  expect(await render({ id: 'hold', tokenCount: 20_000 })).not.toContain('↑')
+  tick(2000)
+  expect(await render({ id: 'hold', tokenCount: 21_000 })).toContain('↑500/s')
 })
 
 test('a rate just below 1000 renders as 1.0k/s instead of 1000/s', async ($, on) => {

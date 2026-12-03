@@ -385,7 +385,8 @@ class SubagentState(unittest.TestCase):
         时长与速率都得按这个固定值算。内部仍调 now 时时长会差到以 d 计、速率因间隔 >600 秒消失。"""
         st = os.path.join(self.d, 'same.json')
         with open(st, 'w') as f:
-            json.dump({'r': {'t': 1700000499, 'k': 100000}}, f)
+            json.dump({'r': {'t': 1700000499, 'k': 100000},
+                       'compacted': {'t': 1700000499.75, 'k': 200000, 'r': 2000}}, f)
         b = tempfile.mkdtemp(dir=self.d, prefix='bin-')
         p = os.path.join(b, 'jq')
         with open(p, 'w') as f:
@@ -404,7 +405,11 @@ class SubagentState(unittest.TestCase):
         row = {'id': 'r', 'name': 'agent', 'status': 'running', 'description': 'work',
                'model': 'opus-5', 'startTime': 1_700_000_000_000,
                'tokenCount': 101000, 'contextWindowSize': 1_000_000}
-        content = self.panel({'columns': 120, 'tasks': [row]}, st, env)[0]['content']
+        rows = self.panel({'columns': 120, 'tasks': [row, dict(row, id='compacted')]}, st, env)
+        self.assertNotIn('↑', rows[1]['content'], '压缩后仍显示此前的增速')
+        with open(st) as f:
+            self.assertEqual(json.load(f)['compacted'], {'t': 1700000500, 'k': 101000, 'r': None})
+        content = rows[0]['content']
         self.assertIn('8m20s', content, '时长没有用首行的 $now')
         self.assertIn('↑1.0k/s', content, '速率没有用首行的 $now')
 
