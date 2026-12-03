@@ -67,6 +67,7 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
   in / out 总输入、输出    rate $/h    comp compact 次数    hit 命中率%（一位小数）    msgs 消息数
   q5lv q5out / q7lv q7out / dlv dout / splv spout   5h、7d、中转站日限额、网关花费限额的等级与用完倒计时
   rcost 中转站会话花费    runpriced 未计价消息数    rtoday 中转站今日    rlimit 日限额
+  q5reset / q7reset 重置时刻    spwindow 网关重置时刻/周期    rdate 今日费用所属的本地日期
 末行另有 tp=<主 transcript 路径>：只给诊断工具判断陈旧缓存的会话是否还活跃，不在 FIELDS 里，渲染侧不认。
 （等级 ∈ ok / warn / high / bad，见 5）。transcript 未追平或任何异常时输出空——bash 侧
 保留旧缓存（其约束 10），表现为数字停在上一次的值；超过 TOK_STALE 秒后由 bash 侧丢弃
@@ -147,7 +148,8 @@ U_MODEL, U_IN, U_OUT, U_CR, U_CW, U_CW1, U_TS, U_DIRECT = range(8)
 TMP_PREFIX = '.claude-sl-state.'
 # 输出的键（各自一行「键=值」）；bash 侧的 TOK_MAP 要认全这些键，由 tests/test_tokens.py 的契约测试守护
 FIELDS = ('in', 'out', 'rate', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
-          'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0')
+          'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0',
+          'q5reset', 'q7reset', 'spwindow', 'rdate')
 
 
 def fmt(n):
@@ -526,13 +528,13 @@ def _ledger_sum(v):
     return f
 
 
-def provider_today(conn, pid, midnight, day):
+def provider_today(conn, pid, midnight, next_midnight, day):
     """当前供应商今日可归属费用 = 明细行 + 当日 rollup（与上游 check_provider_limits 同口径）。
     明细按 provider_id 精确过滤；provider_id='_session' 的会话日志不可归属，天然不在内。"""
     detail = conn.execute(
         "SELECT TOTAL(CAST(total_cost_usd AS REAL)) FROM proxy_request_logs "
-        "WHERE provider_id = ? AND app_type = 'claude' AND created_at >= ?",
-        (pid, int(midnight))).fetchone()[0]
+        "WHERE provider_id = ? AND app_type = 'claude' AND created_at >= ? AND created_at < ?",
+        (pid, int(midnight), int(next_midnight))).fetchone()[0]
     return _ledger_sum(_ledger_sum(detail) + daily_rollup(conn, day, pid))
 
 
@@ -552,7 +554,7 @@ def daily_rollup(conn, day, pid=None):
         return 0.0
 
 
-def relay_ledger(db, sid, st, now, midnight):
+def relay_ledger(db, sid, st, now, midnight, next_midnight):
     """→ dict（会话花费 / 未计价数 / 全局今日 / 当前供应商今日 / 日限额 / 供应商 id），
     同时把已入账消息移出 st['unl']。"""
     conn = sqlite3.connect(ro_uri(db), uri=True, timeout=1)   # 约束 7
@@ -606,7 +608,7 @@ def relay_ledger(db, sid, st, now, midnight):
                 continue
             c = msg_cost(p, e)
             tail += c
-            tail_today += c if e[U_TS] >= midnight else 0
+            tail_today += c if midnight <= e[U_TS] < next_midnight else 0
         # 今日费用分三个口径（见文档 4）：
         #   global = 全部 Claude 明细 + 本会话尾部（无日限额时显示）
         #   cur    = 当前供应商可归属（proxy 明细 + 当日 rollup；日限额的分子）
@@ -615,12 +617,13 @@ def relay_ledger(db, sid, st, now, midnight):
         day = time.strftime('%Y-%m-%d', time.localtime(now))   # 本地日期，与 rollup.date 同口径
         try:
             pid, lim = current_provider(conn)
-            cur = provider_today(conn, pid, midnight, day) if (pid and lim is not None) else None
+            cur = provider_today(conn, pid, midnight, next_midnight, day) if (pid and lim is not None) else None
         except (sqlite3.OperationalError, ValueError):   # 无法可靠归属时隐藏限额
             pid, lim, cur = None, None, None
         today_all = conn.execute(
             "SELECT TOTAL(CAST(total_cost_usd AS REAL)) FROM proxy_request_logs "
-            "WHERE created_at >= ? AND app_type = 'claude'", (int(midnight),)).fetchone()[0]
+            "WHERE created_at >= ? AND created_at < ? AND app_type = 'claude'",
+            (int(midnight), int(next_midnight))).fetchone()[0]
         try:
             today_global = _ledger_sum(_ledger_sum(today_all) + daily_rollup(conn, day) + tail_today)
         except sqlite3.OperationalError:
@@ -874,7 +877,7 @@ def main():
     relay = None
     if db and caught_up:
         try:
-            relay = relay_ledger(db, sid, st, now, midnight)
+            relay = relay_ledger(db, sid, st, now, midnight, next_midnight)
         except Exception:
             relay = None
     if relay:
@@ -916,9 +919,10 @@ def main():
          'rate': rate_s, 'comp': str(st['comp'])}
     for k in ('q5', 'q7'):
         if k not in quota or quota[k][1] <= now:
-            d[k + 'lv'] = d[k + 'out'] = '-'
+            d[k + 'lv'] = d[k + 'out'] = d[k + 'reset'] = '-'
             continue
         used, resets = quota[k]
+        d[k + 'reset'] = kv[k].split(',')[1].strip()  # 保留渲染器传来的窗口标识
         win, minel, recent = WINDOW[k]
         left = min(resets - now, win)
         d[k + 'lv'], d[k + 'out'] = window_pace(st, k, used, 100, left, win - left, minel, recent, now, th)
@@ -930,6 +934,7 @@ def main():
                                           1800, True, now, th)
     else:
         d['dlv'] = d['dout'] = '-'
+    d['rdate'] = time.strftime('%Y%m%d', time.localtime(now)) if relay else '-'
     if relay:
         d['rcost'], d['runpriced'] = ledger_amount(relay['cost']), str(relay['unpriced'])
         cur_ok = relay['limit'] is not None and relay['today_cur'] is not None
@@ -947,11 +952,12 @@ def main():
     else:
         d['hit'] = d['hit0'] = '-'
     if sp and sp[1] > now:                     # 网关花费限额（百分比口径，cap = 100）
+        d['spwindow'] = f'{spv[1].strip()},{sp[2]}'
         win, minel, recent = SP_WINDOW[sp[2]]
         left = min(sp[1] - now, win)
         d['splv'], d['spout'] = window_pace(st, 'sp', sp[0], 100, left, win - left, minel, recent, now, th)
     else:
-        d['splv'] = d['spout'] = '-'
+        d['splv'] = d['spout'] = d['spwindow'] = '-'
     d['msgs'] = str(sum(fs.get('msgs', 0) for fs in st['files'].values()))   # 消息数（见 1 的计数）
     print(f"TOK={kv.get('fmt', '0')}")
     for f in FIELDS:

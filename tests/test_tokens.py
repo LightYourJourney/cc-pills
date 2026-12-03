@@ -676,6 +676,8 @@ class Pace(Base):
             out = self.fields(self.run_tok(tp, f'exp{i}', f'q5=40,{resets}', f'q7=40,{resets}',
                                            f'sp=40,{resets},daily').stdout)
             if resets > now:
+                self.assertEqual([out[IDX[k]] for k in ('q5reset', 'q7reset', 'spwindow')],
+                                 [str(resets), str(resets), f'{resets},daily'])
                 self.assertNotEqual(out[IDX['q5lv']], '-', '前提：未过期的窗口要出等级')
                 continue
             self.assertEqual([out[IDX['q5lv']], out[IDX['q5out']], out[IDX['q7lv']], out[IDX['q7out']],
@@ -1178,8 +1180,7 @@ class Relay(Base):
                 return c
         self.t.sqlite3 = Shim()
         st = dict(self.t.EMPTY, unl={'m1': ['claude-opus-5-5', 1, 1, 0, 0, 0, now - 60, False]})
-        lt = time.localtime(now)
-        self.t.relay_ledger(db, 'r1', st, now, time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+        self.t.relay_ledger(db, 'r1', st, now, *self.t.day_bounds(now))
         selects = [i for i, q in enumerate(seen) if q.lstrip().upper().startswith('SELECT')]
         self.assertTrue(selects)
         self.assertTrue(seen[0].strip().upper().startswith('BEGIN'), seen[:2])
@@ -1391,6 +1392,7 @@ class DailyLimit(Base):
         db = self.provider_db(now)
         tp = self.write('lim1.jsonl', [])
         out = self.fields(self.run_tok(tp, 'l1', f'relay={db}').stdout)
+        self.assertEqual(out[IDX['rdate']], time.strftime('%Y%m%d', time.localtime(now)))
         self.assertEqual(out[IDX['rtoday']], '5.0000', '日限额分子只能是当前供应商可归属费用')
         self.assertEqual(out[IDX['rlimit']], '50.0000')
         # 无日限额时 today 项回到全局口径（DECISIONS「今日花费」）
@@ -1503,13 +1505,24 @@ class DailyLimit(Base):
         self.assertTrue(str(ep2).endswith(':A'))
         self.assertNotEqual(ep1, ep2, '切换供应商必须重置日速率追踪，不能把两家的速率混在一起')
 
+    def test_next_midnight_charges_do_not_consume_todays_budget(self):
+        now = int(time.time())
+        db = self.provider_db(now)
+        midnight, tomorrow = self.t.day_bounds(now)
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("insert into proxy_request_logs values('next','sess','B','claude','proxy',"
+                         "200,?,0,0,0,0,'19')", (tomorrow,))
+        st = {'unl': {'pending': ['claude-opus-5-5', 1000, 100, 0, 0, 0, tomorrow, False]}}
+        result = self.t.relay_ledger(db, 'sess', st, now, midnight, tomorrow)
+        self.assertAlmostEqual(result['cost'], 24.0075)
+        self.assertEqual(result['today_cur'], 5)
+        self.assertEqual(result['today_global'], 42)
+
     def test_ledger_distinguishes_global_cur_unattr(self):
         """返回值必须同时保留三个口径，供展示层选择；unattr 不能悄悄并进 cur。"""
         now = int(time.time())
         db = self.provider_db(now)
-        lt = time.localtime(now)
-        midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
-        r = self.t.relay_ledger(db, 'nobody', {'unl': {}}, now, midnight)
+        r = self.t.relay_ledger(db, 'nobody', {'unl': {}}, now, *self.t.day_bounds(now))
         self.assertAlmostEqual(r['today_global'], 42.0, places=6)
         self.assertAlmostEqual(r['today_cur'], 5.0, places=6)
         self.assertAlmostEqual(r['today_global'] - r['today_cur'], 37.0, places=6,

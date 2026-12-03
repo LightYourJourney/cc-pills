@@ -104,7 +104,7 @@ export const register: Register = on => {
     const id = typeof p.id === 'string' && p.id !== '' ? p.id : null
     let rate: number | null = null
     if (id !== null) {
-      if (!live) {
+      if (!live || tokens === 0) {
         seen.delete(id)
       } else if (tokens !== null) {
         const prev = seen.get(id)

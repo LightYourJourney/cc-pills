@@ -192,7 +192,7 @@ JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=1                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
-TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 "
+TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -683,7 +683,7 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
            (if ($q.resets_at | num) == null then "-"
             else ($q.resets_at - $now | floor | dfmt) end),
            (if ($q.resets_at | num) == null then "-"
-            else "\($q.used_percentage | clamp),\($q.resets_at)" end) ] end;
+            else "\($q.used_percentage | clamp),\($q.resets_at + 0)" end) ] end;
   obj as $in | ($in.context_window | obj) as $cw | ($in.prompt_cache | obj) as $p |
   # period 在这里一处收口：缺失 / 不认识的周期（上游以后加别的）按没有周期处理——照常显示
   # 「限额 N%」，只是不外推节奏；类型就不对（数组 / 对象 / 数字）说明整份数据不可信，整项隐藏。
@@ -725,7 +725,7 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
     # 网关花费限额 rate_limits.spend_limit（官方 schema：已用可超过 100；resets_at 已过则不出现）
     (if ($sl.used_percentage | num) == null then "-" else ($sl.used_percentage | if . < 0 then 0 elif . > 999 then 999 else . + 0 end | pct | tostring) end),
     (if ($sl.used_percentage | num) == null or ($sl.resets_at | num) == null or $sl.period == null then "-"
-     else "\($sl.used_percentage),\($sl.resets_at),\($sl.period)" end),
+     else "\($sl.used_percentage),\($sl.resets_at + 0),\($sl.period)" end),
     ($sl.period // "-"),
     ($sl.used_usd | usd),
     (if ($sl.limit_usd | nn) == null or $sl.limit_usd <= 0 then "-" else ($sl.limit_usd | usd) end)
@@ -843,6 +843,7 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
     [ "$k" = "TOK=$TOK_V" ] && while IFS='=' read -r k v || [ -n "$k" ]; do
       case "$k" in
         ''|*[!a-z0-9]*) continue ;;
+        q5reset|q7reset|spwindow) case "$v" in *[!A-Za-z0-9.,+-]*) continue ;; esac ;; # 指数写法可含正负号，仅作字符串比对
         *) case "$v" in 用尽) ;; *[!A-Za-z0-9.\$/]*) continue ;; esac ;;
       esac
       TK[$k]=$v
@@ -850,11 +851,20 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
   } < "$tokf"
 fi
 for m in $TOK_MAP; do printf -v "${m#*:}" '%s' "${TK[${m%%:*}]-}"; done   # 没读到的项清空
-# 跨窗口一致性：当前 stdin 已用 <100% 时，缓存里的「用尽」不可能属于这个窗口，
-# 直接丢弃等级与 out。bad 但 out 是真实倒计时仍保留——那是「很快用完」的预测。
-[ -n "$q5" ] && [ "$q5" -lt 100 ] && [ "$q5out" = 用尽 ] && { q5out=""; q5lv=""; }
-[ -n "$q7" ] && [ "$q7" -lt 100 ] && [ "$q7out" = 用尽 ] && { q7out=""; q7lv=""; }
-[ -n "$sp" ] && [ "$sp" -lt 100 ] && [ "$spout" = 用尽 ] && { spout=""; splv=""; }
+# 预测只属于采样时的窗口。旧缓存没有窗口标识，仍用「当前未满但缓存已用尽」排除矛盾值。
+check_window() {  # 当前百分比、当前标识、缓存标识、等级变量、倒计时变量
+  if { [ -n "$3" ] && [ "$2" != "$3" ]; } ||
+     { [ -n "$1" ] && [ "$1" -lt 100 ] && [ "${!5}" = 用尽 ]; }; then
+    printf -v "$4" '%s' ''; printf -v "$5" '%s' ''
+  fi
+}
+check_window "$q5" "${q5arg#*,}" "$q5reset" q5lv q5out
+check_window "$q7" "${q7arg#*,}" "$q7reset" q7lv q7out
+check_window "$sp" "${sparg#*,}" "$spwindow" splv spout
+if [ -n "$rdate" ]; then
+  printf -v today '%(%Y%m%d)T' "$now"
+  [ "$rdate" = "$today" ] || { r_today=""; r_limit=""; dlv=""; dout=""; }
+fi
 # rate 与同一份缓存里的 rcost 同源。模式刚切换时隐藏另一种口径的速率。
 if [ "$mode" = sub ]; then
   [ -n "$r_cost" ] && p_rate=""

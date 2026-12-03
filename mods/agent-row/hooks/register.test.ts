@@ -300,6 +300,15 @@ test('a rate is dropped once the reading stops changing, and compaction resets i
   expect(await render({ id: 'hold', tokenCount: 21_000 })).toContain('↑500/s')
 })
 
+test('a zero placeholder is not a measured token count', async ($, on) => {
+  const [tick, render] = clocked($, on, 1_700_000_300_000)
+  await render({ id: 'first', tokenCount: 0 })
+  tick(5000)
+  expect(await render({ id: 'first', tokenCount: 100_000 })).not.toContain('↑')
+  tick(2000)
+  expect(await render({ id: 'first', tokenCount: 101_000 })).toContain('↑500/s')
+})
+
 test('a rate just below 1000 renders as 1.0k/s instead of 1000/s', async ($, on) => {
   // kfmt 已防四位尾数，速率没防：999.7 tok/s 会被 round 成四位的 ↑1000/s
   const [tick, render] = clocked($, on, 1_700_000_400_000)

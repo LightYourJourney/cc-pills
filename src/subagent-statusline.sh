@@ -188,7 +188,7 @@ rendered=$(printf '%s' "$input" | jq -nc --argjson prev "$prev" '
   #    1–3 秒里（实测偏高 2–5 倍）──
   | ($prev[.id] // null) as $p
   | (if $live and ($tc != null) and ($tc > 0) and ($p | type == "object")
-        and (($p.t | type) == "number") and (($p.k | type) == "number")
+        and (($p.t | type) == "number") and (($p.k | type) == "number") and $p.k > 0
      then ($now - $p.t) as $dt
        | if $dt < 0 or $tc < $p.k then null
          elif $tc > $p.k and $dt >= 1 then
@@ -347,7 +347,7 @@ if [ "$got" = 1 ]; then
          | if (["running", "", "pending", "waiting"] | index($s)) == null then del(.[$i])
            elif ($c | type) != "number" or $c < 0 then .[$i] //= {t: $n, k: null}
            # 压缩立即重置速率；晚拿到锁的旧采样不能回写覆盖更近的基线。
-           elif (.[$i].k | type) != "number" or ($c < .[$i].k and $n >= .[$i].t)
+           elif (.[$i].k | type) != "number" or (($c < .[$i].k or (.[$i].k == 0 and $c > 0)) and $n >= .[$i].t)
              then .[$i] = {t: $n, k: $c, r: null}
            elif $c > .[$i].k and ($n - .[$i].t) >= 1 then
              (.[$i].k) as $k | ($n - .[$i].t) as $dt

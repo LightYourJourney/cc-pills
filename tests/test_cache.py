@@ -441,6 +441,40 @@ class ContentSafety(CacheBase):
                 self.assertIn('$17.54', out)
                 self.assertNotIn('$17.54*', out, f'有 {list(q)[0]} 额度时被判成了中转站')
 
+    def test_only_predictions_from_the_current_window_are_shown(self):
+        with Sandbox() as sb:
+            d = sb.stdin('window', q5=4, q7=7, spend={'used_percentage': 9, 'period': 'daily'})
+            rl = d['rate_limits']
+            q5, q7, sp = (rl[key]['resets_at'] for key in ('five_hour', 'seven_day', 'spend_limit'))
+            sb.write_tok('window', q5reset=q5, q7reset=q7, spwindow=f'{sp},daily',
+                         q5lv='bad', q5out='11m', q7lv='warn', q7out='22m', splv='bad', spout='33m')
+            def render():
+                return strip(sb.render(d, cols=400))
+            out = render()
+            for eta in ('out 11m', 'out 22m', 'out 33m'):
+                self.assertIn(eta, out)
+            rl['five_hour']['resets_at'] += 18000
+            del rl['seven_day']['resets_at']
+            rl['spend_limit']['period'] = 'weekly'
+            out = render()
+            self.assertNotIn('out ', out)
+            self.assertIn('5h 4%', out)
+            self.assertNotIn('7d 7%', out)
+            self.assertIn('本周 9%', out)
+            rl['five_hour']['resets_at'] = float(q5)
+            self.assertIn('out 11m', render())
+
+    def test_relay_daily_cache_expires_at_local_midnight(self):
+        with Sandbox() as sb:
+            env = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+            d = sb.stdin('rollover')
+            sb.write_tok('rollover', rcost='4.20', rtoday='17.23', rlimit='50', dlv='bad',
+                         dout='11m', rdate='20000101')
+            out = strip(sb.render(d, env=env))
+            self.assertIn('$4.20', out)
+            self.assertNotIn('$17.23', out)
+            self.assertNotIn('out 11m', out)
+
     def test_spend_exhausted_in_cache_is_dropped_below_100(self):
         """网关花费限额的跨窗口护栏：stdin 里已用 <100% 时，缓存里的「用尽」只可能是上一个窗口
         的遗留，等级与文案一并丢弃（与 5h / 7d 同规则）。"""

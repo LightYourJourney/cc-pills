@@ -441,6 +441,17 @@ class SubagentState(unittest.TestCase):
                 return
         self.skipTest('机器太忙：5 次运行都超过 0.8 秒，无法判定「不足 1 秒」')
 
+    def test_first_real_reading_after_zero_has_no_rate(self):
+        st = os.path.join(self.d, 'first.json')
+        with open(st, 'w') as f:
+            json.dump({'a': {'k': 0, 't': time.time() - 5}}, f)
+        rows = self.panel({'tasks': [{'id': 'a', 'tokenCount': 100000}]}, st)
+        self.assertIn('tok 100k', rows[0]['content'])
+        self.assertNotIn('↑', rows[0]['content'])
+        with open(st) as f:
+            entry = json.load(f)['a']
+        self.assertEqual((entry['k'], entry['r']), (100000, None))
+
     def test_held_rate_is_shown_until_the_reading_goes_stale(self):
         """读数没变时沿用上一段的速率，10 秒没有新读数就隐藏；读数回落（压缩后）不出速率。"""
         st = os.path.join(self.d, 'h.json')
