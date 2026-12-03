@@ -98,6 +98,7 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
 import calendar
 from collections import OrderedDict
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 import glob
 import json
 import math
@@ -146,32 +147,38 @@ U_MODEL, U_IN, U_OUT, U_CR, U_CW, U_CW1, U_TS, U_DIRECT = range(8)
 TMP_PREFIX = '.claude-sl-state.'
 # 输出的键（各自一行「键=值」）；bash 侧的 TOK_MAP 要认全这些键，由 tests/test_tokens.py 的契约测试守护
 FIELDS = ('in', 'out', 'rate', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
-          'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs')
+          'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0')
 
 
 def fmt(n):
-    # 十亿档（1.2GB transcript 实测累计 3.9B）。三位数 M 不留小数，999.5M 起会被格式化成「1000M」，
-    # 所以按 M 档的取整结果判，而不只是按 999_500_000
-    if n >= 999_500_000 or round(n / 1_000_000, 1) >= 999.5:
-        v = round(n / 1_000_000_000, 1)
-        return f'{int(v)}B' if v == int(v) else f'{v:.1f}B'
-    if n >= 999_500:                       # 999.5k 起按 M 显示，避免 "1000k"
-        v = round(n / 1_000_000, 1)
-        if v >= 100:                       # 三位数 M 不保留小数，免得段过宽
-            return f'{v:.0f}M'
-        return f'{int(v)}M' if v == int(v) else f'{v:.1f}M'
-    if n >= 1_000:
-        return f'{n / 1_000:.0f}k'
-    return str(int(n))
+    """整数 token 按显示精度四舍五入，沿用面板的单位进位边界。"""
+    if n >= 999_450_000:
+        scale, unit = 100_000_000, 'B'
+    elif n >= 99_950_000:
+        return f'{(n + 500_000) // 1_000_000}M'
+    elif n >= 999_500:
+        scale, unit = 100_000, 'M'
+    elif n >= 1000:
+        return f'{(n + 500) // 1000}k'
+    else:
+        return str(n)
+    whole, tenth = divmod((n + scale // 2) // scale, 10)
+    return f'{whole}.{tenth}{unit}' if tenth else f'{whole}{unit}'
 
 
 def fmt_usd(r):
-    # 按取整后的值判档：0.996 会格式化成「$1.00」、9.96 成「$10.0」，都比相邻档多一位
-    if round(r, 2) < 1:
-        return f'${r:.2f}/h'
-    if round(r, 1) < 10:
-        return f'${r:.1f}/h'
-    return f'${r:.0f}/h'
+    # 与屏幕上的美元金额同样按十进制四舍五入，先定档，再按最终精度舍入一次。
+    value = Decimal(str(r))
+    places = 2 if value < Decimal('0.995') else 1 if value < Decimal('9.95') else 0
+    with localcontext() as ctx:
+        ctx.rounding = ROUND_HALF_UP
+        return f'${value:.{places}f}/h'
+
+
+def ledger_amount(value):
+    """缓存保留账本金额的有效小数，显示到分时才舍入。兼容旧缓存的四位小数写法。"""
+    whole, _, fraction = format(Decimal(str(value)), 'f').partition('.')
+    return whole + '.' + fraction.ljust(4, '0')
 
 
 def transcript_files(path):
@@ -420,7 +427,9 @@ def msg_cost(p, e):
     """calculator.rs 的 Claude 语义：input 不含缓存；1h 缓存写入按 5m 单价 ×1.6；倍率 1。"""
     inp, out, cr, cw, cw1 = e[U_IN:U_CW1 + 1]
     cw1 = min(cw1, cw)
-    return (inp * p[0] + out * p[1] + cr * p[2] + ((cw - cw1) + cw1 * 1.6) * p[3]) / 1e6
+    # 单价以百万 token 为单位，先换算用量，避免最终金额有限但中间乘积溢出。
+    return (inp / 1e6 * p[0] + out / 1e6 * p[1] + cr / 1e6 * p[2]
+            + ((cw - cw1) + cw1 * 1.6) / 1e6 * p[3])
 
 
 def _limit_usd(v):
@@ -922,15 +931,21 @@ def main():
     else:
         d['dlv'] = d['dout'] = '-'
     if relay:
-        d['rcost'], d['runpriced'] = f"{relay['cost']:.4f}", str(relay['unpriced'])
+        d['rcost'], d['runpriced'] = ledger_amount(relay['cost']), str(relay['unpriced'])
         cur_ok = relay['limit'] is not None and relay['today_cur'] is not None
         shown = relay['today_cur'] if cur_ok else relay['today_global']
-        d['rtoday'] = f'{shown:.4f}' if shown is not None else '-'
-        d['rlimit'] = f"{relay['limit']:.4f}" if relay['limit'] is not None else '-'
+        d['rtoday'] = ledger_amount(shown) if shown is not None else '-'
+        d['rlimit'] = ledger_amount(relay['limit']) if relay['limit'] is not None else '-'
     else:
         d['rcost'] = d['runpriced'] = d['rtoday'] = d['rlimit'] = '-'
     tin = st['in'] + st['cw'] + st['cr']
-    d['hit'] = f"{st['cr'] / tin * 100:.1f}" if tin else '-'
+    if tin:
+        # 完整与紧凑写法各自从 token 整数比计算，避免先到一位小数再到整数的二次进位。
+        tenths = (st['cr'] * 1000 + tin // 2) // tin
+        d['hit'] = f'{tenths // 10}.{tenths % 10}'
+        d['hit0'] = str((st['cr'] * 100 + tin // 2) // tin)
+    else:
+        d['hit'] = d['hit0'] = '-'
     if sp and sp[1] > now:                     # 网关花费限额（百分比口径，cap = 100）
         win, minel, recent = SP_WINDOW[sp[2]]
         left = min(sp[1] - now, win)

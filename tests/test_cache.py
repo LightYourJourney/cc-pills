@@ -401,6 +401,14 @@ class ContentSafety(CacheBase):
                 self.assertTrue(out.rstrip().endswith(want + ''),
                                 f'命中率 {hit} 应显示 {want}，实际 {out!r}')
 
+    def test_compact_hit_uses_the_original_ratio(self):
+        with Sandbox() as sb:
+            d = sb.stdin('precise', prompt_cache={'hit_ratio': 0.9845})
+            self.assertIn('hit 98.5%', strip(sb.render(d)))
+            self.assertIn('98%', strip(sb.render(d, cols=40)))
+            sb.write_tok('precise', hit='97.5', hit0='97')
+            self.assertIn('97%', strip(sb.render(d, cols=40)))
+
     def test_subscription_mode_hides_relay_rate(self):
         """模式刚切换时缓存里还留着中转站口径的 rcost + rate：订阅模式下 $/h 与中转站金额
         都必须隐藏，否则会显示不属于当前模式的 $1.8/h。"""

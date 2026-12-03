@@ -725,6 +725,11 @@ class SubagentState(unittest.TestCase):
         with open(st) as f:
             self.assertIn('w1', json.load(f))
 
+    def test_token_millions_are_rounded_once(self):
+        tasks = {'tasks': [{'id': 'millions', 'tokenCount': 101_460_000}]}
+        rows = self.panel(tasks, os.path.join(self.d, 'millions.json'))
+        self.assertIn('tok 101M', rows[0]['content'])
+
     def test_panel_line_fields(self):
         """面板行：名字、按宽度截断的描述、模型 / effort / tok 与增速 / ctx 剩余 / 时长，非运行态
         带 [状态] 且不计时长，剩余 < 20% 带 ⚠。"""

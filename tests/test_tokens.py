@@ -681,6 +681,18 @@ class Format(Base):
         for n in (999_499, 999_500, 99_950_000, 999_449_999, 999_450_000, 999_499_999, 999_500_000):
             self.assertNotRegex(self.t.fmt(n), r'^1000', n)
 
+    def test_hit_precision_comes_from_original_counts(self):
+        row = json.loads(line('hit', 31, 0, 'end_turn'))
+        row['message']['usage']['cache_read_input_tokens'] = 1969  # 98.45%
+        tp = self.write('hit.jsonl', [json.dumps(row)])
+        out = self.fields(self.run_tok(tp, 'h1').stdout)
+        self.assertEqual((out[IDX['hit']], out[IDX['hit0']]), ('98.5', '98'))
+
+    def test_token_rounding_matches_the_panels(self):
+        for n, want in ((2500, '3k'), (1_250_000, '1.3M'), (101_460_000, '101M'),
+                        (101_500_000, '102M'), (1_250_000_000, '1.3B')):
+            self.assertEqual(self.t.fmt(n), want, n)
+
     def test_usd_tier_boundaries_do_not_add_a_column(self):
         """取整后的值决定档位：0.996 落在 $1.0/h 档（不是 $1.00/h），9.96 落在 $10/h 档
         （不是 $10.0/h）——否则跨过档位边界时那一列会多出一位，与 fmt 的「1000k」同类。"""
@@ -690,6 +702,8 @@ class Format(Base):
         self.assertEqual(self.t.fmt_usd(9.94), '$9.9/h')
         self.assertEqual(self.t.fmt_usd(9.96), '$10/h')
         self.assertEqual(self.t.fmt_usd(10.4), '$10/h')
+        self.assertEqual(self.t.fmt_usd(0.125), '$0.13/h')
+        self.assertEqual(self.t.fmt_usd(12.5), '$13/h')
 
 
 class DayBounds(Base):
@@ -955,14 +969,24 @@ class Relay(Base):
         self.run_tok(tp, 'r1', f'relay={db}')
         self.assertEqual(self.state('r1')['unl']['d'][self.t.U_DIRECT], 0)
 
+    def test_ledger_amount_is_rounded_only_at_display(self):
+        now = int(time.time())
+        db = self.make_db(now)
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("update proxy_request_logs set total_cost_usd='1.23496', created_at=?", (now,))
+        out = self.fields(self.run_tok(self.write('small.jsonl', []), 'r1', f'relay={db}').stdout)
+        for key in ('rcost', 'rtoday'):
+            self.assertEqual(out[IDX[key]], '1.23496')
+
+    def test_large_per_million_price_has_finite_message_cost(self):
+        self.assertAlmostEqual(self.t.msg_cost([1e300, 0, 0, 0], ['m', 10**9, 0, 0, 0, 0, 0, 0]) / 1e303, 1)
+
     def test_nonfinite_tail_cost_hides_ledger_fields(self):
-        """价格表里 1e300 单价能过 find_pricing（有限、非负），配一条 1e9 input 的未入账消息
-        就把自算尾部算成 inf。账本字段必须按读库失败隐藏：输出 inf 时 bash 的 money 会把它
-        渲染成 $0.00，等于把一笔巨额花费显示成免费。"""
+        """账本费用超出可表示范围时隐藏相关字段。"""
         now = int(time.time())
         db = self.make_db(now)
         c = sqlite3.connect(db)
-        c.execute("insert into model_pricing values('claude-huge', 1e300, 25, 0.5, 6.25)")
+        c.execute("insert into model_pricing values('claude-huge', 1e308, 25, 0.5, 6.25)")
         c.commit()
         c.close()
         o = json.loads(line('mhuge', 10 ** 9, 0, 'end_turn', ts=iso_utc(now - 60)))

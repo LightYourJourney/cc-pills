@@ -154,6 +154,8 @@ test('kfmt never emits a four-digit mantissa and negative inputs are ignored', a
     expect(kfmt(n)).not.toMatch(/^1000/)
   }
   expect(kfmt(999_499_999)).toBe('1B')
+  expect(kfmt(101_460_000)).toBe('101M')
+  expect(kfmt(1_250_000_000)).toBe('1.3B')
 
   const text = await harness($, on)({ tokenCount: -50, columns: -10 })
   expect(text).not.toContain('tok')

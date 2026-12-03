@@ -41,18 +41,12 @@ export function cut(s: string, n: number): string {
   return out ? out + '…' : ''
 }
 
-// 与 statusline-tokens.py 的 fmt() 同口径：999.5k 起按 M，999.5M 起按 B，三位数 M 不留小数
+// 与主栏和累计统计使用相同的单位进位边界，直接按最终显示精度四舍五入。
 export function kfmt(n: number): string {
-  if (n >= 999_500_000 || Math.round((n / 1e6) * 10) / 10 >= 999.5) {
-    const v = Math.round((n / 1e9) * 10) / 10
-    return Number.isInteger(v) ? `${v}B` : `${v.toFixed(1)}B`
-  }
-  if (n >= 999_500) {
-    const v = Math.round((n / 1e6) * 10) / 10
-    if (v >= 100) return `${Math.round(v)}M`
-    return Number.isInteger(v) ? `${v}M` : `${v.toFixed(1)}M`
-  }
-  if (n >= 1000) return `${Math.round(n / 1000)}k`
+  if (n >= 999_450_000) return `${Math.round(n / 1e8) / 10}B`
+  if (n >= 99_950_000) return `${Math.round(n / 1e6)}M`
+  if (n >= 999_500) return `${Math.round(n / 1e5) / 10}M`
+  if (n >= 999.5) return `${Math.round(n / 1000)}k`
   return `${Math.round(n)}`
 }
 

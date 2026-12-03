@@ -128,15 +128,10 @@ rendered=$(printf '%s' "$input" | jq -nc --argjson prev "$prev" '
   def dw: [explode[] | cw] | add // 0;
   def clean: gsub("[\r\n\t]+"; " ") | gsub("\\p{Cc}"; "") | sub("^ +"; "") | sub(" +$"; "");
   def kfmt:
-    if . >= 999500000 or ((. / 100000 | round) >= 9995) then
-      ((. / 100000000 | round) as $t |
-       if ($t % 10) == 0 then "\($t / 10 | floor)B" else "\($t / 10 | floor).\($t % 10)B" end)
-    elif . >= 999500 then
-      ((. / 100000 | round) as $t |
-       if $t >= 1000 then "\($t / 10 | round)M"
-       elif ($t % 10) == 0 then "\($t / 10 | floor)M"
-       else "\($t / 10 | floor).\($t % 10)M" end)
-    elif . >= 1000 then "\(. / 1000 | round)k"
+    if . >= 999450000 then "\(. / 100000000 | round / 10)B"
+    elif . >= 99950000 then "\(. / 1000000 | round)M"
+    elif . >= 999500 then "\(. / 100000 | round / 10)M"
+    elif . >= 999.5 then "\(. / 1000 | round)k"
     else "\(round)" end;
   def cut($n):                                # 截到显示宽度 ≤ $n（含截断符 …）
     if dw <= $n then .

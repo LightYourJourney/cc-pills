@@ -224,6 +224,48 @@ class Robustness(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, f'stdin={bad!r} 退出码非 0')
                 self.assertEqual(r.stderr, '', f'stdin={bad!r} 有 stderr 输出')
 
+    def test_money_keeps_exponents_and_carries_across_cents(self):
+        with Sandbox() as sb:
+            out = strip(sb.render('{"cost":{"total_cost_usd":1e2}, "rate_limits":{"spend_limit":'
+                                  '{"period":"daily","used_percentage":10,"used_usd":1.25e2,"limit_usd":1e3}}}'))
+            self.assertIn('$100.00', out)
+            self.assertIn('今日 $125.00/$1000.00', out)
+            sb.write_tok('carry', rcost='99999999999999999.995')
+            out = strip(sb.render(sb.stdin('carry'), env={'ANTHROPIC_BASE_URL': 'https://relay.example'}))
+            self.assertIn('$100000000000000000.00', out)
+
+    def test_main_token_units_match_session_totals(self):
+        with Sandbox() as sb:
+            for n, want in ((2500, '3k'), (1_250_000, '1.3M'), (101_460_000, '101M'),
+                            (999_499_999, '1B'), (1_250_000_000, '1.3B')):
+                out = strip(sb.render(sb.stdin(ctx_tok=n, cache='cold')))
+                self.assertIn('ctx 42% ' + want, out)
+                self.assertIn('+' + want, out)
+
+    def test_hit_ratio_must_be_a_probability(self):
+        with Sandbox() as sb:
+            d = sb.stdin(prompt_cache={'hit_ratio': 1.5})
+            self.assertNotIn('hit ', strip(sb.render(d)))
+            d['prompt_cache']['hit_ratio'] = 0.75
+            for bad in ('100.1', '18446744073709551616.5'):
+                sb.write_tok('t1', hit=bad)
+                self.assertIn('hit 75.0%', strip(sb.render(d)))
+
+    def test_expired_quota_cannot_report_exhaustion_or_switch_cost_source(self):
+        with Sandbox() as sb:
+            d = sb.stdin('expired', q5=100, q7=100)
+            for window in d['rate_limits'].values():
+                window['resets_at'] = sb.now - 10
+            sb.write_tok('expired', q5lv='bad', q5out='用尽', q7lv='bad', q7out='用尽', rcost='23.45')
+            out = strip(sb.render(d, env={'ANTHROPIC_BASE_URL': 'https://relay.example'}))
+            self.assertIn('$17.54', out)
+            for stale in ('5h', '7d', '用尽', '$23.45', '$17.54*'):
+                self.assertNotIn(stale, out)
+            del d['rate_limits']['seven_day']['resets_at']
+            out = strip(sb.render(d))
+            self.assertIn('7d 100% 用尽', out)
+            self.assertNotIn('5h', out)
+
     def test_negative_numeric_fields_are_hidden(self):
         """非负字段收到负数时按缺失隐藏，不输出 -999、+-500、api -12s 或把负费用伪造成 $0.00。"""
         with Sandbox() as sb:

@@ -192,7 +192,7 @@ JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=1                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
-TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs "
+TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -651,11 +651,11 @@ printf -v now '%(%s)T' -1             # 约束 17：内建取时间（EPOCHSECON
 
 fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$CTX_BAD" '
   def hfmt:
-    if . >= 999500 then
-      ((. / 100000 | round / 10) as $v |
-       if ($v | floor) == $v then "\($v | floor)M" else "\($v)M" end)
-    elif . >= 1000 then "\(. / 1000 | round)k"
-    else tostring end;
+    if . >= 999450000 then "\(. / 100000000 | round / 10)B"
+    elif . >= 99950000 then "\(. / 1000000 | round)M"
+    elif . >= 999500 then "\(. / 100000 | round / 10)M"
+    elif . >= 999.5 then "\(. / 1000 | round)k"
+    else "\(round)" end;
   def dfmt:                                   # 秒 → 45s / 12m / 3h05m / 2d4h
     if . < 60 then "\(.)s"
     elif . < 3600 then "\(. / 60 | floor)m"
@@ -663,6 +663,7 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
     else "\(. / 86400 | floor)d\(. % 86400 / 3600 | floor)h" end;
   def num: if type == "number" then . else null end;
   def nn: if type == "number" and . >= 0 then . else null end;
+  def usd: if nn == null or (isfinite | not) then "-" elif . == 0 then "0" else tostring end;
   def obj: if type == "object" then . else {} end;          # 约束 18：类型不符当作缺失
   # 目录字段含控制字符（\t \n 等 \p{Cc}）时按缺失处理，回落到进程 cwd：下面 map 里的
   # gsub("[\t\n]"; " ") 会把 "my\tproj" 改写成 "my proj"，拿改写后的路径去 cd 会进同名
@@ -677,8 +678,9 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
   def okperiod: . as $p | if (["daily", "weekly", "monthly"] | index($p)) != null then $p else null end;
   def quota($q):                              # → [已用%, 重置倒计时, "已用,resets_at"]
     if ($q.used_percentage | num) == null then ["-", "-", "-"]
+    elif ($q.resets_at | num) != null and $q.resets_at <= $now then ["expired", "-", "-"]
     else [ ($q.used_percentage | clamp | pct | tostring),
-           (if ($q.resets_at | num) == null or $q.resets_at <= $now then "-"
+           (if ($q.resets_at | num) == null then "-"
             else ($q.resets_at - $now | floor | dfmt) end),
            (if ($q.resets_at | num) == null then "-"
             else "\($q.used_percentage | clamp),\($q.resets_at)" end) ] end;
@@ -695,6 +697,7 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
   (if ($cw.used_percentage | num) != null then ($cw.used_percentage | clamp | round)
    elif ($cw.remaining_percentage | num) != null then (100 - $cw.remaining_percentage | clamp | round)
    else null end) as $ctx |
+  ($p.hit_ratio | if nn != null and . <= 1 then . + 0 else null end) as $ratio |
   [ ((($in.workspace | obj).current_dir // $in.cwd // "-") | dirfield),
     (($in.model | obj).display_name // "-"),
     (($in.effort | obj).level // "-"),
@@ -703,7 +706,7 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
     (if ($cw.total_input_tokens | nn) == null then "-" else ($cw.total_input_tokens | hfmt) end),
     (quota($rl.five_hour | obj) | .[]),
     (quota($rl.seven_day | obj) | .[]),
-    (if ($c.total_cost_usd | nn) == null then "-" else ($c.total_cost_usd | tostring) end),
+    ($c.total_cost_usd | usd),
     (if ($c.total_api_duration_ms | nn) == null then "-" else ($c.total_api_duration_ms / 1000 | floor | dfmt) end),
     # cache 项："<剩余秒数> <TTL 秒数>"；expires_at 已过记作 "cold"；warm=false 而未到期、
     # 未观察到缓存或缺 expires_at 为 "-"（只按过期时间判冷）
@@ -714,9 +717,8 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
      # [ -ge ] 超出 64 位范围直接报错，整条 cache 项连同 stderr 一起坏掉
      else "\([($p.expires_at - $now | floor), 31536000] | min) \(if $p.ttl == "1h" then 3600 else 300 end)" end),
     (if ($p.recache_tokens_if_cold | nn) == null then "-" else ($p.recache_tokens_if_cold | hfmt) end),
-    (if ($p.hit_ratio | nn) == null then "-"
-     else ($p.hit_ratio * 1000 | round) as $h | "\($h / 10 | floor).\($h % 10)" end),
-    (if ($p.hit_ratio | nn) == null then "-" else ($p.hit_ratio * 100 | round | tostring) end),
+    (if $ratio == null then "-" else ($ratio * 1000 | round) as $t | "\($t / 10 | floor).\($t % 10)" end),
+    (if $ratio == null then "-" else ($ratio * 100 | round | tostring) end),
     # transcript 路径要原样交给后台。先编码再经过下方的制表符协议，保留换行与反斜杠。
     (($in.transcript_path | strings | select(index("\u0000") == null) | @uri) // "-"),
     ($in.session_id // "-"),
@@ -725,8 +727,8 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
     (if ($sl.used_percentage | num) == null or ($sl.resets_at | num) == null or $sl.period == null then "-"
      else "\($sl.used_percentage),\($sl.resets_at),\($sl.period)" end),
     ($sl.period // "-"),
-    (if ($sl.used_usd | nn) == null then "-" else ($sl.used_usd | tostring) end),
-    (if ($sl.limit_usd | nn) == null or $sl.limit_usd <= 0 then "-" else ($sl.limit_usd | tostring) end)
+    ($sl.used_usd | usd),
+    (if ($sl.limit_usd | nn) == null or $sl.limit_usd <= 0 then "-" else ($sl.limit_usd | usd) end)
   ] | map(tostring | gsub("[\t\n]"; " ") | gsub("\\p{Cc}"; "")   # 约束 16：按 Unicode 剔除控制字符（含 C1，
          | if . == "" then "-" else . end)                         # C locale 下 bash 的 [[:cntrl:]] 认不出）；空串也占位
     | join("\t")' 2>/dev/null <<< "$input")
@@ -744,6 +746,9 @@ done
 # 模式（见头部「费用口径」）：有 5h / 7d → 订阅；否则非官方 ANTHROPIC_BASE_URL → 中转站；都没有 → 订阅
 mode=sub
 [ -z "$q5" ] && [ -z "$q7" ] && relay_env && mode=relay
+# 过期窗口仍能识别订阅模式，旧窗口的百分比与用尽提醒均已失效。
+[ "$q5" = expired ] && q5=""
+[ "$q7" = expired ] && q7=""
 
 # ── 色板缓存（约束 11）→ SGR 片段：truecolor "2;R;G;B"，否则 256 色 "5;N" ──
 load_palette
@@ -861,7 +866,7 @@ fi
 # 其余按十进制规范化（007 → 7，约束 18）
 case "$comp" in ''|*[!0-9]*|??????????*) comp="" ;; *) comp=$((10#$comp)) ;; esac
 # 命中率要进算术展开取整，而 $((…)) 会把变量内容当表达式求值：只收「数字.数字」
-[[ $t_hit =~ ^[0-9]+\.[0-9]+$ ]] || t_hit=""
+[[ $t_hit =~ ^0*([0-9]{1,2}\.[0-9]+|100\.0+)$ ]] || t_hit=""
 
 # ── claude 状态缓存（过期即隐藏）─────────────────────────────────────────
 st_ind=""
@@ -895,16 +900,36 @@ if [ "${#seg[@]}" -gt "$TRUNCATE_LENGTH" ] && [ "$TRUNCATE_LENGTH" -gt 0 ]; then
   path=""; for (( i = ${#seg[@]} - TRUNCATE_LENGTH; i < ${#seg[@]}; i++ )); do path="${path:+$path/}${seg[i]}"; done
 fi
 
-# 美元格式（不 fork）：两位小数；jq 对极小值会输出科学计数法，按 0 处理
-money() {   # money <小数字符串> → MONEY="$x.yy"
-  local v=$1 i f
-  case "$v" in *[eE]*|''|*[!0-9.]*|*.*.*) v=0 ;; esac   # 多个小数点进算术会报错、整组消失
+# 美元保留两位小数。只对分做定长整数运算，美元整数部分可以超过 64 位。
+money() {
+  local v=$1 i f cents digits point exp padding nines digit
+  if [[ $v == *[eE]* ]]; then
+    # jq 可能保留 1E+2 等 JSON 数字的指数写法。按十进制移动小数点，保留有效数字。
+    if [[ $v =~ ^([0-9]+)(\.([0-9]+))?[eE]([+-]?)([0-9]{1,3})$ ]]; then
+      i=${BASH_REMATCH[1]}; digits=$i${BASH_REMATCH[3]}; exp=$((10#${BASH_REMATCH[5]}))
+      [ "${BASH_REMATCH[4]}" = - ] && exp=$((-exp))
+      point=$((${#i} + exp))
+      if [ "$point" -le -3 ]; then v=0
+      elif [ "$point" -le 0 ]; then
+        printf -v padding '%*s' "$((-point))" ''
+        v=0.${padding// /0}$digits
+      elif [ "$point" -ge "${#digits}" ]; then
+        printf -v padding '%*s' "$((point - ${#digits}))" ''
+        v=$digits${padding// /0}
+      else v=${digits:0:point}.${digits:point}; fi
+    elif [[ $v =~ ^[0-9]+(\.[0-9]+)?[eE]-[0-9]{4,}$ ]]; then v=0  # jq 的极小数小于半分
+    else MONEY=""; return; fi
+  fi
+  case "$v" in ''|.|*[!0-9.]*|*.*.*) MONEY=""; return ;; esac
   case "$v" in *.*) i=${v%%.*}; f=${v#*.}000 ;; *) i=$v; f=000 ;; esac
-  i=${i:-0}; f=${f:0:3}
-  while [ "${#i}" -gt 1 ] && [ "${i#0}" != "$i" ]; do i=${i#0}; done
-  if [ "${#i}" -gt 16 ]; then printf -v MONEY '$%s.%s' "$i" "${f:0:2}"; return; fi
-  local c=$(( 10#$i * 100 + (10#$f + 5) / 10 ))
-  printf -v MONEY '$%d.%02d' $((c / 100)) $((c % 100))
+  i=${i#"${i%%[!0]*}"}; i=${i:-0}
+  cents=$(( (10#${f:0:3} + 5) / 10 ))
+  if [ "$cents" -eq 100 ]; then
+    # 整数进一：只递增最后一位非 9 数字，其后的 9 全部变成 0。
+    nines=${i##*[!9]}; i=${i%"$nines"}; digit=${i: -1}
+    i=${i%?}$((${digit:-0} + 1))${nines//9/0}; cents=0
+  fi
+  printf -v MONEY '$%s.%02d' "$i" "$cents"
 }
 
 # ── 响应式胶囊渲染（优先级分层）────────────────────────────────────────
@@ -1162,21 +1187,22 @@ fi
 
 # 费用（见头部「费用口径」）
 if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
-  money "$r_cost"; c=$MONEY; [ "${r_unpriced:-0}" -gt 0 ] 2>/dev/null && c="${c}+"
+  money "$r_cost"; c=$MONEY; [ -n "$c" ] && [ "${r_unpriced:-0}" -gt 0 ] 2>/dev/null && c="${c}+"
   item cost usd ACC "$c"
   item rate usd SEC "$p_rate"
   # 网关花费限额优先于 CC Switch 日限额（见下）。按日的网关限额与「今日」说的是同一件事，只留
   # 限额那一项；按周 / 按月（或周期未知）时今日金额照常显示，否则看不到今天花了多少
   if [ -n "$sp" ] && [ "$spper" = daily ]; then
     :
-  elif [ -z "$sp" ] && [ -n "$r_limit" ] && [ -n "$r_today" ]; then
-    money "$r_today"; t1=$MONEY; money "$r_limit"
-    pl "$dlv"; item day  day "$R" "${t1}/${MONEY}"
-    al "$dlv"; outtxt "$dout"; item dout day "$R" "$OT" "!"
-    risky "$dlv" && NODROP[day]=1
   elif [ -n "$r_today" ]; then
-    money "$r_today"
-    item today usd SEC "${MONEY}"
+    money "$r_today"; t1=$MONEY; money "$r_limit"
+    if [ -n "$t1" ] && [ -z "$sp" ] && [ -n "$MONEY" ]; then
+      pl "$dlv"; item day day "$R" "${t1}/${MONEY}"
+      al "$dlv"; outtxt "$dout"; item dout day "$R" "$OT" "!"
+      risky "$dlv" && NODROP[day]=1
+    else
+      item today usd SEC "$t1"
+    fi
   fi
 elif [ -n "$costraw" ]; then
   money "$costraw"
@@ -1221,8 +1247,12 @@ esac
 # 辅助尾段（同一胶囊；标签弱化色、值次值灰）。hit 用会话级累计（statusline-tokens.py），拿不到再回落 stdin
 case "$st_ind" in minor|maintenance) item claudem tail MUTED "claude ${st_ind}" "$st_ind" ;; esac
 if [ -n "$t_hit" ]; then
-  hit=$t_hit; hit0=$((10#${t_hit%.*})); _hf=${t_hit#*.}
-  [ "${_hf:0:1}" -ge 5 ] 2>/dev/null && hit0=$((hit0 + 1))
+  hit=$t_hit
+  if [[ $t_hit0 =~ ^([0-9]{1,2}|100)$ ]]; then hit0=$t_hit0
+  else  # 旧缓存只有一份百分比，沿用原来的紧凑写法。
+    hit0=$((10#${hit%.*})); _hf=${hit#*.}
+    [ "${_hf:0:1}" -ge 5 ] && hit0=$((hit0 + 1))
+  fi
 fi
 item cachet tail TER "${ct:+cache ${ct}}" "$ct"; LB[cachet]=cache
 item hit    tail TER "${hit:+hit ${hit}%}" "${hit0}%"; LB[hit]=hit
