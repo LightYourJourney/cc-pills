@@ -51,9 +51,16 @@ has_path_tok() {
 ef_word_match() {  # ef_word_match <命令> <目标文件> <脚本名> → 0 是同一个文件
   local s=$1 target=$2 name=$3 word="" ch q pre rest="" buf inq="" esc=0 i=0 n
   n=${#s}
+  local last_slash=$n
+  # 匹配到最后一个 /。bash 3.2 的 ${s%/*} 在很长的尾部上会逐字节试匹配。
+  if [ "$n" -gt 512 ] && [[ $s =~ ^(.*)/ ]]; then
+    last_slash=${#BASH_REMATCH[1]}
+  fi
   while :; do
     if [ -z "$rest" ]; then                      # 补下一窗；引号 / 反斜杠可跨窗
       [ "$i" -ge "$n" ] && break
+      # 剩余字符里没有 /，只有已经开始的绝对路径还可能命中。
+      if [ "$i" -gt "$last_slash" ] && [[ $word != /* ]]; then return 1; fi
       buf=${s:i:512}; i=$((i + 512)); rest=$buf
       if [ "$esc" = 1 ]; then                    # 上一窗末尾的反斜杠：转义的是这一窗的头一个字符
         esc=0
@@ -236,12 +243,11 @@ points_to() {  # points_to <command> <脚本名> <DEST> [no-c] → 0 明确指�
   # 用原始命令而不是 CLEAN：norm_path_cmd 会去掉紧贴 / 的引号，引号段就拼不回整词了。
   ef_word_match "$1" "$d/$2" "$2" && return 0
   # -c '…' 包一层：内层是另一条完整的命令，单双引号 / 无引号规则照常判；明确指向就算指向。
-  # 只展开一层——递归带第 4 个参数，内层再遇到 -c 不再展开。命令里没有「-」「c」「'」时
-  # dash_c_inner 不可能命中，先粗筛掉再扫。
+  # 内层命令必须含脚本名。脚本名只在单引号之前出现时，可以省下一遍切词。
   if [ -z "${4:-}" ]; then
     case "$1" in
       *-*c*\'*)
-        if dash_c_inner "$1"; then
+        if [[ ${1#*\'} == *"$2"* ]] && dash_c_inner "$1"; then
           points_to "$CCMD" "$2" "$3" no-c && return 0
         fi ;;
     esac

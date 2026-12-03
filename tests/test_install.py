@@ -324,6 +324,19 @@ class Install(unittest.TestCase):
                 capture_output=True, text=True, env=env, timeout=10)
             self.assertEqual(int(r.stdout), want, r.stderr)
 
+    def test_inode_match_can_finish_in_the_next_window(self):
+        dest = os.path.join(self.d, 'installed')
+        alternate = os.path.join(self.d, 'alias')
+        os.mkdir(dest)
+        os.symlink(dest, alternate)
+        script = 'statusline-command.sh'
+        with open(os.path.join(dest, script), 'w') as f:
+            f.write('#!/bin/sh\n')
+        # 最后一个 / 在窗口结尾，文件名和闭引号还在下一窗。
+        path_prefix = 'bash "' + alternate + '/'
+        cmd = ' ' * (512 - len(path_prefix)) + path_prefix + script + '" ' + 'x' * 800
+        self.assertEqual(self.points_to(cmd, dest), 0)
+
     def test_home_shortcuts_must_name_the_installed_file(self):
         """$HOME/.claude/ 与 ~/.claude/ 后面必须紧跟脚本名：子目录里的同名脚本、前缀黏住的
         文件名、复合命令里的另一个脚本跑的都不是安装副本（克隆在 ~/.claude/cc-pills 时会误判）。"""
