@@ -550,6 +550,13 @@ class Trackers(Base):
         out = self.fields(self.run_tok(tp, 'nan', 'cost=nan', 'th=50').stdout)
         self.assertEqual(out[IDX['rate']], '-', 'cost=nan 不得污染 rate 输出')
 
+    def test_subsecond_cost_spike_keeps_state_reusable(self):
+        st = {'trk': {}}
+        self.t.track(st, 'cost', 0.0, 1000)
+        self.t.track(st, 'cost', 1e308, 1000.25)
+        self.assertTrue(self.t.valid_state(st))
+        self.assertGreater(st['trk']['cost']['ew'], 0)
+
     def test_huge_cost_does_not_overflow_rate_to_inf(self):
         """cost 接近 DBL_MAX 时 r 本身有限，但 ×3600 换成 $/h 会溢出成 inf，fmt_usd 就输出
         「$inf/h」。折算后不有限按「没有速率」处理（与 r 不有限时一致）。
@@ -731,7 +738,7 @@ class Relay(Base):
         self.run_tok(tp, 'r1', f'relay={db}', 'cost=99')
         self.assertEqual(self.state('r1')['trk']['cost']['lv'], 20)
         self.make_db(now)
-        with sqlite3.connect(db) as conn:
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("insert into proxy_request_logs values('session:new', 'r1', 'p', 'codex', "
                          "'session_log', 200, ?, 1000, 100, 0, 0, '9')", (now,))
         for _ in range(2):
@@ -921,7 +928,7 @@ class Relay(Base):
     def test_failed_reconciliation_does_not_advance_ledger_state(self):
         now = int(time.time())
         db = self.make_db(now)
-        with sqlite3.connect(db) as conn:
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("insert into proxy_request_logs values('session:settled', 'r1', '_session', "
                          "'claude', 'session_log', 200, ?, 1000, 100, 0, 0, '0.0075')", (now - 120,))
             conn.execute("update proxy_request_logs set total_cost_usd = '1e999' where request_id = 'session:old'")
@@ -933,7 +940,7 @@ class Relay(Base):
         unl = self.state('r1')['unl']
         self.assertEqual(set(unl), {'settled', 'direct'})
 
-        with sqlite3.connect(db) as conn:
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("delete from proxy_request_logs where request_id = 'session:settled'")
             conn.execute("update proxy_request_logs set total_cost_usd = '30' where request_id = 'session:old'")
         out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
@@ -942,7 +949,7 @@ class Relay(Base):
     def test_failed_late_query_does_not_mark_tail_as_direct(self):
         now = int(time.time())
         db = self.make_db(now)
-        with sqlite3.connect(db) as conn:
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("update proxy_request_logs set total_cost_usd = '1e999'")
         tp = self.write('direct.jsonl', [line('d', 4, 8, 'end_turn', ts=iso_utc(now - 1800))])
         self.run_tok(tp, 'r1', f'relay={db}')
@@ -968,6 +975,41 @@ class Relay(Base):
         self.assertNotIn('inf', ' '.join(out), '费用字段里出现了 inf')
         self.assertEqual(out[IDX['rcost']], '-', '会话费用非有限时仍输出了 inf / 被当成 0')
         self.assertEqual(out[IDX['rtoday']], '-', '今日费用非有限时仍输出了 inf / 被当成 0')
+
+    def test_indeterminate_ledger_sum_does_not_report_zero(self):
+        now = int(time.time())
+        db = self.make_db(now)
+        tp = self.write('indeterminate.jsonl', [line('m', 1000, 100, 'end_turn', ts=iso_utc(now))])
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            for cost in ('1e999', '-1e999'):
+                conn.execute("insert into proxy_request_logs values(?, 'r1', 'p', 'claude', 'proxy', "
+                             "200, ?, 1, 1, 0, 0, ?)", (cost, now, cost))
+        out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
+        self.assertEqual(out[IDX['rcost']], '-')
+        self.assertEqual(out[IDX['rtoday']], '-')
+        self.assertEqual(out[IDX['msgs']], '1')
+
+    def test_proxy_matching_honours_timestamp_offset(self):
+        now = int(time.time())
+        db = self.make_db(now)
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("insert into proxy_request_logs values('proxy', 'r1', 'p', 'claude', 'proxy', "
+                         "200, ?, 1000, 100, 0, 0, '1')", (now,))
+        # 与代理记录同一时刻，transcript 以 UTC+8 写出。
+        stamp = time.strftime('%Y-%m-%dT%H:%M:%S.123456789+08:00', time.gmtime(now + 8 * 3600))
+        tp = self.write('offset.jsonl', [line('m', 1000, 100, 'end_turn', ts=stamp)])
+        out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
+        self.assertEqual(float(out[IDX['rcost']]), 31)
+        state = self.state('r1')
+        self.assertEqual(state['unl'], {})
+        # 升级前已落盘的游标不会再读这一行，错误时区的尾部必须重建。
+        del state['ledger_v']
+        state['unl']['m'] = ['claude-opus-5-5', 1000, 100, 0, 0, 0, now + 8 * 3600, 1]
+        with open(os.path.join(self.d, 'claude-statusline-r1.json'), 'w') as f:
+            json.dump(state, f)
+        out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
+        self.assertEqual(float(out[IDX['rcost']]), 31)
+        self.assertEqual(self.state('r1')['unl'], {})
 
     def test_overflowing_session_sum_is_not_treated_as_zero(self):
         """账本 SUM 溢出（两条 1.5e308 相加）时 SQLite 返回 (inf,)：不能经 _finite 当成 0，

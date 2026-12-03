@@ -97,6 +97,7 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
 """
 import calendar
 from collections import OrderedDict
+from datetime import datetime
 import glob
 import json
 import math
@@ -210,10 +211,20 @@ def utf8_ok(s):
 
 
 def parse_ts(s):
-    """transcript 时间戳是 UTC ISO8601（…Z）。"""
+    """ISO 8601 时间戳归一到 UTC 秒。旧 transcript 缺时区时沿用 UTC。"""
+    if not isinstance(s, str) or len(s) < 19:
+        return None
     try:
-        return calendar.timegm(time.strptime(s[:19], '%Y-%m-%dT%H:%M:%S'))
-    except Exception:
+        wall, zone = s[:19], s[19:]
+        # 账本精确到秒。先略去小数，使 3.9 也能读取任意精度的 ISO 小数秒。
+        if zone.startswith(('.', ',')):
+            zone = zone[1:].lstrip('0123456789')
+        if zone in ('', 'Z'):
+            stamp = datetime.fromisoformat(wall)
+        else:
+            stamp = datetime.strptime(wall + zone, '%Y-%m-%dT%H:%M:%S%z')
+        return calendar.timegm(stamp.utctimetuple())
+    except (ValueError, OverflowError):
         return None
 
 
@@ -268,8 +279,9 @@ def scan_chunk(path, fs, st, pend, main, track_unl):
                 cc = u.get('cache_creation')
                 cw1 = nonneg(cc.get('ephemeral_1h_input_tokens')) if isinstance(cc, dict) else 0
                 model = msg.get('model')
+                stamp = parse_ts(obj.get('timestamp'))
                 row = [model if isinstance(model, str) and utf8_ok(model) else '', vals[0], vals[1], vals[3], vals[2],
-                       cw1, parse_ts(obj.get('timestamp') or '') or time.time(), 0]
+                       cw1, time.time() if stamp is None else stamp, 0]
         except Exception:
             continue
         # 消息数：同一个 message.id 的行在 transcript 里连续出现（本机实测非连续复现 0 次），
@@ -496,6 +508,9 @@ def provider_probe(db):
 def _ledger_sum(v):
     """账本求和结果：非有限（SUM 溢出 / 库里存了 inf）按读库失败处理，抛错让上层隐藏账本字段。
     折成 0 会让会话 / 今日费用静默变成 $0.00。"""
+    # SQLite TOTAL 对空集返回 0.0，正负无穷相遇时则返回 NULL。
+    if v is None:
+        raise ValueError('indeterminate ledger sum')
     f = float(v)
     if not math.isfinite(f):
         raise ValueError('nonfinite ledger sum')
@@ -506,7 +521,7 @@ def provider_today(conn, pid, midnight, day):
     """当前供应商今日可归属费用 = 明细行 + 当日 rollup（与上游 check_provider_limits 同口径）。
     明细按 provider_id 精确过滤；provider_id='_session' 的会话日志不可归属，天然不在内。"""
     detail = conn.execute(
-        "SELECT COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0) FROM proxy_request_logs "
+        "SELECT TOTAL(CAST(total_cost_usd AS REAL)) FROM proxy_request_logs "
         "WHERE provider_id = ? AND app_type = 'claude' AND created_at >= ?",
         (pid, int(midnight))).fetchone()[0]
     return _ledger_sum(_ledger_sum(detail) + daily_rollup(conn, day, pid))
@@ -514,7 +529,7 @@ def provider_today(conn, pid, midnight, day):
 
 def daily_rollup(conn, day, pid=None):
     """读取当天汇总。旧库确实没有表时返回 0，其它查询失败由调用方处理。"""
-    query = ("SELECT COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0) FROM usage_daily_rollups "
+    query = ("SELECT TOTAL(CAST(total_cost_usd AS REAL)) FROM usage_daily_rollups "
              "WHERE app_type = 'claude' AND date = ?")
     params = (day,)
     if pid is not None:
@@ -569,7 +584,7 @@ def relay_ledger(db, sid, st, now, midnight):
                 direct[U_DIRECT] = 1
                 unl[mid] = direct
         cost, unpriced = conn.execute(
-            'SELECT COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0), '          # CC Switch 以 TEXT 存 Decimal
+            'SELECT TOTAL(CAST(total_cost_usd AS REAL)), '          # CC Switch 以 TEXT 存 Decimal
             'COALESCE(SUM(COALESCE(CAST(total_cost_usd AS REAL), 0) = 0 AND input_tokens + output_tokens > 0), 0) '
             "FROM proxy_request_logs WHERE session_id = ? AND app_type = 'claude'", (sid,)).fetchone()
         cost = _ledger_sum(cost)
@@ -595,7 +610,7 @@ def relay_ledger(db, sid, st, now, midnight):
         except (sqlite3.OperationalError, ValueError):   # 无法可靠归属时隐藏限额
             pid, lim, cur = None, None, None
         today_all = conn.execute(
-            "SELECT COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0) FROM proxy_request_logs "
+            "SELECT TOTAL(CAST(total_cost_usd AS REAL)) FROM proxy_request_logs "
             "WHERE created_at >= ? AND app_type = 'claude'", (int(midnight),)).fetchone()[0]
         try:
             today_global = _ledger_sum(_ledger_sum(today_all) + daily_rollup(conn, day) + tail_today)
@@ -635,8 +650,9 @@ def track(st, key, value, now, epoch=None):
         return
     if now > t['lt']:
         dt = now - t['lt']
-        a = 1 - math.exp(-dt * math.log(2) / hl)
-        t['ew'] += a * ((value - t['lv']) / dt - t['ew'])
+        a = -math.expm1(-dt * math.log(2) / hl)
+        # 先算单位时间权重：亚秒内的大额增量先除以 dt 会溢出，污染落盘的 EWMA。
+        t['ew'] = (1 - a) * t['ew'] + (a / dt) * (value - t['lv'])
         t['lt'], t['lv'] = now, value
 
 
@@ -646,7 +662,7 @@ def rate(st, key, now):
     hl, warm = TRACK[key]
     if t is None or now < t['t0'] or t['lt'] < t['t0'] or now - t['t0'] < warm:
         return None
-    w = 1 - math.exp(-(t['lt'] - t['t0']) * math.log(2) / hl)
+    w = -math.expm1(-(t['lt'] - t['t0']) * math.log(2) / hl)
     if w <= 0:
         return None
     r = t['ew'] / w
@@ -803,7 +819,8 @@ def main():
         pass
     file_sizes = {p: os.path.getsize(p) for p in transcript_files(path)}
     # 路径移走但旧文件仍在，或首次接入账本时，旧游标不再代表这次要统计的文件与尾部。
-    if not st['files'].keys() <= file_sizes.keys() or (db and db != st.get('ledger_db')):
+    rebuild_ledger = db and (db != st.get('ledger_db') or st.get('ledger_v') != 1)
+    if not st['files'].keys() <= file_sizes.keys() or rebuild_ledger:
         st = dict(EMPTY)
     for p, size in file_sizes.items():         # 约束 6：变短或原地改写 → 整体重扫
         fs = st['files'].get(p)
@@ -811,6 +828,8 @@ def main():
             st = dict(EMPTY)
             break
     st['ledger_db'] = db
+    if db:
+        st['ledger_v'] = 1  # 旧断点可能按错误时区移除消息，首次升级重建账本尾部
     st['files'] = {k: dict(v) for k, v in st['files'].items()}
     st['trk'] = dict(st['trk'])
     st['unl'] = dict(st['unl'])
