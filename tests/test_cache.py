@@ -409,6 +409,21 @@ class ContentSafety(CacheBase):
             sb.write_tok('precise', hit='97.5', hit0='97')
             self.assertIn('97%', strip(sb.render(d, cols=40)))
 
+    def test_process_hit_has_a_source_and_rounds_decimal_ties(self):
+        with Sandbox() as sb:
+            for ratio, wide, narrow in ((0.5005, '50.1', 50), (0.145, '14.5', 15),
+                                        (0.5004999999999998, '50.0', 50), (0.14499999999999996, '14.5', 14),
+                                        (1e-8, '0.0', 0), (1, '100.0', 100)):
+                d = sb.stdin(prompt_cache={'hit_ratio': ratio})
+                self.assertIn(f'进程 hit {wide}%', strip(sb.render(d, 240)), ratio)
+                self.assertIn(f'进程{narrow}%', strip(sb.render(d, 40)), ratio)
+            sb.write_tok('t1', hit='87.3', hit0='12')
+            self.assertIn('hit 87.3%', strip(sb.render(d, 240)))
+            compact = strip(sb.render(d, 40))
+            self.assertIn('87%', compact)
+            self.assertNotIn('进程', compact)
+            self.assertNotIn('12%', compact)
+
     def test_subscription_mode_hides_relay_rate(self):
         """模式刚切换时缓存里还留着中转站口径的 rcost + rate：订阅模式下 $/h 与中转站金额
         都必须隐藏，否则会显示不属于当前模式的 $1.8/h。"""

@@ -58,8 +58,8 @@
      24h 连续外推一整周会系统性高估（实测：开窗 6.9h 用 30% 即被判「16 小时后用完」）。
 
   6. 会话级缓存命中率 = cache 读 ÷（input + cache 读 + cache 写），由 1 的累计量算出。
-     不用 stdin 的 prompt_cache.hit_ratio：那是每个 Claude Code 进程各自的统计，
-     /restart 或 resume 后从零开始，读数不代表会话。
+     有输入或缓存写入的消息缺少有效缓存读取量时，整场会话的累计比例未知。主栏回退到
+     stdin 的 prompt_cache.hit_ratio 并标「进程」；两者皆未知时隐藏。
 
 输出：首行 TOK=<fmt>，其后每行「键=值」，键见 FIELDS；拿不到的指标整行不写（不用占位符）。
 bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一行；首行与它的 TOK_V 不符（别的
@@ -120,7 +120,7 @@ PEND_KEEP = 4096              # 去重 pending 映射的 FIFO 上限（见约束
 TOK_MAX = 2 ** 53
 SUM_MAX = 2 ** 100
 FP_BYTES = 64                 # 尾部指纹字节数（约束 6）
-STATE_V = 9                   # 状态结构版本；不一致即重扫（v9：每文件消息数 last_id/msgs；v8：多文件、指纹、未入账集合）
+STATE_V = 10                  # v10 区分缓存读取量缺失与显式零，升级后在后台重扫
 PROXY_DEDUP_WINDOW = 600      # 与 CC Switch SESSION_PROXY_DEDUP_WINDOW_SECONDS 一致
 PROXY_SETTLE = 900            # 消息发出超过此秒数仍匹配不到代理行，不再反复查
 
@@ -140,8 +140,8 @@ TMP = os.environ.get('CLAUDE_SL_TMP') or os.path.join(
 RESET_DROP = 0.5              # 追踪值回落超过一半才视为重置；小幅回落（重启后费用重算）只更新基准
 
 EMPTY = {'v': STATE_V, 'files': {}, 'in': 0, 'out': 0, 'cw': 0, 'cr': 0,
-         'comp': 0, 'pend': [], 'trk': {}, 'unl': {}}
-KEYS = ('in', 'out', 'cw', 'cr')
+         'unknown_reads': 0, 'comp': 0, 'pend': [], 'trk': {}, 'unl': {}}
+KEYS = ('in', 'out', 'cw', 'cr', 'unknown_reads')
 # st['unl'][message.id] 的列（状态文件里按位置存，改顺序要升 STATE_V）
 U_MODEL, U_IN, U_OUT, U_CR, U_CW, U_CW1, U_TS, U_DIRECT = range(8)
 # 状态文件的临时名：落在 .claude-sl-* 下，被杀进程的遗留由主栏每日清理收走
@@ -203,10 +203,10 @@ def tail_fp(path, off):
         return zlib.crc32(f.read(min(FP_BYTES, off)))
 
 
-def nonneg(v):
+def nonneg(v, default=0):
     """transcript 里的 token 数：非负整数且小于 TOK_MAX 原样，其余（字符串、浮点、负数、
-    超界整数、缺失）按 0。"""
-    return v if type(v) is int and 0 <= v < TOK_MAX else 0
+    超界整数、缺失）返回 default。"""
+    return v if type(v) is int and 0 <= v < TOK_MAX else default
 
 
 def utf8_ok(s):
@@ -278,8 +278,11 @@ def scan_chunk(path, fs, st, pend, main, track_unl):
         # 守卫之外的意外（将来加字段漏了守卫）只丢这一行，不会留下改了一半的状态
         try:
             u = msg['usage']
-            vals = (nonneg(u.get('input_tokens')), nonneg(u.get('output_tokens')),
-                    nonneg(u.get('cache_creation_input_tokens')), nonneg(u.get('cache_read_input_tokens')))
+            inp = nonneg(u.get('input_tokens'))
+            cw = nonneg(u.get('cache_creation_input_tokens'))
+            cr = nonneg(u.get('cache_read_input_tokens'), None)
+            unknown_read = cr is None and (inp > 0 or cw > 0)
+            vals = (inp, nonneg(u.get('output_tokens')), cw, cr or 0, int(unknown_read))
             stop = msg.get('stop_reason') is not None
             mid = msg.get('id')
             mid = mid if isinstance(mid, str) and utf8_ok(mid) else None
@@ -300,7 +303,9 @@ def scan_chunk(path, fs, st, pend, main, track_unl):
             fs['msgs'] = fs.get('msgs', 0) + 1
         if mid and mid in pend:                # 约束 4：stop_reason 优先，其次 output 最大
             old, ostop = pend[mid]
-            if not ((stop and not ostop) or (stop == ostop and vals[1] > old[1])):
+            # 同一优先级、其它用量相同时，允许后续块补全此前缺失的读取量（含显式零）。
+            fills_read = old[4] and cr is not None and vals[:3] == tuple(old[:3])
+            if not ((stop and not ostop) or (stop == ostop and (vals[1] > old[1] or fills_read))):
                 continue
             for k, nv, ov in zip(KEYS, vals, old):
                 st[k] += nv - ov
@@ -764,11 +769,11 @@ def valid_state(d):
     pend = d.get('pend', [])
     if not isinstance(pend, list):
         return False
-    for e in pend:                             # [message.id, [四列用量, stop_reason]]
+    for e in pend:                             # [message.id, [四列用量和读取量缺失标记, stop_reason]]
         if not (isinstance(e, list) and len(e) == 2 and isinstance(e[0], str)
                 and isinstance(e[1], list) and len(e[1]) == 2
                 and isinstance(e[1][0], list) and len(e[1][0]) == len(KEYS)
-                and all(nn_int(x) and x < TOK_MAX for x in e[1][0])):
+                and all(nn_int(x) and x < TOK_MAX for x in e[1][0]) and e[1][0][4] <= 1):
             return False
     trk = d.get('trk', {})
     if not isinstance(trk, dict):
@@ -944,7 +949,7 @@ def main():
     else:
         d['rcost'] = d['runpriced'] = d['rtoday'] = d['rlimit'] = '-'
     tin = st['in'] + st['cw'] + st['cr']
-    if tin:
+    if tin and not st['unknown_reads']:
         # 完整与紧凑写法各自从 token 整数比计算，避免先到一位小数再到整数的二次进位。
         tenths = (st['cr'] * 1000 + tin // 2) // tin
         d['hit'] = f'{tenths // 10}.{tenths % 10}'

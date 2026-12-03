@@ -130,6 +130,7 @@ class Freshness(unittest.TestCase):
             o = strip(sb.render(sb.stdin('rt', q5=20)))
             self.assertIn('↑10 ↓1', o)
             self.assertIn('m1', o)
+            self.assertIn('hit 0.0%', o)
 
     def test_cache_written_in_another_format_is_ignored(self):
         """升级后磁盘上还留着旧格式的缓存：按没有处理，等下一轮刷新重写，不能错位显示。"""
@@ -138,13 +139,15 @@ class Freshness(unittest.TestCase):
             for body in ('118M\t736k\t$4.9/h\t1\tok\t-\tok\t-\t-\t-\t-\t-\t-\t-\t98.2\t-\t-\t517\n',
                          'TOK=999\nin=118M\nout=736k\nrate=$4.9/h\nmsgs=517\n',
                          'in=118M\nout=736k\nmsgs=517\n',
-                         'in=118M\nout=736k\nmsgs=517\nTOK=1\n'):       # 版本行必须是首行
+                         'TOK=1\nin=118M\nmsgs=517\nhit=0.0\n',
+                         f"in=118M\nout=736k\nmsgs=517\nTOK={RENDERER_FACTS['tok_v']}\n"):  # 版本行必须是首行
                 with open(f, 'w') as fh:
                     fh.write(body)
-                o = strip(sb.render(sb.stdin('old', q5=20)))
-                for item in ('118M', '$4.9/h', 'm517'):
+                o = strip(sb.render(sb.stdin('old', q5=20, prompt_cache={'hit_ratio': 0.5})))
+                for item in ('118M', '$4.9/h', 'm517', 'hit 0.0%'):
                     self.assertNotIn(item, o, f'读了别的格式的缓存：{body[:12]!r}')
                 self.assertIn('5h 20%', o)
+                self.assertIn('进程 hit 50.0%', o)
 
     def test_refresh_backfills_ts_from_cache_mtime(self):
         """升级迁移来的旧缓存没有 .ts：刷新要按缓存 mtime 补一个，否则会永久按新鲜展示。"""

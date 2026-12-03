@@ -306,6 +306,8 @@ five system-bash-3.2 cases only run on macOS (evidence in [docs/DECISIONS.md](do
 
 ## Accuracy caveats
 
+The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If the denominator is zero or a contributing message lacks a valid cache-read count, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available.
+
 Token counts, costs, `$/h`, hit rates and quota pacing are **client-side estimates**, not
 billing records. When a field is missing the item is hidden rather than guessed. On a relay,
 the ledger comes from CC Switch's database (≈30-day retention) and is reconciled with its

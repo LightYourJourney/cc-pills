@@ -134,10 +134,10 @@ class Counting(Base):
                                      line('m3', 5, 5, 'end_turn', ts='boom')])
         orig_nn, orig_ts = self.t.nonneg, self.t.parse_ts
 
-        def nn(v):
+        def nn(v, default=0):
             if v == 7777:
                 raise ValueError(v)
-            return orig_nn(v)
+            return orig_nn(v, default)
 
         def pts(s):
             if s == 'boom':
@@ -308,7 +308,7 @@ class Counting(Base):
         self.assertTrue(self.t.valid_state(base), '前提：空白状态是合法的')
         huge = 10 ** 400
         patches = [('累计量', {'in': huge}),
-                   ('pend', {'pend': [['m', [[huge, 0, 0, 0], True]]]}),
+                   ('pend', {'pend': [['m', [[huge, 0, 0, 0, 0], True]]]}),
                    ('unl', {'unl': {'m': ['claude-opus-5-5', huge, 0, 0, 0, 0, 0.0, 0]}})]
         for why, patch in patches:
             st = json.loads(json.dumps(base))
@@ -689,6 +689,34 @@ class Format(Base):
         """「1000k」「1000M」都该进位到下一档：三位数 M 不留小数时，999.5M 会被格式化成 1000M。"""
         for n in (999_499, 999_500, 99_950_000, 999_449_999, 999_450_000, 999_499_999, 999_500_000):
             self.assertNotRegex(self.t.fmt(n), r'^1000', n)
+
+    def test_missing_read_counter_is_unknown_until_message_is_completed(self):
+        good = json.loads(line('a', 100, 1, 'end_turn'))
+        good['message']['usage']['cache_read_input_tokens'] = 900
+        good['message']['usage']['cache_creation_input_tokens'] = 100
+        tp = self.write('hit.jsonl', [json.dumps(good)])
+        missing = json.loads(line('b', 100, 1, 'end_turn'))
+        del missing['message']['usage']['cache_read_input_tokens']
+        child = self.write('hit/subagents/agent.jsonl', [json.dumps(missing)])
+
+        def read_hit():
+            out = self.fields(self.run_tok(tp, 'hit').stdout)
+            self.assertEqual(out[IDX['msgs']], '2')
+            return out[IDX['hit']], out[IDX['hit0']]
+
+        self.assertEqual(read_hit(), ('-', '-'))
+        self.assertEqual(read_hit(), ('-', '-'))  # 断点续读
+        missing['message']['usage']['cache_read_input_tokens'] = 0
+        with open(child, 'a') as f:
+            f.write(json.dumps(missing) + '\n')
+        self.assertEqual(read_hit(), ('75.0', '75'))  # 900 / (100 + 100 + 100 + 900)
+
+    def test_zero_read_counter_and_empty_denominator(self):
+        tp = self.write('empty.jsonl', [line('m', 0, 8, 'end_turn')])
+        self.assertEqual(self.fields(self.run_tok(tp, 'h').stdout)[IDX['hit']], '-')
+        with open(tp, 'a') as f:
+            f.write(line('n', 50, 1, 'end_turn') + '\n')
+        self.assertEqual(self.fields(self.run_tok(tp, 'h').stdout)[IDX['hit']], '0.0')
 
     def test_hit_precision_comes_from_original_counts(self):
         row = json.loads(line('hit', 31, 0, 'end_turn'))

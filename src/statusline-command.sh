@@ -190,7 +190,7 @@ PALETTE_V=5              # 色板缓存格式版本：theme.py 新增 / 改名�
                          # v5：新增 X_*（256 色复核后的备用色号）
 JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
-TOK_V=1                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
+TOK_V=2                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
 TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
@@ -664,6 +664,14 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
   def num: if type == "number" then . else null end;
   def nn: if type == "number" and . >= 0 then . else null end;
   def usd: if nn == null or (isfinite | not) then "-" elif . == 0 then "0" else tostring end;
+  # 0..1 的十进制比例：前四位小数足以分别舍入到 0.1% 与 1%。
+  # 直接做浮点乘法会使 0.5005 * 1000 略低于半数，从而错误舍去。
+  def hit_percentages:
+    if nn == null or . > 1 then ["-", "-"]
+    else (if . == 1 then 10000 elif . < 0.0001 then 0
+          else ((tostring | split(".")[1]) + "0000")[:4] | tonumber end) as $bp
+    | (($bp + 5) / 10 | floor) as $tenths
+    | ["\($tenths / 10 | floor).\($tenths % 10)", (($bp + 50) / 100 | floor | tostring)] end;
   def obj: if type == "object" then . else {} end;          # 约束 18：类型不符当作缺失
   # 目录字段含控制字符（\t \n 等 \p{Cc}）时按缺失处理，回落到进程 cwd：下面 map 里的
   # gsub("[\t\n]"; " ") 会把 "my\tproj" 改写成 "my proj"，拿改写后的路径去 cd 会进同名
@@ -697,7 +705,6 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
   (if ($cw.used_percentage | num) != null then ($cw.used_percentage | clamp | round)
    elif ($cw.remaining_percentage | num) != null then (100 - $cw.remaining_percentage | clamp | round)
    else null end) as $ctx |
-  ($p.hit_ratio | if nn != null and . <= 1 then . + 0 else null end) as $ratio |
   [ ((($in.workspace | obj).current_dir // $in.cwd // "-") | dirfield),
     (($in.model | obj).display_name // "-"),
     (($in.effort | obj).level // "-"),
@@ -717,8 +724,7 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
      # [ -ge ] 超出 64 位范围直接报错，整条 cache 项连同 stderr 一起坏掉
      else "\([($p.expires_at - $now | floor), 31536000] | min) \(if $p.ttl == "1h" then 3600 else 300 end)" end),
     (if ($p.recache_tokens_if_cold | nn) == null then "-" else ($p.recache_tokens_if_cold | hfmt) end),
-    (if $ratio == null then "-" else ($ratio * 1000 | round) as $t | "\($t / 10 | floor).\($t % 10)" end),
-    (if $ratio == null then "-" else ($ratio * 100 | round | tostring) end),
+    ($p.hit_ratio | hit_percentages | .[]),
     # transcript 路径要原样交给后台。先编码再经过下方的制表符协议，保留换行与反斜杠。
     (($in.transcript_path | strings | select(index("\u0000") == null) | @uri) // "-"),
     ($in.session_id // "-"),
@@ -1256,16 +1262,20 @@ esac
 
 # 辅助尾段（同一胶囊；标签弱化色、值次值灰）。hit 用会话级累计（statusline-tokens.py），拿不到再回落 stdin
 case "$st_ind" in minor|maintenance) item claudem tail MUTED "claude ${st_ind}" "$st_ind" ;; esac
+hit_label=hit; hit_prefix=""
 if [ -n "$t_hit" ]; then
   hit=$t_hit
-  if [[ $t_hit0 =~ ^([0-9]{1,2}|100)$ ]]; then hit0=$t_hit0
-  else  # 旧缓存只有一份百分比，沿用原来的紧凑写法。
-    hit0=$((10#${hit%.*})); _hf=${hit#*.}
-    [ "${_hf:0:1}" -ge 5 ] && hit0=$((hit0 + 1))
+  hit0=$((10#${hit%.*})); _hf=${hit#*.}
+  if [[ $_hf == [5-9]* ]]; then
+    # 宽屏恰为 N.5 时，原始比例的整数舍入才可能是 N 或 N+1。
+    # 旧缓存缺少 hit0 或两字段矛盾时，按宽屏值取整。
+    [[ $_hf =~ ^50*$ && $t_hit0 == "$hit0" ]] || hit0=$((hit0 + 1))
   fi
+elif [ -n "$hit" ]; then
+  hit_label="进程 hit"; hit_prefix=进程
 fi
 item cachet tail TER "${ct:+cache ${ct}}" "$ct"; LB[cachet]=cache
-item hit    tail TER "${hit:+hit ${hit}%}" "${hit0}%"; LB[hit]=hit
+item hit    tail TER "${hit:+${hit_label} ${hit}%}" "${hit_prefix}${hit0}%"; LB[hit]=$hit_label
 item io     tail TER "${t_in:+↑${t_in}${t_out:+ ↓${t_out}}}" "${t_in:+↑${t_in}}"
 item api    tail TER "${apidur:+api ${apidur}}" "$apidur"; LB[api]=api
 item msgs   tail TER "${msgs:+m${msgs}}"
