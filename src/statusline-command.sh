@@ -362,7 +362,7 @@ relay_env() {
 # CDEPTH 是色深（2 真彩 / 5 256 色 / 0 无色）。同步路径与 --facts 共用这一份判定。
 load_palette() {
   local k v n
-  NC=1; cache_theme=""
+  NC=1; cache_theme=""; P_CTX=""
   if [ "$SLT_OK" = 1 ] && cache_ok "$THEME_CACHE"; then
     while IFS='=' read -r k v || [ -n "$k" ]; do
       case "$k" in
@@ -388,6 +388,14 @@ load_palette() {
     truecolor|24bit) CDEPTH=2 ;;
     *) case "${TERM:-}" in *256color*) CDEPTH=5 ;; *) CDEPTH=0; NC=1 ;; esac ;;
   esac
+}
+
+# 后台复用渲染器的可用性判定：首行匹配但 P_CTX 损坏的缓存也需要重算。
+palette_current() {
+  local header
+  cache_ok "$THEME_CACHE" && IFS= read -r header < "$THEME_CACHE" && [ "$header" = "$THEME_WANT" ] || return 1
+  load_palette
+  [ "$PAL_OK" = 1 ]
 }
 
 # ── 自述模式（--facts）──────────────────────────────────────────────────
@@ -512,7 +520,6 @@ if [ "${1:-}" = "--refresh" ]; then
   fi
 
   # 色板：缺失 / THEME、PILL_CHROMA 或 PILL_STYLE 改过 / 超过 THEME_TTL 时重算
-  tline=""; cache_ok "$THEME_CACHE" && read -r tline < "$THEME_CACHE"
   tm=$(mtime "$THEME_CACHE"); not_future "$tm" tm; tage=$(( now - tm ))
   failf="${THEME_CACHE}.fail"; ft=0; fw=""
   cache_ok "$failf" && IFS=$'\t' read -r ft fw < "$failf"
@@ -520,16 +527,11 @@ if [ "${1:-}" = "--refresh" ]; then
   not_future "$ft" ft
   # 退避期间用户改了主题/风格配置（THEME_WANT 变化）则跳过旧配置的退避，立即重算
   [ -n "$fw" ] && [ "$fw" != "$THEME_WANT" ] && ft=0
-  # 首行不符（含格式版本）立即重算，不等 THEME_TTL；失败后 THEME_TTL 内不再重跑。成功 = python
-  # 正常退出且写出的首行相符——只看首行的话，「首行相符、只是过期」的旧色板失败了也算成功，
-  # 退避标记被删掉，之后每轮刷新都重跑一次 python
-  if { [ "$tline" != "$THEME_WANT" ] || [ "$tage" -ge "$THEME_TTL" ]; } && [ $((now - ft)) -ge "$THEME_TTL" ]; then
-    pal_ok=0
-    if python3 "${HERE}/statusline-theme.py" "$THEME" "$THEME_CACHE" "$PILL_CHROMA" "$PILL_STYLE" "$PALETTE_V" >/dev/null 2>&1; then
-      tline=""; cache_ok "$THEME_CACHE" && read -r tline < "$THEME_CACHE"
-      [ "$tline" = "$THEME_WANT" ] && pal_ok=1
-    fi
-    if [ "$pal_ok" = 1 ]; then rm -f "$failf" 2>/dev/null
+  # 先检查退避。助手退出后再确认实际写出的色板可以用于当前配置。
+  if [ $((now - ft)) -ge "$THEME_TTL" ] && { [ "$tage" -ge "$THEME_TTL" ] || ! palette_current; }; then
+    if python3 "${HERE}/statusline-theme.py" "$THEME" "$THEME_CACHE" "$PILL_CHROMA" "$PILL_STYLE" "$PALETTE_V" >/dev/null 2>&1 &&
+       palette_current; then
+      rm -f "$failf" 2>/dev/null
     else put "$failf" theme-fail "$now"$'\t'"$THEME_WANT"   # 失败退避：同配置 THEME_TTL 内不再每轮重跑
     fi
   fi
@@ -630,12 +632,13 @@ if [ "${1:-}" = "--refresh" ]; then
       for f in "$SLT"/claude-statusline-*.json; do
         [ -f "$f" ] && [ ! -L "$f" ] && [ -O "$f" ] || continue
         m=$(mtime "$f"); [ -n "$m" ] && [ "$m" -lt "$cutoff" ] || continue
-        paths=$(jq -r '.files | keys[]?' "$f" 2>/dev/null) || continue
-        keep=0
-        while IFS= read -r p; do
-          [ -n "$p" ] && [ -e "$p" ] && { keep=1; break; }
-        done <<< "$paths"
-        [ "$keep" = 0 ] && rm -f "$f"
+        # NUL 分隔可保留文件名里的换行；只有读到完整列表的结束标记才允许删除。
+        while IFS= read -r -d '' p; do
+          if [ -z "$p" ]; then rm -f "$f"; break; fi
+          [ -e "$p" ] && break
+        done < <(jq -sj 'select(length == 1) | .[0].files | objects | keys_unsorted |
+          select(all(.[]; length > 0 and index("\u0000") == null)) |
+          (.[] + "\u0000"), "\u0000"' "$f" 2>/dev/null)
       done
     fi
   fi
@@ -714,7 +717,8 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
     (if ($p.hit_ratio | nn) == null then "-"
      else ($p.hit_ratio * 1000 | round) as $h | "\($h / 10 | floor).\($h % 10)" end),
     (if ($p.hit_ratio | nn) == null then "-" else ($p.hit_ratio * 100 | round | tostring) end),
-    ($in.transcript_path // "-"),
+    # transcript 路径要原样交给后台。先编码再经过下方的制表符协议，保留换行与反斜杠。
+    (($in.transcript_path | strings | select(index("\u0000") == null) | @uri) // "-"),
     ($in.session_id // "-"),
     # 网关花费限额 rate_limits.spend_limit（官方 schema：已用可超过 100；resets_at 已过则不出现）
     (if ($sl.used_percentage | num) == null then "-" else ($sl.used_percentage | if . < 0 then 0 elif . > 999 then 999 else . + 0 end | pct | tostring) end),
@@ -732,6 +736,8 @@ F_STDIN="dir model eff ctx ctxlv ctxin q5 q5r q5arg q7 q7r q7arg costraw apidur 
   sp sparg spper spusd splim"
 # shellcheck disable=SC2229  # 有意展开成变量名单
 IFS=$'\t' read -r $F_STDIN <<< "$fields"
+# @uri 已将原文中的百分号和反斜杠编码；%b 只会解释由编码生成的 \xHH。
+[[ $tp == *%* ]] && printf -v tp '%b' "${tp//%/\\x}"
 for v in $F_STDIN; do
   [ "${!v}" = "-" ] && printf -v "$v" '%s' ''    # 4.2 的空格式 printf -v 不清空变量
 done
@@ -747,11 +753,19 @@ load_palette
 c6() { if [ "$1" -lt 48 ]; then C6=0; elif [ "$1" -lt 115 ]; then C6=1; else C6=$(( ($1 - 35) / 40 )); fi
        [ "$C6" -gt 5 ] && C6=5; L6=$(( C6 ? 55 + 40 * C6 : 0 )); }
 sgr() {   # sgr <变量名>：把 "R;G;B" 改写成当前色深的 SGR 片段
-  local v=${!1} r g b ri gi bi cd gl gv gd x=X_$1
+  local v=${!1} r g b ri gi bi cd gl gv gd channel x=X_$1
   [ -z "$v" ] && return
   # 256 色：色板生成时已复核过量化的对比度，有 X_<键> 时直接用它的色号
   if [ "$CDEPTH" = 5 ] && [ -n "${!x}" ]; then printf -v "$1" '5;%s' "${!x}"; return; fi
   r=${v%%;*}; v=${v#*;}; g=${v%%;*}; b=${v#*;}
+  # 标准 RGB 每段至多三位。异常长的十进制串先剥前导零并饱和，再进定长整数运算。
+  if (( ${#r} + ${#g} + ${#b} > 9 )); then
+    for channel in r g b; do
+      v=${!channel}; v=${v#"${v%%[!0]*}"}
+      [ "${#v}" -le 3 ] || v=255
+      printf -v "$channel" '%s' "${v:-0}"
+    done
+  fi
   r=$((10#${r:-0})); g=$((10#${g:-0})); b=$((10#${b:-0}))
   [ "$r" -gt 255 ] && r=255; [ "$g" -gt 255 ] && g=255; [ "$b" -gt 255 ] && b=255
   if [ "$CDEPTH" = 2 ]; then printf -v "$1" '2;%d;%d;%d' "$r" "$g" "$b"; return; fi

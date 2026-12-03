@@ -942,7 +942,9 @@ def main():
     for f in FIELDS:
         if d[f] != '-':
             print(f'{f}={d[f]}')
-    print(f'tp={path}')
+    # 缓存每行一个字段。多行路径只从会话状态的 JSON 键读取。
+    cache_path = '' if '\n' in path or '\r' in path else path
+    print(f'tp={cache_path}')
 
 
 if __name__ == '__main__':

@@ -58,6 +58,21 @@ class CacheBase(unittest.TestCase):
 
 
 class DefaultDir(CacheBase):
+    def test_preview_skips_fifo_config(self):
+        conf = os.path.join(self.cfg, 'claude-statusline.conf')
+        os.unlink(conf)
+        os.mkfifo(conf)
+        preview = os.path.join(os.path.dirname(SCRIPT), '..', 'tools', 'preview.sh')
+        # 若回归，超时关闭这个写端后可唤醒阻塞的读取进程。
+        fd = os.open(conf, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            result = subprocess.run(['bash', preview, 'tint'], env=dict(self.env, PREVIEW_COLS='70'),
+                                    capture_output=True, text=True, timeout=20)
+        finally:
+            os.close(fd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count('━━ 场景'), 3)
+
     def test_default_dir_is_per_user_private(self):
         """没有 CLAUDE_SL_TMP 时只读 $TMPDIR/claude-sl-<uid>，不读 /tmp 的旧位置。"""
         p = self.private()
@@ -255,6 +270,15 @@ class ContentSafety(CacheBase):
         out = self.render('th', {'CLAUDE_SL_TMP': slt})
         self.assertNotIn('\x1b]0;', out, '色板缓存里的非数值被拼进了 SGR')
 
+    def test_oversized_rgb_channels_saturate_before_shell_arithmetic(self):
+        slt = os.path.join(self.d, 'slt')
+        os.makedirs(slt)
+        with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
+            f.write('THEME=dracula/12/tint/v5\nP_CTX=40;40;40\n'
+                    'L_CTX=18446744073709551616;000000000000000000008;31\n')
+        out = self.render('rgb', {'CLAUDE_SL_TMP': slt})
+        self.assertIn('38;2;255;8;31mctx', out)
+
     def test_theme_cache_rejects_non_numeric_weight(self):
         """W_* 是字重 SGR，会原样拼进 "[<W_ACC>;38;…m"：缓存里写非数字（带真实 OSC）就是
         注入点。数字校验不过时该项按没有处理，回落到默认字重 1。"""
@@ -435,7 +459,7 @@ class Lifecycle(CacheBase):
         """会话状态是重扫断点：transcript 还在就不能删，哪怕状态文件很旧。"""
         p = self.private()
         os.makedirs(p, mode=0o700)
-        tp = os.path.join(self.d, 'live session.jsonl')
+        tp = os.path.join(self.d, 'live\nsession.jsonl\n')
         with open(tp, 'w') as f:
             f.write('{}\n')
         state = os.path.join(p, 'claude-statusline-live.json')
@@ -984,7 +1008,11 @@ class RefreshState(unittest.TestCase):
             os.makedirs(other)
             subprocess.run(['git', 'init', '-q', '.'], cwd=other, check=True, timeout=60, env=sb.env)
             env = {k: v for k, v in sb.env.items() if k != 'CLAUDE_SL_NO_REFRESH'}
-            r = subprocess.run(['bash', SCRIPT], input=json.dumps(sb.stdin(cwd=other)), cwd=base,
+            tp = os.path.join(base, '逐字%2F\\c\t档案\nmsgs=999\n')
+            with open(tp, 'w') as f:
+                f.write('{}\n')
+            stdin = sb.stdin(cwd=other, transcript_path=tp)
+            r = subprocess.run(['bash', SCRIPT], input=json.dumps(stdin), cwd=base,
                                env=dict(env, CLAUDE_SL_TMP='slt', COLUMNS='200'),
                                capture_output=True, text=True, timeout=60)
             self.assertEqual((r.returncode, r.stderr), (0, ''))
@@ -997,6 +1025,12 @@ class RefreshState(unittest.TestCase):
                 time.sleep(0.1)
             else:
                 self.fail(f'后台刷新没把 git 缓存写进 base/slt（或锁没放）：{os.listdir(slt)}')
+            with open(os.path.join(slt, 'claude-statusline-t1.json')) as f:
+                self.assertIn(tp, json.load(f)['files'])
+            with open(os.path.join(slt, 'claude-sl-tok-t1.cache')) as f:
+                cache = f.read().splitlines()
+            self.assertIn('tp=', cache)
+            self.assertNotIn('msgs=999', cache)
             self.assertFalse(os.path.exists(os.path.join(other, 'slt')))
 
     def test_relative_tmpdir_reaches_the_spawned_refresh_as_absolute(self):
@@ -1110,6 +1144,21 @@ class RefreshState(unittest.TestCase):
         for _ in range(3):
             self.sb.refresh(self.sb.repo, env=env)
         self.assertEqual(self.calls(marker), 1, '色板生成失败后没有退避，每轮刷新都在重跑')
+
+    def test_fresh_truncated_palette_is_retried_and_verified(self):
+        facts, _ = run_facts(SCRIPT, self.sb.env)
+        tc = facts['theme_cache']
+        with open(tc, 'w') as f:
+            f.write(facts['theme_want'] + '\n')
+        env, marker = self.fake_python('exit 0')  # 助手退出成功，文件仍只剩首行
+        self.sb.refresh(self.sb.repo, env=env)
+        self.assertEqual(self.calls(marker), 1)
+        self.assertTrue(os.path.isfile(tc + '.fail'))
+        self.sb.refresh(self.sb.repo, env=env)
+        self.assertEqual(self.calls(marker), 1)
+        os.unlink(tc + '.fail')
+        self.sb.refresh(self.sb.repo)
+        self.assertEqual(run_facts(SCRIPT, self.sb.env)[0]['palette_usable'], '1')
 
     def test_future_palette_mtime_is_treated_as_old(self):
         """色板 mtime 落在未来（时钟回拨）：按 0 = 很旧处理，否则 THEME_TTL 判定为负数，

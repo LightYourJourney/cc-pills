@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import unittest
 
-from _util import EXAMPLE_CONF, SCRIPT, STYLES, THEME, Sandbox, color_of, run_facts, strip, width
+from _util import EXAMPLE_CONF, LOCALE, SCRIPT, STYLES, THEME, Sandbox, color_of, run_facts, strip, width
 
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'golden', 'render.json')
 WIDTHS = (220, 120, 80)
@@ -361,7 +361,7 @@ class Robustness(unittest.TestCase):
             # stdin 不给 cwd，让 cd -P . 后的 $PWD 原样带进来（这正是「$PWD 没有 jq 这一层」）
             c1dir = os.path.join(sb.dir, 'q\u009bX\u0085')
             os.makedirs(c1dir)
-            for loc in ('en_US.UTF-8', 'C'):
+            for loc in (LOCALE, 'C'):
                 r = sb.render(sb.stdin(), raw=True, env={'LC_ALL': loc, 'LANG': loc})
                 self.assertEqual((r.returncode, r.stderr), (0, ''), loc)
                 for bad in ('\u009b', '\u0085'):
@@ -381,7 +381,7 @@ class Robustness(unittest.TestCase):
             subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/caf\u00e9\u00a0x'],
                            cwd=sb.repo, check=True, timeout=60, env=sb.env)
             sb.refresh(sb.repo)
-            for loc in ('en_US.UTF-8', 'C'):
+            for loc in (LOCALE, 'C'):
                 o = sb.render(sb.stdin(), env={'LC_ALL': loc, 'LANG': loc})
                 self.assertIn('caf\u00e9\u00a0x', strip(o), f'{loc}：合法两字节字符被误删')
 
@@ -410,7 +410,7 @@ class Robustness(unittest.TestCase):
             subprocess.run([b'git', b'symbolic-ref', b'HEAD', b'refs/heads/b\xc2\xc2\x80\x9bz'],
                            cwd=sb.repo, check=True, timeout=60, env=sb.env)
             sb.refresh(sb.repo)
-            for loc in ('en_US.UTF-8', 'C'):
+            for loc in (LOCALE, 'C'):
                 r = subprocess.run(['bash', SCRIPT], input=json.dumps(sb.stdin()).encode(),
                                    capture_output=True, timeout=60,
                                    env=dict(sb.env, COLUMNS='220', LC_ALL=loc, LANG=loc))

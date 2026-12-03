@@ -89,21 +89,31 @@ fi
 # 陈旧缓存的会话是否仍活跃：它的任一 transcript 在 TOK_STALE 内写过。已结束的会话缓存陈旧是常态
 # （不再刷新），不该报 WARN。合并 tp= 里的主 transcript 与会话状态记录的所有路径（含 subagent）。
 # 两处都读不到路径时按活跃处理。
-sess_paths() {  # sess_paths <token 缓存路径> → 全局 SP：transcript 路径（换行分隔）；判断不了返回 1
-  local k v sid st files
-  SP=""
-  { while IFS='=' read -r k v; do [ "$k" = tp ] && SP=$v; done < "$1"; } 2>/dev/null
-  sid=${1##*/claude-sl-tok-}; sid=${sid%.cache}
+collect_session_paths() {  # 把存在的路径追加到批量 stat 参数；没有已知路径时按活跃处理
+  local cache=$1 owner=$2 main="" line sid st p
+  local -a paths=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in tp=*) main=${line#tp=} ;; esac
+  done < "$cache"
+  [ -n "$main" ] && paths+=("$main")
+  sid=${cache##*/claude-sl-tok-}; sid=${sid%.cache}
   st="$SLT/claude-statusline-$sid.json"
   if [ -n "$jq" ] && [ -f "$st" ] && [ -r "$st" ] && [ ! -L "$st" ] && [ -O "$st" ]; then
-    files=$(jq -sr --arg main "$SP" 'select(length == 1) | .[0].files | objects | keys[] | select(. != $main)' "$st" 2>/dev/null) &&
-      [ -n "$files" ] && SP=${SP:+$SP$'\n'}$files
+    while IFS= read -r -d '' p; do
+      [ "$p" = "$main" ] || paths+=("$p")
+    done < <(jq -sj 'select(length == 1) | .[0].files | objects | keys_unsorted[] |
+      select(length > 0 and index("\u0000") == null) | . + "\u0000"' "$st" 2>/dev/null)
   fi
-  [ -n "$SP" ]
+  if [ "${#paths[@]}" -eq 0 ]; then stale_live[owner]=1; return; fi
+  stale_live[owner]=0
+  for p in "${paths[@]}"; do
+    [ -e "$p" ] || continue
+    n_arg=$((n_arg + 1)); arg_path[n_arg]=$p; arg_owner[n_arg]=$owner
+  done
 }
 tok_newest=-1; tok_n=0; tok_notmine=0; tok_unreadable=0; tok_tsbad=0; tok_malformed=0; tok_link=0
 tok_old_ts=0; tok_no_ts_old=0; tok_idle=0
-n_stale=0                                         # 陈旧缓存：种类 / transcript 路径（? = 判断不了）
+n_stale=0; n_arg=0
 if [ "$SLT_OK" = 1 ]; then
 for f in "$SLT"/claude-sl-tok-*.cache; do
   stale=""                                        # 陈旧时是哪一种：old_ts（有 .ts）/ no_ts（按 mtime）
@@ -134,25 +144,13 @@ for f in "$SLT"/claude-sl-tok-*.cache; do
   fi
   if [ -n "$stale" ]; then
     n_stale=$((n_stale + 1)); stale_kind[n_stale]=$stale
-    if sess_paths "$f"; then stale_paths[n_stale]=$SP; else stale_paths[n_stale]='?'; fi
+    collect_session_paths "$f" "$n_stale"
   fi
   [ "$t" -gt "$tok_newest" ] && tok_newest=$t
 done
 fi
 # 全部陈旧会话的 transcript 一次 stat 取完（不逐条 fork）。先用内建 -e 筛掉不存在的（transcript 已删 =
 # 会话已结束）；stat 与 -e 之间文件消失会让行数对不上，此时这些会话一律按活跃处理
-i=1; n_arg=0
-while [ "$i" -le "$n_stale" ]; do
-  stale_live[i]=0
-  if [ "${stale_paths[i]}" = '?' ]; then
-    stale_live[i]=1
-  else
-    while IFS= read -r p; do
-      [ -n "$p" ] && [ -e "$p" ] && { n_arg=$((n_arg + 1)); arg_path[n_arg]=$p; arg_owner[n_arg]=$i; }
-    done <<< "${stale_paths[i]}"
-  fi
-  i=$((i + 1))
-done
 if [ "$n_arg" -gt 0 ]; then
   j=0; ok=1
   while IFS= read -r m; do
@@ -393,10 +391,21 @@ if [ "$SLT_OK" = 1 ]; then
   if [ -L "$failf" ]; then
     res WARN 缓存/退避 "退避文件是符号链接，渲染不会读取：色板生成失败时会每轮重试" "rm -f \"$failf\""
   elif [ -e "$failf" ]; then
-    ft=""; [ -f "$failf" ] && { IFS=$'\t' read -r ft _ < "$failf"; } 2>/dev/null   # 非普通文件（FIFO 会挂住）不读，按「刚刚」
-    case "$ft" in ''|*[!0-9]*|???????????????????*) ft=$NOW ;; *) ft=$((10#$ft)); [ "$ft" -gt "$NOW" ] && ft=$NOW ;; esac
-    if [ "$COLOUR_OK" = 1 ]; then
-      # 渲染侧只有「首行与配置不符」时才让 .fail 阻止重试；色板有效时退避不影响任何渲染
+    ft=""; fw=""; inactive=""
+    if [ -f "$failf" ] && [ -r "$failf" ] && [ -O "$failf" ]; then
+      { IFS=$'\t' read -r ft fw < "$failf"; } 2>/dev/null
+    fi
+    case "$ft" in
+      ''|*[!0-9]*|???????????????????*) inactive="退避时间戳无效" ;;
+      *) ft=$((10#$ft))
+         if [ "$ft" -gt "$NOW" ]; then inactive="退避时间戳无效（位于未来）"
+         elif [ -n "$fw" ] && [ "$fw" != "$F_theme_want" ]; then inactive="色板配置已改变"
+         elif [ $((NOW - ft)) -ge "$THEME_TTL" ]; then inactive="退避期已过"
+         fi ;;
+    esac
+    if [ -n "$inactive" ]; then
+      res WARN 缓存/退避 "${inactive}，退避未生效；需要重算的色板将在下次刷新时重试"
+    elif [ "$COLOUR_OK" = 1 ]; then
       res WARN 缓存/退避 "色板生成上次失败（$(( NOW - ft ))s 前）；当前色板缓存有效，渲染不受影响，后台按 THEME_TTL 重试"
     else
       res WARN 缓存/退避 "色板生成上次失败（$(( NOW - ft ))s 前），且没有可用色板：整行无色，后台按 THEME_TTL 重试" \

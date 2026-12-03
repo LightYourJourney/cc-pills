@@ -768,7 +768,7 @@ class Doctor(unittest.TestCase):
 
     def test_fifo_theme_backoff_does_not_hang(self):
         """色板退避文件是 FIFO 时，read 一打开就会阻塞——必须先按普通文件判掉，
-        非普通文件按「刚刚」处理。短 timeout 就是「挂住即失败」。"""
+        非普通文件的退避无效。短 timeout 就是「挂住即失败」。"""
         self.sb.healthy()
         os.mkfifo(os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache.fail'))
         r = subprocess.run([BASE_BASH, DOCTOR], capture_output=True, text=True,
@@ -832,6 +832,19 @@ class Doctor(unittest.TestCase):
         r = self.sb.run(env=env)
         self.assertEqual(self.sb.status(r, '缓存/token'), 'WARN')
         self.assertIn('TOK_STALE', self.sb.detail(r, '缓存/token'))
+
+    def test_newline_in_transcript_path_preserves_activity(self):
+        env = self.sb.healthy(tok_age=None)
+        main = self.stale_cache('doctor', transcript_age=TOK_STALE + 60)
+        child = os.path.join(self.sb.d, 'workflow\nagent.jsonl\n')
+        with open(child, 'w') as f:
+            f.write('{}\n')
+        self.session_state(body=json.dumps({'files': {main: {}, child: {}}}))
+        self.assertEqual(self.sb.status(self.sb.run(env=env), '缓存/token'), 'WARN')
+        old = time.time() - TOK_STALE - 60
+        os.utime(child, (old, old))
+        os.mkdir(child.split('\n')[0])  # 切断后的片段恰好是刚创建的目录
+        self.assertEqual(self.sb.status(self.sb.run(env=env), '缓存/token'), 'PASS')
 
     def test_stale_cache_of_idle_session_passes(self):
         """会话已结束（transcript 也超过 TOK_STALE 没写过）时缓存陈旧是常态，不是故障：不报 WARN，
@@ -1218,6 +1231,24 @@ class Doctor(unittest.TestCase):
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/退避'), 'WARN')
         self.assertNotIn('整行无色', self.sb.detail(r, '缓存/退避'))
+
+    def test_inactive_theme_backoff(self):
+        self.sb.healthy()
+        cache = os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache')
+        os.unlink(cache)
+        now = int(time.time())
+        for stamp, reason in ((str(2**64 + now), '时间戳无效'), ('bad', '时间戳无效'),
+                              (str(now + 3600), '时间戳无效'),
+                              (str(now) + '\tTHEME=old', '配置已改变'),
+                              (str(now - THEME_TTL), '退避期已过')):
+            with self.subTest(stamp=stamp):
+                with open(cache + '.fail', 'w') as f:
+                    f.write(stamp + '\n')
+                r = self.sb.run()
+                self.assertEqual(self.sb.status(r, '缓存/退避'), 'WARN')
+                detail = self.sb.detail(r, '缓存/退避')
+                self.assertIn(reason, detail)
+                self.assertIn('下次刷新', detail)
 
     def test_theme_backoff_file_is_reported(self):
         self.sb.healthy()

@@ -60,7 +60,10 @@ done
 # 先写 .try 避免预热 --refresh 联网阻塞，再同步跑一次刷新生成色板与 git 缓存
 for st in "${STYLES[@]}"; do
   mkdir -p "$work/$st"
-  { grep -Ev '^[[:space:]]*(pill_style|status_page)' "$CONF" 2>/dev/null; printf '\npill_style = %s\nstatus_page = on\n' "$st"; } > "$work/$st/claude-statusline.conf"
+  {
+    if [ -f "$CONF" ] && [ -r "$CONF" ]; then cat "$CONF" || exit 1; fi
+    printf '\npill_style = %s\nstatus_page = on\n' "$st"
+  } > "$work/$st/claude-statusline.conf" || exit 1
   printf '%s\n' "$now" > "$work/$st/claude-sl-status.try"
   CLAUDE_SL_TMP="$work/$st" XDG_CONFIG_HOME="$work/$st" "$BASH" "$RENDERER" --refresh "$PWD" - "slpv-init" sub || exit 1
   for j in $(seq 0 $((i - 1))); do cp "$work/claude-sl-tok-slpv-$j.cache" "$work/$st/"; done
