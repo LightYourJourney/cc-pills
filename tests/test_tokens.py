@@ -632,6 +632,13 @@ class Pace(Base):
         self.assertEqual(p(40, 100, 9000, [40 / 9000], th, 1800), ('ok', '-'))
         self.assertEqual(p(85, 100, 9000, [], th, 1800), ('high', '-'))
 
+    def test_eta_after_reset_is_not_a_warning(self):
+        cap = 100.0
+        used = math.nextafter(cap, 0.0)
+        rate = (cap - used) / 2  # 2 秒后才用尽，1 秒后就已重置
+        self.assertEqual(self.t.pace(used, cap, 1, [rate], [50, 80], 1800), ('high', '-'))
+        self.assertEqual(self.t.pace(used, cap, 2, [rate], [50, 80], 1800), ('bad', '2s'))
+
     def test_exhausted_and_zero_cap(self):
         self.assertEqual(self.t.pace(100, 100, 3600, [0.01], [50, 80], 1800), ('bad', '用尽'))
         self.assertEqual(self.t.pace(104, 100, 3600, [], [50, 80], 1800), ('bad', '用尽'))

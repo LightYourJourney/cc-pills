@@ -694,19 +694,19 @@ def pace(used, cap, left, rates, th, urgent):
     rates = 可得的速率列表（单位/秒），取最大者外推；分级见文档第 5 条。"""
     if cap <= 0:
         return 'ok', '-'
-    pct = used / cap * 100
-    if pct >= 100:
+    if used >= cap:
         return 'bad', EXHAUSTED
-    if not rates:
-        return ('high' if pct >= th[1] else 'ok'), '-'
-    r = max(rates)
-    proj = (used + r * left) / cap * 100
-    eta_s = (cap - used) / r if proj >= 100 and r > 0 and used < cap else None
+    pct = used / cap * 100
+    r = max(rates, default=0)
+    # 直接比较两个时长，避免使用量接近上限时，加法舍入把重置后的用尽时间提前。
+    eta_s = (cap - used) / r if r > 0 else None
+    if eta_s is not None and eta_s > left:
+        eta_s = None
     if eta_s is not None and eta_s < urgent:
         lvl = 'bad'
     elif pct >= th[1]:
         lvl = 'high'
-    elif proj >= 100:
+    elif eta_s is not None:
         lvl = 'warn'
     else:
         lvl = 'ok'
