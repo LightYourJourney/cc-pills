@@ -34,6 +34,7 @@
 # 渲染侧的配置、路径、阈值不在这里另抄：见下面的「事实来源」。
 
 set -u
+unset CDPATH
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 DEST=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
@@ -119,27 +120,32 @@ done
 # 再问仓库里的源文件。用跑本工具的同一个 bash 去执行：自述模式在 bash 3.2 上也能工作，
 # 且不读 stdin、不写缓存、不派生后台刷新。空 stdin 与 CLAUDE_SL_NO_REFRESH=1 是兜底：
 # 万一自述分支失灵、落进普通渲染，也不读终端、不派生刷新。
-load_facts() {  # load_facts <脚本> <变量前缀>：首行必须是 cc-pills-facts=<FACTS_V>，否则返回 1
-  local k v first=1 line
+load_facts() {  # load_facts <脚本> <变量前缀>
+  local k v line facts required
   [ -f "$1" ] || return 1
   # 只读承诺：不认识 --facts 的旧副本会把它当普通参数照常跑一遍（建缓存目录、写面板状态），
   # 所以源码里没有自述标记就不执行它。
   case "$(<"$1")" in *cc-pills-facts=*) ;; *) return 1 ;; esac
+  facts=$(CLAUDE_SL_NO_REFRESH=1 "$BASH" "$1" --facts </dev/null 2>/dev/null) || return 1
+  [ "${facts%%$'\n'*}" = "cc-pills-facts=$FACTS_V" ] || return 1
+  # 中断或截短的副本可能只打印了首行。先检查诊断要使用的字段，再设置变量，
+  # 否则 set -u 会在汇总前退出，半份数据也会混进后续的仓库回退。
+  case "$2" in
+    P_) required='state state_explicit' ;;
+    *) required='version bash_min py_min conf conf_readable theme pill_chroma pill_style status_page
+                 slt slt_explicit slt_ok theme_cache theme_want palette_usable color_depth theme_ttl
+                 tok_stale status_stale lock_stale tok_v relay_env ccswitch_db' ;;
+  esac
+  for k in $required; do
+    case "$facts" in *$'\n'"$k="[!$'\n']*) ;; *) return 1 ;; esac
+  done
   while IFS= read -r line; do
     # 不能用 IFS='=' read -r k v：值末尾的 = 会被当成空字段吃掉（CLAUDE_SL_TMP=…/slt= 被截断，
     # doctor 接着按不存在的路径误报 缓存/权限 WARN 与 缓存/后台刷新 FAIL）。
     k=${line%%=*}; v=${line#*=}
-    if [ "$first" = 1 ]; then
-      first=0
-      [ "$k=$v" = "cc-pills-facts=$FACTS_V" ] || return 1
-      continue
-    fi
     case "$k" in ''|*[!a-z_]*) continue ;; esac     # 键要当变量名用，只收小写字母与下划线
     printf -v "$2$k" '%s' "$v"
-  done <<EOF
-$(CLAUDE_SL_NO_REFRESH=1 "$BASH" "$1" --facts </dev/null 2>/dev/null)
-EOF
-  [ "$first" = 0 ]
+  done <<< "$facts"
 }
 FACTS_SRC=""
 for s in "$DEST/statusline-command.sh" "$REPO/src/statusline-command.sh"; do

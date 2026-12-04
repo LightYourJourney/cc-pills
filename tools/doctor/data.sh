@@ -13,8 +13,9 @@ mkfx() {   # mkfx <current_dir> <ctx 总输入> <已用%> <模型名> <费用> [
   # 只 printf "$PWD" 的占位脚本也会因为两次 cd 不同而「通过」差分。
   rl=""
   [ -n "${6:-}" ] && rl=',"rate_limits":{"five_hour":{"used_percentage":'"$6"',"resets_at":'"$((NOW + 7200))"'}}'
-  printf '{"session_id":"doctor-fixture","transcript_path":"","cwd":"%s","workspace":{"current_dir":"%s"},"model":{"display_name":"%s"},"effort":{"level":"high"},"cost":{"total_cost_usd":%s,"total_api_duration_ms":123000},"context_window":{"total_input_tokens":%s,"context_window_size":200000,"used_percentage":%s},"prompt_cache":{"warm":true,"caching_observed":true,"ttl":"5m","expires_at":%s,"recache_tokens_if_cold":1234}%s}' \
-    "$scratch" "$1" "$4" "$5" "$2" "$3" "$((NOW + 120))" "$rl"
+  # 相对目录由 runfx 的 cwd 解析，TMPDIR 里的引号或反斜杠不会被拼进 JSON。
+  printf '{"session_id":"doctor-fixture","transcript_path":"","cwd":".","workspace":{"current_dir":"%s"},"model":{"display_name":"%s"},"effort":{"level":"high"},"cost":{"total_cost_usd":%s,"total_api_duration_ms":123000},"context_window":{"total_input_tokens":%s,"context_window_size":200000,"used_percentage":%s},"prompt_cache":{"warm":true,"caching_observed":true,"ttl":"5m","expires_at":%s,"recache_tokens_if_cold":1234}%s}' \
+    "$1" "$4" "$5" "$2" "$3" "$((NOW + 120))" "$rl"
 }
 runfx() {  # runfx <夹具> → 全局 RUNOUT（固定在同一目录执行）
   RUNOUT=$( cd "$scratch" 2>/dev/null && printf '%s' "$1" | \
@@ -33,8 +34,8 @@ else
   mkdir -p "$scratch/a" "$scratch/b" 2>/dev/null
   # 差分同时落在 dir（workspace.current_dir）、ctxin（总输入）、ctx / 模型 / 费用与 5h 额度上：
   # 前两项在默认序列里永不丢弃，所以即使用户 drop 了 ctx、模型与费用，差分仍然成立。
-  runfx "$(mkfx "$scratch/a" 123456 37 'Opus 5.5' 1.23 20)"; outA=$RUNOUT
-  runfx "$(mkfx "$scratch/b" 654321 88 'Doctor Fixture B' 9.87)"; outB=$RUNOUT
+  runfx "$(mkfx ./a 123456 37 'Opus 5.5' 1.23 20)"; outA=$RUNOUT
+  runfx "$(mkfx ./b 654321 88 'Doctor Fixture B' 9.87)"; outB=$RUNOUT
   # 差分只能证明 stdin 进了进程；只提取固定几个字段的占位脚本也会因两份夹具不同而通过。
   # ctxin 必须出现，再要求模型 / ctx% / 费用 / 目录任一出现；目录可能被 truncate_length
   # 截短，不能绑定完整路径。
@@ -142,6 +143,8 @@ EOF
           1) case "$p_state" in
                ok)   res PASS 数据/CCSwitch库 "只读打开成功；代理日志 ${p_n} 行；当前供应商唯一且日限额有效" ;;
                none) res SKIP 数据/CCSwitch库 "日限额未设置（当前供应商唯一）：日限额项本来就不显示，属正常配置" ;;
+               unattributed) res WARN 数据/CCSwitch库 "当前供应商缺少可归属的 ID：日限额与预测会隐藏" \
+                       "在 CC Switch 里检查当前供应商 ID" ;;
                *)    res WARN 数据/CCSwitch库 "只读打开成功（代理日志 ${p_n} 行），当前供应商唯一但日限额值非法：日限额项与预测会隐藏" \
                        "在 CC Switch 里改正当前供应商的日限额，或清空它" ;;
              esac ;;

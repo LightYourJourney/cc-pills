@@ -17,7 +17,7 @@ import tempfile
 import time
 import unittest
 
-from _util import REPO, THEME, TOKENS, tok_line
+from _util import REPO, THEME, TOKENS, sandbox_git_env, tok_line
 
 DOCTOR = os.path.join(REPO, 'tools', 'doctor.sh')
 DOCTOR_LIB = os.path.join(REPO, 'tools', 'doctor')
@@ -84,7 +84,7 @@ class DoctorSandbox:
         for p in (self.home, self.dest, self.cfg, self.tmp):
             os.makedirs(p, exist_ok=True)
         self.cache = os.path.join(self.tmp, f'claude-sl-{os.getuid()}')
-        self.env = {k: v for k, v in os.environ.items()
+        self.env = {k: v for k, v in sandbox_git_env(os.environ).items()
                     if k not in ('TERM_PROGRAM', 'LC_TERMINAL', 'ITERM_PROFILE', 'CLAUDE_CONFIG_DIR',
                                  'CLAUDE_SL_TMP', 'CLAUDE_SUBAGENT_SL_STATE',
                                  'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY')}
@@ -1435,6 +1435,24 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'PASS')
         self.assertIn('不同', self.sb.detail(r, '数据/stdin'))
 
+    def test_smoke_in_tmpdir_with_json_metacharacters(self):
+        self.sb.install()
+        tmpdir = os.path.join(self.sb.d, 'tmp "quoted"\\directory')
+        os.mkdir(tmpdir)
+        r = subprocess.run([BASE_BASH, 'tools/doctor.sh'], cwd=REPO,
+                           env=dict(self.sb.env, TMPDIR=tmpdir, CDPATH='.'),
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(self.sb.status(r, '数据/stdin'), 'PASS', r.stdout)
+
+    def test_incomplete_facts_fall_back_to_repository(self):
+        self.sb.install()
+        for script in ('statusline-command.sh', 'subagent-statusline.sh'):
+            self.sb.set_installed(f'echo cc-pills-facts={FACTS_V}\n', script)
+        r = self.sb.run()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.sb.status(r, '数据/stdin'), 'SKIP')
+        self.assertIn('仓库源文件', r.stdout.splitlines()[0])
+
     def test_relative_config_dir_smoke_passes(self):
         """CLAUDE_CONFIG_DIR 是相对路径时，冒烟会先 cd 到临时目录再执行脚本；入口必须把它
         转成绝对路径，否则健康安装被误报冒烟失败。"""
@@ -1927,7 +1945,7 @@ class Doctor(unittest.TestCase):
         r = subprocess.run([BASE_BASH, '-c', '. "$1"; shift; d=$1; shift; for c; do '
                             'points_to "$c" statusline-command.sh "$d" || echo "$?: $c"; done',
                             '_', os.path.join(REPO, 'tools', 'lib', 'points_to.sh'), self.sb.dest, *forms[1:]],
-                           capture_output=True, text=True, env=self.sb.env, timeout=30)
+                           capture_output=True, text=True, env=dict(self.sb.env, CLAUDE_CONFIG_DIR=self.sb.dest), timeout=30)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
         # 反例：默认值写成 ~ 时 bash 不会展开，命令跑的是字面的 "~/.claude/…"（不存在）
         self.assertEqual(self._points_to_verdict(
@@ -2269,7 +2287,7 @@ class Doctor(unittest.TestCase):
         os.makedirs(repo)
         # 不读用户的全局 / 系统 git 配置（与 _util.Sandbox 同一隔离口径）
         subprocess.run(['git', 'init', '-q', '.'], cwd=repo, check=True, timeout=60,
-                       env={**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'})
+                       env=self.sb.env)
         self.assertEqual(self.sb.status(self.sb.run('--dir', repo), '缓存/git'), 'PASS')
 
     def test_render_path_never_calls_doctor(self):

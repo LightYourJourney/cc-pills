@@ -10,6 +10,7 @@
 # 结束（含 Ctrl-C）时整目录删除。此前借用共享的 /tmp/claude-sl-status.cache，播放告警场景时
 # 所有会话都会看到伪造的「claude major」，被中断还会残留（2026-10-28 终审）。
 set -u
+unset CDPATH
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=${CC_PILLS_SRC:-$HERE/../src}
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf"
@@ -57,15 +58,15 @@ for sc in "${SCENES[@]}"; do
   i=$((i + 1))
 done
 # 每种风格一份配置（沿用用户配置、只换 pill_style，且开 status_page 展示告警场景）；
-# 先写 .try 避免预热 --refresh 联网阻塞，再同步跑一次刷新生成色板与 git 缓存
+# 预热时禁用状态页；渲染时再打开以显示夹具，即使预览耗时超过状态页 TTL 也不会联网。
 for st in "${STYLES[@]}"; do
   mkdir -p "$work/$st"
   {
     if [ -f "$CONF" ] && [ -r "$CONF" ]; then cat "$CONF" || exit 1; fi
-    printf '\npill_style = %s\nstatus_page = on\n' "$st"
+    printf '\npill_style = %s\nstatus_page = off\n' "$st"
   } > "$work/$st/claude-statusline.conf" || exit 1
-  printf '%s\n' "$now" > "$work/$st/claude-sl-status.try"
   CLAUDE_SL_TMP="$work/$st" XDG_CONFIG_HOME="$work/$st" "$BASH" "$RENDERER" --refresh "$PWD" - "slpv-init" sub || exit 1
+  printf 'status_page = on\n' >> "$work/$st/claude-statusline.conf" || exit 1
   for j in $(seq 0 $((i - 1))); do cp "$work/claude-sl-tok-slpv-$j.cache" "$work/$st/"; done
 done
 

@@ -105,6 +105,14 @@ class Guards(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn('共 3 项，跳过 0 项：OK', out)
 
+    def test_empty_serial_selection_skips_discovery(self):
+        # 无参数的 unittest 会自动发现当前目录里的其它模块。
+        for name in ('test_fake_import_exit.py', 'test_fake_midexit.py'):
+            os.unlink(os.path.join(self.d, name))
+        rc, out = self.par('test_fake_ok_par', serial='')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('共 2 项，跳过 0 项：OK', out)
+
 
 if __name__ == '__main__':
     unittest.main()

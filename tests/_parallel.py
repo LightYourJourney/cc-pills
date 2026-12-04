@@ -93,7 +93,8 @@ def main():
     else:
         results = []                    # 并行段模块全为空：ThreadPoolExecutor(0) 会抛 ValueError
     print(f'串行段：{", ".join(SERIAL)}', flush=True)
-    results.append(run(SERIAL))
+    if SERIAL:
+        results.append(run(SERIAL))
     rc = total = skipped = 0
     for code, text in results:
         n, k = tally(text)

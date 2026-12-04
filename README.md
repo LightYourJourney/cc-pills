@@ -19,7 +19,8 @@ measured against)
   drop/shrink sequence; ten items are never dropped. After a step frees a lot of space,
   sacrificed items are restored.
 - **Cached render + background refresh.** The synchronous path does one `jq` call and reads
-  caches; git, transcripts, palettes and the status page are refreshed in a detached process.
+  caches. With a cold Git cache it reads the repository root and branch immediately. Working-tree
+  status, transcripts, palettes and the status page are refreshed in a detached process.
   Typical render: ~20 ms on an idle Apple Silicon Mac (most of it is bash and jq startup).
 - **Seven pill styles, contrast-validated.** `tint` (default), `cool`, `jewel`, `glass`,
   `mono`, `pastel`, `tokyo-glass`. Palettes are generated from your terminal's iTerm profile
@@ -174,8 +175,7 @@ setting (seconds, minimum 1) re-runs on a fixed cadence:
 }
 ```
 
-Rendering only reads caches — the network call and python run in the background refresh — so a
-small value does not slow typing down.
+The status-page request and Python helpers run in the background refresh.
 
 Preview styles side by side inside iTerm:
 
@@ -185,7 +185,7 @@ bash tools/preview.sh tint tokyo-glass
 ```
 
 Preview runs against `src/` in an isolated cache directory with fake data; it never touches a
-live session's caches.
+live session's caches. Palette warm-up runs with status-page requests disabled.
 
 ## Troubleshooting
 
@@ -309,9 +309,10 @@ five system-bash-3.2 cases only run on macOS (evidence in [docs/DECISIONS.md](do
 The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If the denominator is zero or a contributing message lacks a valid cache-read count, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available.
 
 Token counts, costs, `$/h`, hit rates and quota pacing are **client-side estimates**, not
-billing records. When a field is missing the item is hidden rather than guessed. On a relay,
-the ledger comes from CC Switch's database (≈30-day retention) and is reconciled with its
-usage page. A `+` marks a lower bound when a model has no price. If the ledger is unavailable,
+billing records. On a relay, the ledger comes from CC Switch's database (≈30-day retention) and is reconciled with its
+usage page. The daily limit requires a unique current provider with an attributable ID.
+Without one, the daily amount covers all providers and the limit and forecast are hidden.
+A `+` marks a lower bound when a model has no price. If the ledger is unavailable,
 the session cost falls back to the Claude Code estimate marked with `*`, and the hourly rate is hidden.
 
 ## License

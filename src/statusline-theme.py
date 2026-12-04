@@ -445,17 +445,22 @@ def style_tokens(bg, neu, t, name, style, pc):
     """
     base, theme_bg = rgb(SURFACE[name]), rgb(t['bg'])
     pill, lift = base, 0
-    while min(math.dist(lab(pill), lab(bg)), math.dist(lab(pill), lab(theme_bg))) < MIN_PILL_DE \
-            and lift < 40:
+    backgrounds = (lab(bg), lab(theme_bg))
+
+    def visible(p):
+        surface = lab(p)
+        return all(math.dist(surface, background) >= MIN_PILL_DE for background in backgrounds)
+
+    while not visible(pill) and lift < 40:
         lift += 3
         pill = mix(neu, base, lift)
     out = style_palette(bg, neu, t, name, style, pc, pill)
-    if _style_worst(out) < 0:
+    if _style_worst(out) < 0 or (not style.get('light') and not visible(pill)):
         other = INK if lum(neu) > lum(base) else WHITE   # 与默认提亮相反的一侧
         cands = [mix(neu, base, lf) for lf in range(0, 100, 3) if lf != lift]
         cands += [mix(other, base, d) for d in range(3, 100, 3)]
         for p in cands:
-            if min(math.dist(lab(p), lab(bg)), math.dist(lab(p), lab(theme_bg))) < MIN_PILL_DE:
+            if not visible(p):
                 continue          # 换放法也要保住表面色与背景的可辨距离
             cand = style_palette(bg, neu, t, name, style, pc, p, dark='auto')
             if _style_worst(cand) >= 0:

@@ -65,6 +65,12 @@ def strip(s):
     return ANSI.sub('', s)
 
 
+def sandbox_git_env(env):
+    """测试会创建仓库、切分支、写 index；不要继承 Git 钩子指向调用者仓库的环境变量。"""
+    isolated = {k: v for k, v in env.items() if not k.startswith('GIT_')}
+    return dict(isolated, GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
+
+
 def width(s):
     """显示宽度：东亚宽 / 全角字符两列，其余（含歧义宽度与私用区字形）一列——与脚本的宽度模型一致。"""
     return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in strip(s))
@@ -117,13 +123,11 @@ class Sandbox:
             f.write(conf + f'\ntheme = dracula\npill_style = {self.style}\n{self.conf_extra}\n')
         self.now = int(time.time())
         self.set_status(self.status)
-        self.env = {k: v for k, v in os.environ.items()
+        self.env = {k: v for k, v in sandbox_git_env(os.environ).items()
                     if k not in ('TERM_PROGRAM', 'LC_TERMINAL', 'ITERM_PROFILE', 'ANTHROPIC_BASE_URL',
                                  'CLAUDE_CONFIG_DIR')}
         self.env.update(CLAUDE_SL_TMP=self.tmp, CLAUDE_SL_NO_REFRESH='1', XDG_CONFIG_HOME=self.cfg,
-                        COLORTERM='truecolor', TERM='xterm-256color', LC_ALL=LOCALE, LANG=LOCALE,
-                        # 不读用户的全局 / 系统 git 配置：status.showUntrackedFiles=no 之类会改掉 [+?] 旗标
-                        GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
+                        COLORTERM='truecolor', TERM='xterm-256color', LC_ALL=LOCALE, LANG=LOCALE)
         subprocess.run(['git', 'init', '-q', '.'], cwd=self.repo, check=True, timeout=TIMEOUT, env=self.env)
         subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/main'], cwd=self.repo, check=True,
                        timeout=TIMEOUT, env=self.env)

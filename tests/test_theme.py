@@ -327,6 +327,12 @@ class OtherStylesGrayScan(unittest.TestCase):
             self.assertGreaterEqual(de, MIN_PILL_DE,
                                     f'{name} gray {g} fg#{fg[0]:02x}: 基础胶囊 ΔE {de:.1f} < {MIN_PILL_DE}')
 
+    def test_muted_profile_foreground_keeps_the_pill_visible(self):
+        bg, fg = rgb('#515963'), rgb('#afafaf')
+        kv = self.kv('onedark', 'tint', bg, fg)
+        self.assertGreaterEqual(math.dist(theme.lab(kv['P_NEU']), theme.lab(bg)), MIN_PILL_DE)
+        self.assertGreaterEqual(theme._style_worst(list(kv.items())), 0)
+
 
 class Quantization256(unittest.TestCase):
     """python 侧的 q256 必须与 bash sgr() 逐字节一致：真彩色在 256 色终端量化，
@@ -532,11 +538,18 @@ class DefaultPlacementUnchanged(unittest.TestCase):
                 for bg in [theme_bg] + [[g, g, g] for g in self.GRAYS]:
                     neu = [230, 230, 230] if theme.lum(bg) < 0.3 else [30, 30, 30]
                     want = self.default_palette(name, st, bg, neu)
+                    kv = dict(theme.style_tokens(bg, neu, theme.THEMES[name], name,
+                                                 theme.STYLES[st], 12))
+                    if style_surface(st) != 'light':
+                        for background in (bg, theme_bg):
+                            self.assertGreaterEqual(math.dist(theme.lab(kv['P_NEU']), theme.lab(background)),
+                                                    MIN_PILL_DE, (name, st, bg))
+                        if any(math.dist(theme.lab(dict(want)['P_NEU']), theme.lab(b)) < MIN_PILL_DE
+                               for b in (bg, theme_bg)):
+                            continue  # 旧表面色不可辨，应保住可辨距离
                     if theme._style_worst(want) < 0:
                         continue                     # 默认放法不达标：本来就该换放法
                     checked += 1
-                    kv = dict(theme.style_tokens(bg, neu, theme.THEMES[name], name,
-                                                 theme.STYLES[st], 12))
                     for k, c in want:
                         if kv.get(k) != c:
                             bad.append(f'{name}/{st} bg#{bg[0]:02x} {k}: {kv.get(k)} != {c}')

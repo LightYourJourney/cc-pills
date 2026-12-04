@@ -108,8 +108,7 @@ prev='{}'
 # $(<file) 是内建读，不 fork；状态文件必须是本人的普通文件（不跟随符号链接）。
 [ "$state_ok" = 1 ] && [ -f "$STATE" ] && [ ! -L "$STATE" ] && [ -O "$STATE" ] &&
   prev=$(< "$STATE")
-# 必须恰好一个对象：-e 只看最后一个输出，「{} {}」能过 type 校验，随后 --argjson 拒收多值，
-# 渲染与合并的 jq 每轮都失败、状态永不修复
+# 每个状态快照必须恰好含一个对象；损坏或多值的文件从空状态重建。
 is_obj() { printf '%s' "$1" | jq -se 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; }
 is_obj "$prev" || prev='{}'
 initprev=$prev                              # 锁内重读后与它比较：未变就省一次 jq
@@ -117,7 +116,7 @@ initprev=$prev                              # 锁内重读后与它比较：未�
 # ── 渲染各行 ────────────────────────────────────────────────────────────
 # 渲染 jq 的第一行先输出它取的时刻，写回用同一个时刻：两边各取一次 now 时，中间抢锁的
 # 等待会让状态里记下的速率与刚显示的对不上（实测显示 ↑2.1k/s、状态记 1788）。
-rendered=$(printf '%s' "$input" | jq -nc --argjson prev "$prev" '
+rendered=$(printf '%s\n' "$prev" "$input" | jq -sc '
   # 显示宽度：与主栏 dw() 同一模型——1/2 字节 UTF-8 字符各占 1 列，3/4 字节占 2 列。
   # jq 的 length 数的是码点，中文与 emoji 只算 1，按它分预算会让中文描述超宽，
   # 面板于是把行尾（tok、ctx 剩余、时长）裁掉。
@@ -145,9 +144,10 @@ rendered=$(printf '%s' "$input" | jq -nc --argjson prev "$prev" '
           | .s) as $pre
          | if $pre == "" then "" else ($pre + "…") end
     end;
-  # 只取第一条 input（-n + input）：多值 stdio 是输入违约、写回也拒收；按流处理会让 now
-  # 行每个值输出一次，多出来的数字行漏到 stdout。
-  input as $in
+  # 共享状态通过 stdin 传入，避免多会话的大文件超过单个命令行参数上限。
+  # 先验完整批次，再输出时刻与各行；无效输入不会启动写回或更新诊断标记。
+  select(length == 2 and (.[1] | type == "object" and (.tasks | type == "array")))
+  | .[0] as $prev | .[1] as $in
   | now as $now
   | $now,
   ($in
@@ -245,7 +245,8 @@ rendered=$(printf '%s' "$input" | jq -nc --argjson prev "$prev" '
   | select(($line + $stTag) != "")            # 什么都没有可显示：不输出，这一行回到默认渲染
   | { id: .id, content: ($line + $stTag) }
   ) catch empty)
-' 2>/dev/null)
+' 2>/dev/null) || exit 0
+[ -n "$rendered" ] || exit 0
 # 第一行是渲染时刻，只喂给写回、不能出现在 stdout；渲染失败或没有行时什么都不打印。
 n=""
 case $rendered in
@@ -325,9 +326,9 @@ if [ "$got" = 1 ]; then
   prev='{}'
   [ -f "$STATE" ] && [ ! -L "$STATE" ] && [ -O "$STATE" ] && prev=$(< "$STATE")
   [ "$prev" = "$initprev" ] || is_obj "$prev" || prev='{}'
-  new=$(printf '%s' "$input" | jq -c --argjson prev "$prev" --argjson n "${n:-null}" '
+  new=$(printf '%s\n' "$prev" "$input" | jq -sc --argjson n "$n" '
     def clean: gsub("[\r\n\t]+"; " ") | gsub("\\p{Cc}"; "") | sub("^ +"; "") | sub(" +$"; "");
-    now as $wall | ($n // $wall) as $n
+    .[0] as $prev | .[1] | now as $wall
     # 本轮 input 里出现的 id 不参与 600 秒剪枝：剪掉后会被当成新条目按 $n 重建，读数没变
     # 也把基线挪到了现在，下一次读数增加时会算出一个跨越整个剪枝窗口的假速率。
     # 剪枝按写回时刻 $wall 而不是渲染时刻 $n：别家进程可能在本轮渲染之后写入条目，
@@ -363,7 +364,7 @@ if [ "$got" = 1 ]; then
     else { [ -e "${STATE}.fail" ] || [ -L "${STATE}.fail" ]; } && rm -f "${STATE}.fail" 2>/dev/null
     fi
   else
-    is_obj "$input" && mark_fail merge       # stdin 不是单个 JSON 对象：输入违约，不算写回失败
+    mark_fail merge
   fi
   release_lock
 elif [ "$tried" = 1 ]; then

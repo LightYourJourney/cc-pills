@@ -488,14 +488,22 @@ def limit_state(col, meta):
     return ('ok', f) if f is not None else ('bad', None)
 
 
+def provider_limit(row):
+    pid, col, meta = row
+    if not isinstance(pid, str) or not pid.strip() or pid == '_session':
+        return None, 'unattributed', None
+    state, limit = limit_state(col, meta)
+    return pid, state, limit
+
+
 def current_provider(conn):
     """→ (provider_id, 日限额 USD 或 None)。没有或不止一个 is_current 时返回 (None, None)——
     供应商归属不可靠，额度项必须隐藏，不能拿未知当 0。"""
     rows = current_rows(conn)
     if rows is None or len(rows) != 1:
         return None, None
-    pid, col, meta = rows[0]
-    return pid, limit_state(col, meta)[1]
+    pid, _, limit = provider_limit(rows[0])
+    return pid, limit
 
 
 def ro_uri(db):
@@ -516,7 +524,7 @@ def provider_probe(db):
         if rows is None:
             print(n, '-', '-', sep='\t')
         else:
-            print(n, len(rows), limit_state(*rows[0][1:])[0] if len(rows) == 1 else '-', sep='\t')
+            print(n, len(rows), provider_limit(rows[0])[1] if len(rows) == 1 else '-', sep='\t')
     finally:
         conn.close()
 

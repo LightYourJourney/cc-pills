@@ -214,9 +214,13 @@ points_to() {  # points_to <command> <脚本名> <DEST> [no-c] → 0 明确指�
   norm_path_cmd "$HOME/.claude"; hd=$NORM
   while [ "${hd%/}" != "$hd" ] && [ "$hd" != "/" ]; do hd=${hd%/}; done
   # 以下几类写法含 $ / ~：单引号里不会展开，左边界不能认单引号（nosq）
-  has_path_tok "$CLEAN" '$CLAUDE_CONFIG_DIR/'"$2" nosq && return 0   # 无花括号等价写法
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    # 未设或为空时，裸变量会展开成根目录下的 /<脚本名>。
+    has_path_tok "$CLEAN" '$CLAUDE_CONFIG_DIR/'"$2" nosq && return 0
+    has_path_tok "$CLEAN" '${CLAUDE_CONFIG_DIR}/'"$2" nosq && return 0
+  fi
   local prefix
-  for prefix in '${CLAUDE_CONFIG_DIR}' '${CLAUDE_CONFIG_DIR:-$HOME/.claude}' \
+  for prefix in '${CLAUDE_CONFIG_DIR:-$HOME/.claude}' \
                 '${CLAUDE_CONFIG_DIR:-${HOME}/.claude}' \
                 '${CLAUDE_CONFIG_DIR:-'"$hd}"; do
     has_path_tok "$CLEAN" "$prefix/$2" nosq && return 0

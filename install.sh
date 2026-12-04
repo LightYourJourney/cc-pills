@@ -12,6 +12,7 @@
 # 复制安装：线上文件是独立副本，改仓库后必须重新运行本脚本才生效。
 # 覆盖前把旧副本存为 <文件名>.bak.<时间戳>.<随机后缀>（内容相同则不备份）。
 set -u
+unset CDPATH
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DEST=${CLAUDE_CONFIG_DIR:-$HOME/.claude}

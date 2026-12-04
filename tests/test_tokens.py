@@ -1430,6 +1430,23 @@ class DailyLimit(Base):
         self.assertEqual(out2[IDX['rtoday']], '42.0000')
         self.assertEqual(out2[IDX['rlimit']], '-')
 
+    def test_unattributable_provider_hides_limit_and_retains_global_total(self):
+        now = int(time.time())
+        db = self.provider_db(now)
+        tp = self.write('unknown-provider.jsonl', [])
+        for pid in (None, '', '  ', '_session'):
+            with self.subTest(pid=pid):
+                conn = sqlite3.connect(db)
+                try:
+                    conn.execute('update providers set id=? where is_current=1', (pid,))
+                    conn.commit()
+                finally:
+                    conn.close()
+                out = self.fields(self.run_tok(tp, 'unattributed', f'relay={db}').stdout)
+                self.assertEqual([out[IDX[k]] for k in ('rtoday', 'rlimit', 'dlv', 'dout')],
+                                 ['42.0000', '-', '-', '-'])
+                self.assertTrue(self.probe(db).endswith('\t1\tunattributed\n'))
+
     def test_provider_today_ignores_other_app_types(self):
         """provider 主键是 (id, app_type)：codex 与 claude 可能共用 id。明细与 rollup 两条查询
         少了 app_type = 'claude'，codex 的今日用量会混进日限额的分子（这里 7 会变成 147）。"""

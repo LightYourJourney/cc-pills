@@ -62,7 +62,9 @@ class Install(unittest.TestCase):
         return out
 
     def test_install_reports_both_keys_and_check_passes(self):
-        r = self.run_sh('--with-subagent')
+        r = subprocess.run(['bash', os.path.join(os.path.basename(REPO), 'install.sh'), '--with-subagent'],
+                           cwd=os.path.dirname(REPO), env=dict(self.env, CDPATH='.'),
+                           capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('statusLine', r.stdout)
         self.assertIn('subagentStatusLine', r.stdout, '装面板脚本后必须提示第二个键')
@@ -133,6 +135,18 @@ class Install(unittest.TestCase):
                                     'command': 'bash ~/.claude/subagent-statusline.sh'}}
         r = self.run_sh('--check', settings=s, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_config_dir_without_default_needs_a_value(self):
+        dest = os.path.join(self.d, '.claude')
+        for value in (None, '', dest):
+            env = dict(self.env)
+            if value is None:
+                del env['CLAUDE_CONFIG_DIR']
+            else:
+                env['CLAUDE_CONFIG_DIR'] = value
+            for prefix in ('$CLAUDE_CONFIG_DIR', '${CLAUDE_CONFIG_DIR}'):
+                cmd = f'bash "{prefix}/statusline-command.sh"'
+                self.assertEqual(self.points_to(cmd, dest, env=env), 0 if value else 2, cmd)
 
     def test_double_quoted_tilde_is_not_expanded(self):
         """双引号里的 ~ 不展开（/bin/bash 3.2 与 bash 5 实测都是 No such file）：

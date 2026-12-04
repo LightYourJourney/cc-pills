@@ -161,6 +161,7 @@ fi
 # 缓存 / 锁 / 状态文件按不可信磁盘数据对待：只给本人读写（0600 / 0700）。
 # 后台临时文件另用 mktemp（O_EXCL），防止共享 /tmp 里的符号链接预置。
 umask 077
+unset CDPATH   # 相对工作目录按调用位置解析，忽略交互 shell 的目录搜索路径
 
 VERSION=1.0.15           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
 # ── 可调参数 ────────────────────────────────────────────────────────────
@@ -537,8 +538,8 @@ if [ "${1:-}" = "--refresh" ]; then
   fi
 
   # 切不到目标目录就跳过 git 缓存写入，免得把原目录的分支写进 $dir 的缓存键
-  if [ -n "$dir" ] && cd "$dir" 2>/dev/null; then
-    pathkey "$dir"; key=$PK
+  if [ -n "$dir" ] && cd -P -- "$dir" >/dev/null 2>&1; then
+    pathkey "$PWD"; key=$PK    # 和同步渲染使用同一物理路径，包括经符号链接预热的目录
     # git：缓存不足 GIT_TTL 秒且 .git/HEAD、.git/index 都没在缓存之后改过 → 跳过（本仓库
     # git status 约 34 ms，每 2 秒一次是后台刷新里最贵的一项）。worktree 的 .git 是文件，只按 TTL。
     # 缓存第 4 段是写入时刻（免 stat fork 取 mtime）；HEAD / index 新旧用内建 ! -ot 比较（同一秒也算新）。

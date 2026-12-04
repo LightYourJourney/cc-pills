@@ -62,11 +62,11 @@ class DefaultDir(CacheBase):
         conf = os.path.join(self.cfg, 'claude-statusline.conf')
         os.unlink(conf)
         os.mkfifo(conf)
-        preview = os.path.join(os.path.dirname(SCRIPT), '..', 'tools', 'preview.sh')
         # 若回归，超时关闭这个写端后可唤醒阻塞的读取进程。
         fd = os.open(conf, os.O_RDWR | os.O_NONBLOCK)
         try:
-            result = subprocess.run(['bash', preview, 'tint'], env=dict(self.env, PREVIEW_COLS='70'),
+            result = subprocess.run(['bash', 'tools/preview.sh', 'tint'], cwd=os.path.dirname(os.path.dirname(SCRIPT)),
+                                    env=dict(self.env, PREVIEW_COLS='70', CDPATH='.'),
                                     capture_output=True, text=True, timeout=20)
         finally:
             os.close(fd)
@@ -945,6 +945,15 @@ class RefreshState(unittest.TestCase):
         """同步路径读的是缓存，不现算：缓存里写什么分支就显示什么。"""
         self.plant_git_cache('from-cache', age=0)
         self.assertIn('from-cache', strip(self.sb.render(self.sb.stdin())))
+
+    def test_refresh_via_symlink_warms_the_rendered_directory(self):
+        os.unlink(self.git_cache_path())
+        alias = os.path.join(self.sb.dir, 'linked-repo')
+        os.symlink(self.sb.repo, alias)
+        with open(os.path.join(self.sb.repo, 'untracked'), 'w'):
+            pass
+        self.sb.refresh(alias)
+        self.assertIn('[?]', strip(self.sb.render(self.sb.stdin(cwd=alias))))
 
     # ── 刷新锁 ───────────────────────────────────────────────────────────
     def test_stale_refresh_lock_is_taken_over(self):

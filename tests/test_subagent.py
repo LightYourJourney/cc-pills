@@ -347,9 +347,9 @@ class SubagentState(unittest.TestCase):
         with open(os.path.join(lock, 'owner'), 'w') as f:
             f.write(f'{os.getpid()}.1')
         marker = os.path.join(self.d, 'rendered')
-        # 渲染那次 jq 带 --argjson prev，写回那次还带 with_entries：据此标记「渲染已开始」
+        # 按渲染过滤器的取样时刻标记「渲染已开始」
         env = self.shim('jq', 'case "$*" in *with_entries*) ;; '
-                              f'*"--argjson prev"*) : > "{marker}" ;; esac; exec "$REAL" "$@"')
+                              f"*'now as $now'*) : > \"{marker}\" ;; esac; exec \"$REAL\" \"$@\"")
         p = os.path.join(self.d, 'in-rate.json')
         with open(p, 'w') as f:
             json.dump({'columns': 120, 'tasks': [{'id': 'a', 'status': 'running',
@@ -681,6 +681,29 @@ class SubagentState(unittest.TestCase):
                        env=dict(self.env, CLAUDE_SUBAGENT_SL_STATE=st), timeout=60)
         with open(st) as f:
             json.load(f)                                  # 仍是单个 JSON 值
+
+    def test_invalid_batch_leaves_rows_state_and_diagnostics_untouched(self):
+        st = self.seeded()
+        with open(st, 'rb') as f:
+            original = f.read()
+        with open(st + '.fail', 'w') as f:
+            f.write('10 busy\n')
+        for data in (task('a') + ' {}', task('a') + ' broken', '[]', '{"tasks":{}}'):
+            with self.subTest(data=data):
+                r = subprocess.run(['bash', SCRIPT], input=data, text=True, capture_output=True,
+                                   env=dict(self.env, CLAUDE_SUBAGENT_SL_STATE=st), timeout=60)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+                with open(st, 'rb') as f:
+                    self.assertEqual(f.read(), original)
+                self.assertEqual(self.reason(st), 'busy')
+
+    def test_large_shared_state_still_renders_and_prunes(self):
+        st = self.seeded()
+        with open(st, 'w') as f:
+            json.dump({'stale-' + 'a' * (2 * 1024 * 1024): {'t': 1, 'k': 200}}, f)
+        self.assertEqual([r['id'] for r in self.panel(json.loads(task('current')), st)], ['current'])
+        with open(st) as f:
+            self.assertEqual(list(json.load(f)), ['current'])
 
     def test_non_numeric_columns_falls_back_to_default_width(self):
         """columns 不是数字时按默认宽度 120 渲染，而不是一行都不出。"""

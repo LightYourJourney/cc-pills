@@ -9,6 +9,7 @@
 #   CCPILLS_JOBS=4 bash run_tests.sh     指定并行片数（默认 min(核数, 8)）
 #   UPDATE_GOLDEN=1 bash run_tests.sh render   重新生成渲染金样（有意改动渲染结果时）
 set -u
+unset CDPATH
 cd "$(dirname "${BASH_SOURCE[0]}")/tests" || exit 1
 if [ $# -gt 0 ]; then
   mods=(); for m in "$@"; do mods+=("test_$m"); done
