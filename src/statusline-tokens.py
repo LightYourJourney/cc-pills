@@ -45,11 +45,12 @@
      $/h 的追踪器按来源（账本 / stdin）分 epoch；中转站模式下没追平或读库失败时不再改喂
      stdin 费用——两种口径共用一个追踪器，切换一次即虚报几百美元每小时。
   5. 额度节奏（5h / 7d / 中转站日限额 / 网关花费限额）：速率取「窗口均速 = 已用 ÷ 窗口已过
-     时长」与「近期速率 = 已用量的 EWMA 斜率」中的较大者（偏保守），外推到重置时刻得 proj
-     与预计用完倒计时 eta。分级「现状定色、预测只提醒」：
+     时长」与「近期速率 = 已用量的 EWMA 斜率」中的较大者（偏保守），得预计用完倒计时
+     eta = 剩余额度 ÷ 速率；eta 超过距重置时长 left（重置前用不完）时视为没有 eta。
+     分级「现状定色、预测只提醒」：
        bad  = eta < URGENT[窗口]（很快就要用完）：百分比与 out 都红
        high = 已用 ≥ th[1]：百分比红，out（若有）仍黄——out 按紧迫度单独定色
-       warn = proj ≥ 100%（按节奏会在重置前用完，仅提醒）：只有 out 黄
+       warn = eta ≤ left（按节奏会在重置前用完，仅提醒）：只有 out 黄
      两种速率都不可得时只按已用 ≥ th[1] 判 high。已用 ≥ 100%（用尽）一律判 bad、
      用完倒计时写「用尽」。
      中转站日限额的窗口均速 = 当前供应商可归属今日 ÷ 自零点以来时长；网关日限额仍用
@@ -65,6 +66,7 @@
 bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一行；首行与它的 TOK_V 不符（别的
 版本写的缓存）则整份不读。各键：
   in / out 总输入、输出    rate $/h    comp compact 次数    hit 命中率%（一位小数）    msgs 消息数
+  hit0 命中率%（整数，紧凑写法用）
   q5lv q5out / q7lv q7out / dlv dout / splv spout   5h、7d、中转站日限额、网关花费限额的等级与用完倒计时
   rcost 中转站会话花费    runpriced 未计价消息数    rtoday 中转站今日    rlimit 日限额
   q5reset / q7reset 重置时刻    spwindow 网关重置时刻/周期    rdate 今日费用所属的本地日期
@@ -85,8 +87,9 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
   3. 绝不向 stdout 输出错误信息；任何异常静默吞掉。
   4. 同一 API 响应会以多行重复出现（每内容块一行），后写的行会修正 usage（首行可为全 0
      占位）。去重按 message.id（CC Switch session_usage.rs:831 同规则）：新行有 stop_reason
-     而旧行没有 → 替换；两者同有或同无 → 取 output 更大者。按差值修正总量；pending 映射
-     FIFO 上限 PEND_KEEP，挤出的贡献冻结。
+     而旧行没有 → 替换；两者同有或同无 → 取 output 更大者；同优先级、其余用量相同时
+     允许补全缺失的缓存读取量。按差值修正总量；pending 映射 FIFO 上限 PEND_KEEP，
+     挤出的贡献冻结。
   5. 状态版本只认文件自身的 v：EMPTY 自带 v，先 update 再判版本恒为真。
   6. 每个文件记录设备号、inode 和游标前 FP_BYTES 字节的 crc32；文件被替换、变短或指纹改变时，
      整体重扫。已记账的文件消失（subagent 目录被清理）同样整体重扫，总量只算还在的文件。
@@ -242,10 +245,18 @@ def parse_ts(s):
         # 账本精确到秒。先略去小数，使 3.9 也能读取任意精度的 ISO 小数秒。
         if zone.startswith(('.', ',')):
             zone = zone[1:].lstrip('0123456789')
-        if zone in ('', 'Z'):
+        if re.fullmatch(r'[+-][0-9]{2}', zone):
+            zone += '00'                       # %z 不认纯小时偏移
+        stamp = None
+        if zone not in ('', 'Z', 'z'):
+            try:
+                stamp = datetime.strptime(wall + zone, '%Y-%m-%dT%H:%M:%S%z')
+            except ValueError:
+                # 认不出的后缀（如「 UTC」）按 UTC 读前 19 位：返回 None 时调用方改用扫描时刻，
+                # 旧消息会被当成刚发生，躲过「早于库内最早记录不自算」并计进今日
+                pass
+        if stamp is None:
             stamp = datetime.fromisoformat(wall)
-        else:
-            stamp = datetime.strptime(wall + zone, '%Y-%m-%dT%H:%M:%S%z')
         return calendar.timegm(stamp.utctimetuple())
     except (ValueError, OverflowError):
         return None

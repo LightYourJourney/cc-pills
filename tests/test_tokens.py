@@ -110,6 +110,23 @@ class Counting(Base):
         out = self.fields(self.run_tok(tp, 'edit').stdout)
         self.assertEqual((out[IDX['in']], out[IDX['out']]), ('90', '80'))
 
+    def test_replaced_transcript_with_identical_size_tail_and_mtime(self):
+        """等长、同尾、连 mtime 也相同的替换，只有设备号 + inode 认得出（约束 6）。"""
+        tp = self.write('same.jsonl', [line('a', 10, 20, 'end_turn')])
+        replacement = self.write('same-new.jsonl', [line('a', 90, 80, 'end_turn')])
+        size = os.path.getsize(tp)
+        self.assertEqual(size, os.path.getsize(replacement))
+        self.assertEqual(self.t.tail_fp(tp, size), self.t.tail_fp(replacement, size))
+        self.assertEqual(self.fields(self.run_tok(tp, 'same').stdout)[IDX['in']], '10')
+        old = os.stat(tp)
+        os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+        os.replace(replacement, tp)
+        new = os.stat(tp)
+        self.assertEqual(new.st_mtime_ns, old.st_mtime_ns, '夹具前提：替换前后 mtime 一致')
+        self.assertNotEqual(new.st_ino, old.st_ino, '夹具前提：替换后是另一个 inode')
+        out = self.fields(self.run_tok(tp, 'same').stdout)
+        self.assertEqual((out[IDX['in']], out[IDX['out']]), ('90', '80'))
+
     def test_dedup_stop_reason_then_larger_output(self):
         tp = self.write('a.jsonl', [line('m1', 10, 5, None), line('m1', 10, 300, 'end_turn'),
                                     line('m1', 10, 100, None), line('m2', 20, 40, 'end_turn')])
@@ -395,6 +412,36 @@ class Counting(Base):
             st['unl'] = unl
             self.assertFalse(self.t.valid_state(st), f'unl 的{why}含孤立代理项，却没被判无效')
 
+    def test_valid_state_requires_message_count_and_last_id_to_agree(self):
+        """msgs 与 last_id 要成对：计数为 0 却记着 last_id 时，下一行同 id 的消息不会被计数；
+        计数非 0 却没有 last_id 时，同一条消息的后续行会再计一次。"""
+        def with_file(msgs, last_id):
+            st = json.loads(json.dumps(self.t.EMPTY))
+            st['files'] = {'/t.jsonl': {'off': 0, 'fp': 0, 'msgs': msgs, 'last_id': last_id}}
+            return st
+        for msgs, last_id in ((0, None), (2, 'a')):
+            self.assertTrue(self.t.valid_state(with_file(msgs, last_id)), '前提：成对的写法是合法的')
+        for msgs, last_id in ((0, 'a'), (1, None), (1, ''), (1, 7)):
+            self.assertFalse(self.t.valid_state(with_file(msgs, last_id)), (msgs, last_id))
+
+    def test_valid_state_rejects_duplicate_pending_ids_even_when_all_zero(self):
+        """去重表里同一个 id 出现两次不是本程序写出的形状。用全零的重复项：用量非零时会先被
+        「队列合计 ≤ 累计量」挡住，看不出重复 id 这一条有没有在查。"""
+        zero = [[0, 0, 0, 0, 0], False]
+        st = json.loads(json.dumps(self.t.EMPTY))
+        st['pend'] = [['a', zero]]
+        self.assertTrue(self.t.valid_state(st), '前提：单个全零项是合法的')
+        st['pend'] = [['a', zero], ['a', zero]]
+        self.assertFalse(self.t.valid_state(st), '重复的 message.id 没有被判无效')
+
+    def test_valid_state_rejects_pending_queue_longer_than_the_cap(self):
+        zero = [[0, 0, 0, 0, 0], False]
+        st = json.loads(json.dumps(self.t.EMPTY))
+        st['pend'] = [[f'm{i}', zero] for i in range(self.t.PEND_KEEP)]
+        self.assertTrue(self.t.valid_state(st), '前提：正好 PEND_KEEP 项是合法的')
+        st['pend'].append(['extra', zero])
+        self.assertFalse(self.t.valid_state(st), '去重表超过 FIFO 上限却没有被判无效')
+
     def test_time_budget_shared_across_files(self):
         tp = self.write('e.jsonl', [line('m1', 1, 1, 'end_turn')])
         for i in range(6):
@@ -433,6 +480,54 @@ class Counting(Base):
         os.symlink(real, os.path.join(self.d, 'claude-statusline-sym.json'))
         out = self.fields(self.run_tok(tp, 'sym').stdout)
         self.assertEqual((out[IDX['in']], out[IDX['out']]), ('10', '5'), '跟随了符号链接的状态文件')
+
+    def test_long_session_id_resumes_from_its_checkpoint(self):
+        """走摘要文件名的长 sid 要把完整 sid 存进断点：读回时按它核对归属，没存就每轮都对不上，
+        整体重扫、追踪器清空（$/h 永远在预热）。"""
+        sid = 'a' * 200
+        tp = self.write('long.jsonl', [line('a', 10, 5, 'end_turn')])
+        r = self.run_tok(tp, sid, 'cost=10')
+        self.assertIn('sid=' + sid, r.stdout.splitlines())
+        key = self.t.session_key(sid)
+        self.assertTrue(key.startswith('_h'), '夹具前提：200 字符的 sid 走摘要文件名')
+        first = self.state(key)
+        self.assertEqual(first.get('sid'), sid)
+        self.run_tok(tp, sid, 'cost=11')
+        self.assertEqual(self.state(key)['trk']['cost']['t0'], first['trk']['cost']['t0'],
+                         '第二轮没有沿用断点，追踪器被清空')
+
+    def test_hashed_checkpoint_of_another_session_is_discarded(self):
+        """摘要文件名可能相撞：断点里的 sid 不是本会话时不能认，否则显示的是别的会话的累计数。"""
+        sid = 'b' * 200
+        tp = self.write('other.jsonl', [line('a', 10, 5, 'end_turn')])
+        self.run_tok(tp, sid)
+        key = self.t.session_key(sid)
+        st = self.state(key)
+        st['sid'] = 'c' * 200
+        st['in'] = 999999                     # 认下这份断点时不重扫，就会输出这个值
+        with open(os.path.join(self.d, f'claude-statusline-{key}.json'), 'w') as f:
+            json.dump(st, f)
+        kv = dict(l.split('=', 1) for l in self.run_tok(tp, sid).stdout.splitlines())
+        self.assertEqual((kv.get('in'), kv.get('sid')), ('10', sid))
+
+    def test_blank_or_control_character_session_id_is_refused(self):
+        """空 sid 与带控制字符（含 C1 段的 U+0085）的 sid 不出数、不落盘。"""
+        tp = self.write('ctl.jsonl', [line('a', 10, 5, 'end_turn')])
+        for sid in ('', 'x\u0085y', 'a\tb', 'a\x7fb'):
+            with self.subTest(sid=sid):
+                self.assertEqual(self.run_tok(tp, sid).stdout, '')
+        self.assertEqual(os.listdir(self.d), ['ctl.jsonl'], '被拒绝的 sid 仍写出了状态文件')
+
+    def test_session_key_length_boundaries(self):
+        """原样使用到 180 字符为止；其余按 UTF-8 字节数，89 字节以内十六进制展开（正好 180 字符），
+        再长改用摘要。两个界限与渲染器共用，差一位两边就各读各的文件。"""
+        key = self.t.session_key
+        self.assertEqual(key('a' * 180), 'a' * 180)
+        self.assertRegex(key('a' * 181), r'^_h[0-9a-f]{16}-181$')
+        self.assertEqual(key('A' * 89), '_x' + '41' * 89)
+        self.assertRegex(key('A' * 90), r'^_h[0-9a-f]{16}-90$')
+        self.assertEqual(key('é' * 44 + 'A'), '_x' + 'c3a9' * 44 + '41')
+        self.assertRegex(key('é' * 45), r'^_h[0-9a-f]{16}-90$')
 
 
 class Incremental(Base):
@@ -567,6 +662,51 @@ class Incremental(Base):
             self.t.main()
         self.assertEqual(len(self.fields(buf.getvalue())), len(FIELDS), '文件一多就不出数')
         self.assertLessEqual(n[0], 1, '没有新内容却反复落盘')
+
+    def test_append_keeps_trackers(self):
+        """追加只续读：文件变长后 mtime 必然与断点记下的不同，这不是替换，追踪器要保留。"""
+        tp = self.write('keep.jsonl', [line('a', 10, 5, 'end_turn')])
+        self.run_tok(tp, 'keep', 'cost=10')
+        t0 = self.state('keep')['trk']['cost']['t0']
+        old = os.stat(tp)
+        with open(tp, 'a') as f:
+            f.write(line('b', 20, 7, 'end_turn') + '\n')
+        os.utime(tp, ns=(old.st_atime_ns, old.st_mtime_ns + 1_000_000_000))
+        out = self.fields(self.run_tok(tp, 'keep', 'cost=11').stdout)
+        self.assertEqual([out[IDX['in']], out[IDX['out']]], ['30', '12'])
+        self.assertEqual(self.state('keep')['trk']['cost']['t0'], t0, '追加一行就整体重扫，追踪器被清空')
+
+    def test_append_during_scan_does_not_leave_a_stale_end_mtime(self):
+        """扫描期间又有追加：游标越过了本轮 stat 到的文件尾，断点里上一轮的 end_mtime_ns 已不对应
+        任何文件尾，必须清掉。留着时下一轮「大小 = 游标、mtime 不符」被当成原地改写，整体重扫。"""
+        tp = self.write('race.jsonl', [line('a', 10, 5, 'end_turn')])
+        self.run_tok(tp, 'race', 'cost=10')
+        first = self.state('race')
+        mtime = os.stat(tp).st_mtime_ns
+        self.assertEqual(first['files'][tp].get('end_mtime_ns'), mtime, '前提：追平后记下文件尾的 mtime')
+        with open(tp, 'a') as f:
+            f.write(line('b', 20, 7, 'end_turn') + '\n')
+        orig = self.t.scan_chunk
+
+        def racing(path, *a):
+            with open(path, 'a') as f:        # stat 之后、读取之前又追加一行
+                f.write(line('c', 100, 1, 'end_turn') + '\n')
+            return orig(path, *a)
+        self.t.scan_chunk = racing
+        old_argv = sys.argv
+        sys.argv = ['x', tp, 'race', 'cost=11']
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.t.main()
+        finally:
+            sys.argv = old_argv
+        fs = self.state('race')['files'][tp]
+        self.assertEqual(fs['off'], os.path.getsize(tp), '夹具前提：这一轮把扫描期间追加的行也读完了')
+        self.assertNotIn('end_mtime_ns', fs)
+        os.utime(tp, ns=(mtime, mtime + 2_000_000_000))
+        self.assertEqual(self.io(tp, 'race'), ['130', '13', '3'])
+        self.assertEqual(self.state('race')['trk']['cost']['t0'], first['trk']['cost']['t0'],
+                         '陈旧的 end_mtime_ns 让下一轮整体重扫，追踪器被清空')
 
 
 class Trackers(Base):
@@ -824,6 +964,49 @@ class Format(Base):
         self.assertEqual(self.t.fmt_usd(10.4), '$10/h')
         self.assertEqual(self.t.fmt_usd(0.125), '$0.13/h')
         self.assertEqual(self.t.fmt_usd(12.5), '$13/h')
+
+    def test_usd_rounds_the_decimal_text_half_up(self):
+        """按屏幕上的十进制写法舍入：0.995 的二进制浮点略小于 0.995，直接转 Decimal 会落到
+        下一档并舍成 $0.99/h。"""
+        self.assertEqual(self.t.fmt_usd(0.995), '$1.0/h')
+        self.assertEqual(self.t.fmt_usd(0.015), '$0.02/h')
+
+    def usage_row(self, mid, stop, inp, out, cw, cr=None):
+        """只带给定用量字段的一行；cr=None 表示不写 cache_read_input_tokens。"""
+        usage = {'input_tokens': inp, 'output_tokens': out, 'cache_creation_input_tokens': cw}
+        if cr is not None:
+            usage['cache_read_input_tokens'] = cr
+        return json.dumps({'type': 'assistant', 'message': {'id': mid, 'stop_reason': stop, 'usage': usage}})
+
+    def totals(self, sid, rows):
+        out = self.fields(self.run_tok(self.write(sid + '.jsonl', rows), sid).stdout)
+        return out[IDX['in']], out[IDX['out']], out[IDX['hit']], out[IDX['hit0']]
+
+    def test_compact_hit_rounds_half_up(self):
+        self.assertEqual(self.totals('half', [self.usage_row('a', 'end_turn', 3, 0, 0, 197)])[2:], ('98.5', '99'))
+
+    def test_cache_write_without_read_counter_is_unknown(self):
+        """只有缓存写入、没有读取量的消息同样进分母：读取量未知，比例不能当 0% 报。"""
+        self.assertEqual(self.totals('cw', [self.usage_row('a', 'end_turn', 0, 1, 100)])[2:], ('-', '-'))
+
+    def test_message_without_input_does_not_need_a_read_counter(self):
+        """没有输入也没有缓存写入的消息不进分母，缺读取量不影响已知的比例。"""
+        rows = [self.usage_row('a', 'end_turn', 100, 1, 0, 900), self.usage_row('b', 'end_turn', 0, 5, 0)]
+        self.assertEqual(self.totals('noin', rows), ('1k', '6', '90.0', '90'))
+
+    def test_invalid_read_counter_is_unknown(self):
+        """字段在但值非法（负数）与缺失同样是未知，不能按 0 读取量算出 0%。"""
+        self.assertEqual(self.totals('neg', [self.usage_row('a', 'end_turn', 100, 1, 0, -5)])[2:], ('-', '-'))
+
+    def test_read_fill_requires_identical_usage(self):
+        """补全读取量只接受其余用量相同的块：output 更小的块不是同一份用量的补全，不能顶替。"""
+        rows = [self.usage_row('a', None, 100, 50, 0), self.usage_row('a', None, 100, 10, 0, 900)]
+        self.assertEqual(self.totals('fill', rows), ('100', '50', '-', '-'))
+
+    def test_known_read_counter_is_not_replaced_by_an_equal_block(self):
+        """读取量已知的消息不走补全：同优先级、其余用量相同的后续块不能改写它。"""
+        rows = [self.usage_row('a', 'end_turn', 100, 5, 0, 900), self.usage_row('a', 'end_turn', 100, 5, 0, 0)]
+        self.assertEqual(self.totals('known', rows), ('1k', '5', '90.0', '90'))
 
 
 class DayBounds(Base):
@@ -1156,8 +1339,8 @@ class Relay(Base):
         self.assertEqual(self.state('r1')['unl'], {})
 
     def test_overflowing_session_sum_is_not_treated_as_zero(self):
-        """账本 SUM 溢出（两条 1.5e308 相加）时 SQLite 返回 (inf,)：不能经 _finite 当成 0，
-        否则会话费用静默变成 $0.00。行放在昨天，只让会话 SUM 溢出（今日 SUM 不溢出）。"""
+        """账本 SUM 溢出（两条 1.5e308 相加）时 SQLite 返回 (inf,)：不能当成 0（_ledger_sum
+        对非有限值抛错），否则会话费用静默变成 $0.00。行放在昨天，只让会话 SUM 溢出（今日 SUM 不溢出）。"""
         now = int(time.time())
         db = self.make_db(now)
         c = sqlite3.connect(db)
@@ -1176,7 +1359,7 @@ class Relay(Base):
 
     def test_overflowing_today_sum_is_not_treated_as_zero(self):
         """别人的会话里两条 1.5e308：本会话账本和仍有限，只有今日 SUM 溢出。今日费用不能
-        经 _finite 折成 0（静默 $0.00），按读库失败隐藏账本字段。"""
+        折成 0（静默 $0.00），由 _ledger_sum 抛错、按读库失败隐藏账本字段。"""
         now = int(time.time())
         db = self.make_db(now)
         c = sqlite3.connect(db)
@@ -1452,6 +1635,62 @@ class Relay(Base):
         self.t.scan_chunk(tp, {'off': 0, 'fp': 0}, st, OrderedDict(), True, True)
         self.assertNotIn('m1', st['unl'], '被全零行替换后 st[unl] 仍残留旧非零行')
 
+    def test_parse_ts_tolerates_zone_suffixes(self):
+        """%z 认不出的写法：纯小时偏移补成 ±HH00，小写 z 同 Z，其余后缀按 UTC 读前 19 位
+        （v1.0.15 的口径）。带偏移的照常换算，逗号小数秒同点号。"""
+        now = int(time.time())
+        wall = iso_utc(now)[:19]
+        for zone, want in (('', now), ('Z', now), ('+08:00', now - 28800), ('-0330', now + 12600),
+                           ('+08', now - 28800), ('-03', now + 10800), ('z', now), ('.5z', now),
+                           (' UTC', now), ('?!', now), ('.123+08', now - 28800),
+                           (',123456789+08:00', now - 28800)):
+            self.assertEqual(self.t.parse_ts(wall + zone), want, zone)
+        for bad in (None, wall[:18], 'not a timestamp at all'):
+            self.assertIsNone(self.t.parse_ts(bad), bad)
+
+    def test_old_message_with_unrecognised_zone_is_not_counted_today(self):
+        """60 天前的消息、时间戳后缀认不出：不能改用扫描时刻——那样它躲过「早于库内最早记录
+        不自算」，还被计进今日。"""
+        now = int(time.time())
+        db = self.make_db(now)                     # 库内最早记录在 5 天前
+        wall = iso_utc(now - 86400 * 60)[:19]
+        for i, zone in enumerate(('+08', 'z', ' UTC', '?!')):
+            with self.subTest(zone=zone):
+                sid = f'zone{i}'
+                tp = self.write(sid + '.jsonl', [line('m60', 1000, 100, 'end_turn', ts=wall + zone)])
+                out = self.fields(self.run_tok(tp, sid, f'relay={db}').stdout)
+                self.assertEqual((out[IDX['rcost']], out[IDX['rtoday']]), ('0.0000', '0.0000'))
+                self.assertEqual(self.state(sid)['unl'], {})
+
+    def test_overflowing_tail_from_yesterday_hides_session_cost(self):
+        """尾部自算溢出、且那条消息在昨天：今日合计不含它，只有会话合计非有限，同样要隐藏。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("insert into model_pricing values('claude-huge', 1e308, 25, 0.5, 6.25)")
+        o = json.loads(line('mhuge', 10 ** 9, 0, 'end_turn', ts=iso_utc(self.t.day_bounds(now)[0] - 3600)))
+        o['message']['model'] = 'claude-huge'
+        out = self.fields(self.run_tok(self.write('ry.jsonl', [json.dumps(o)]), 'ry', f'relay={db}').stdout)
+        self.assertTrue(out, '非有限的尾部费用让整个会话不出数')
+        self.assertNotIn('inf', ' '.join(out).lower(), '费用字段里出现了 inf')
+        self.assertEqual(out[IDX['rcost']], '-', '会话费用非有限时仍被输出')
+
+    def test_today_total_overflowing_only_after_adding_rollup(self):
+        """明细与当日汇总各自有限（1.5e308），相加才溢出：合计同样按读库失败处理。"""
+        now = int(time.time())
+        db = self.make_db(now)
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("insert into proxy_request_logs values('big', 'other', 'p', 'claude', 'proxy', 200, ?, "
+                         "1, 1, 0, 0, '1.5e308')", (now,))
+            conn.execute('create table usage_daily_rollups(provider_id text, app_type text, date text, '
+                         'total_cost_usd text)')
+            conn.execute("insert into usage_daily_rollups values('p', 'claude', ?, '1.5e308')",
+                         (time.strftime('%Y-%m-%d', time.localtime(now)),))
+        out = self.fields(self.run_tok(self.write('rs2.jsonl', []), 'rs2', f'relay={db}').stdout)
+        self.assertTrue(out, '今日合计溢出让整个会话不出数')
+        self.assertNotIn('inf', ' '.join(out).lower(), '费用字段里出现了 inf')
+        self.assertEqual(out[IDX['rtoday']], '-', '今日合计非有限时仍被输出')
+
 
 class DailyLimit(Base):
     """日限额口径：与 CC Switch check_provider_limits 一致——只算当前供应商可归属的行。
@@ -1663,6 +1902,17 @@ class DailyLimit(Base):
         tp = self.write('glob_roll.jsonl', [])
         out = self.fields(self.run_tok(tp, 'gr1', f'relay={db}').stdout)
         self.assertEqual(out[IDX['rtoday']], '53.5000', 'today_global 漏算了当日 usage_daily_rollups')
+
+    def test_provider_today_rejects_sum_overflowing_after_rollup(self):
+        """当前供应商的明细与当日汇总各自有限、相加溢出：不能把 inf 当作日限额的分子。"""
+        now = int(time.time())
+        db = self.provider_db(now, rollup=1.5e308)
+        midnight, tomorrow = self.t.day_bounds(now)
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute("update proxy_request_logs set total_cost_usd = '1.5e308' where request_id = 'b1'")
+            with self.assertRaises(ValueError):
+                self.t.provider_today(conn, 'B', midnight, tomorrow,
+                                      time.strftime('%Y-%m-%d', time.localtime(now)))
 
     def probe(self, db):
         return subprocess.run([sys.executable, PATH, '--provider-state', db],
