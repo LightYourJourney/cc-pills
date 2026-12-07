@@ -488,11 +488,15 @@ class SubagentState(unittest.TestCase):
         stderr 写「忽略 null 字节」的警告。"""
         st = self.seeded()
         e = dict(self.env, CLAUDE_SUBAGENT_SL_STATE=st)
+        with open(st, 'rb') as f:
+            original = f.read()
         for raw in (b'not json', b'[]', b'"x"', b'{"tasks":"abc"}', b'{} {}',
                     b'{"tasks":[{"id":"a","description":"x\0y"}]}'):
             r = subprocess.run(['bash', SCRIPT], input=raw, capture_output=True, env=e, timeout=60)
-            self.assertEqual((r.returncode, r.stderr), (0, b''), raw)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b'', b''), raw)
             self.assertFalse(os.path.lexists(st + '.fail'), f'{raw!r} 被记成了写回失败')
+            with open(st, 'rb') as f:
+                self.assertEqual(f.read(), original, raw)
 
     def test_row_with_nothing_to_show_is_left_to_the_default_rendering(self):
         """没有任何可显示的段时不输出这一行（content 为空串会把行画成空白）。"""

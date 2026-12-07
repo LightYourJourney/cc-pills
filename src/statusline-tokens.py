@@ -800,14 +800,25 @@ def valid_state(d):
                      or (fs['msgs'] > 0 and isinstance(fs['last_id'], str) and fs['last_id']))):
             return False
     pend = d['pend']
-    if not isinstance(pend, list):
+    if not isinstance(pend, list) or len(pend) > PEND_KEEP:
         return False
+    pending_ids = set()
+    pending_totals = [0] * len(KEYS)
     for e in pend:                             # [message.id, [四列用量和读取量缺失标记, stop_reason]]
-        if not (isinstance(e, list) and len(e) == 2 and isinstance(e[0], str)
+        if not (isinstance(e, list) and len(e) == 2 and isinstance(e[0], str) and e[0]
                 and isinstance(e[1], list) and len(e[1]) == 2
+                and isinstance(e[1][1], bool)
                 and isinstance(e[1][0], list) and len(e[1][0]) == len(KEYS)
                 and all(nn_int(x) and x < TOK_MAX for x in e[1][0]) and e[1][0][4] <= 1):
             return False
+        if e[0] in pending_ids:
+            return False
+        pending_ids.add(e[0])
+        for i, value in enumerate(e[1][0]):
+            pending_totals[i] += value
+    # 去重替换会从累计量扣回旧块。仍在队列里的用量必须已经包含在累计量中。
+    if any(value > d[key] for key, value in zip(KEYS, pending_totals)):
+        return False
     trk = d['trk']
     if not isinstance(trk, dict):
         return False

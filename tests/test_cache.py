@@ -1444,6 +1444,25 @@ class RefreshState(unittest.TestCase):
         run('relay')
         self.assertEqual(self.calls(marker), 2, '切到中转站后仍按旧签名跳过了 token 助手')
 
+    def test_token_refresh_uses_current_thresholds_and_restores_missing_cache(self):
+        tp, env, marker = self._gap_fixture()
+        cache = os.path.join(self.sb.tmp, 'claude-sl-tok-level.cache')
+        args = ['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'level', 'sub', '-',
+                f'75,{self.now + 17999}']
+
+        def refresh():
+            subprocess.run(args, env=env, capture_output=True, check=True, timeout=60)
+            with open(cache) as f:
+                return f.read().splitlines()
+
+        self.assertIn('q5lv=ok', refresh())
+        with open(os.path.join(self.sb.cfg, 'claude-statusline.conf'), 'a') as f:
+            f.write('\nbad_at = 70\n')
+        self.assertIn('q5lv=high', refresh())
+        os.remove(cache)
+        self.assertIn('q5lv=high', refresh())
+        self.assertEqual(self.calls(marker), 3)
+
 
 class X256SemanticColors(unittest.TestCase):
     """端到端：真实 theme.py 生成的 256 色备用色号必须按各自的键复核。

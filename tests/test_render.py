@@ -234,6 +234,16 @@ class Robustness(unittest.TestCase):
             out = strip(sb.render(sb.stdin('carry'), env={'ANTHROPIC_BASE_URL': 'https://relay.example'}))
             self.assertIn('$100000000000000000.00', out)
 
+    def test_invalid_input_stream_does_not_select_a_session(self):
+        with Sandbox() as sb:
+            sb.write_tok('stream', hit='91.7')
+            payload = json.dumps(sb.stdin('stream', model='stream-model'))
+            expected = sb.render('{}')
+            for suffix in (' {}', ' broken', '\x00', '\x00{}'):
+                with self.subTest(suffix=suffix):
+                    r = sb.render(payload + suffix, raw=True)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, '', expected))
+
     def test_main_token_units_match_session_totals(self):
         with Sandbox() as sb:
             for n, want in ((2500, '3k'), (1_250_000, '1.3M'), (101_460_000, '101M'),
@@ -1097,6 +1107,9 @@ class OldBash(unittest.TestCase):
             r = subprocess.run(['/bin/bash', copy], input=json.dumps(sb.stdin(ctx=42, model='Opus\x1b[31m\u009b5.5')),
                                capture_output=True, text=True, env=sb.env, timeout=60)
             self.assertEqual(r.stdout, 'Opus[31m5.5 · 42%\n')
+            r = subprocess.run(['/bin/bash', copy], input=json.dumps(sb.stdin()) + '{}',
+                               capture_output=True, text=True, env=sb.env, timeout=60)
+            self.assertEqual((r.stdout.strip(), r.stderr, r.returncode), ('', '', 0))
             for model, window, expected in (
                 ({'bad-model': 1}, {'remaining_percentage': 24.5}, '76%'),
                 ('Opus', {'used_percentage': 105}, 'Opus · 100%'),

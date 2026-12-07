@@ -102,7 +102,8 @@ else
   mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
 fi
 
-{ input=$(cat); } 2>/dev/null   # 重定向包住整条赋值：stdin 里的 NUL 字节会让命令替换本身往 stderr 写警告
+# 合法 JSON 不含原始 NUL。read 遇到分隔符即成功，读到 EOF 则已收齐整个批次。
+if IFS= read -r -d '' input; then exit 0; fi
 
 prev='{}'
 # $(<file) 是内建读，不 fork；状态文件必须是本人的普通文件（不跟随符号链接）。

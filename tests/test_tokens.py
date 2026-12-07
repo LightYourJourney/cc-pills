@@ -364,6 +364,26 @@ class Counting(Base):
             st.update(patch)
             self.assertFalse(self.t.valid_state(st), f'{why} 的超大 token 值没有被判无效')
 
+    def test_inconsistent_pending_checkpoint_rescans_before_final_chunk(self):
+        for damage in ('stop', 'sum', 'duplicate'):
+            with self.subTest(damage=damage):
+                tp = self.write(damage + '.jsonl', [line('a', 10, 3, None)])
+                self.run_tok(tp, damage)
+                st = self.state(damage)
+                entry = st['pend'][0]
+                if damage == 'stop':
+                    entry[1][1] = 'false'
+                elif damage == 'sum':
+                    entry[1][0][0] = 99
+                else:
+                    st['pend'].append(['a', [[3, 2, 0, 0, 0], False]])
+                with open(os.path.join(self.d, f'claude-statusline-{damage}.json'), 'w') as f:
+                    json.dump(st, f)
+                with open(tp, 'a') as f:
+                    f.write(line('a', 10, 5, 'end_turn') + '\n')
+                out = self.fields(self.run_tok(tp, damage).stdout)
+                self.assertEqual([out[IDX[k]] for k in ('in', 'out', 'msgs')], ['10', '5', '1'])
+
     def test_valid_state_rejects_surrogate_unl_keys_and_models(self):
         """旧版可能把孤立代理项写进 unl。状态里遇到它要整份丢弃重扫：认下来后查账时绑定
         sqlite 会抛 UnicodeEncodeError，每轮都从同一个毒状态失败。"""

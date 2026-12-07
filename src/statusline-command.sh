@@ -30,7 +30,7 @@
 #                                           同步路径丢弃派生项，只保留 stdin 的额度百分比）
 #     $SLT/claude-sl-status.cache          （拉取时刻 epoch \t indicator，全会话共享）
 #   并发刷新幂等（同输入同输出 + mv 原子替换）；被 abort 杀掉的刷新进程由下一周期重试补上。
-#   输入（transcript 身份、大小、修改时间 / 费用 / 额度）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
+#   token 缓存仍可读、输入（transcript 属性 / 费用 / 额度及阈值）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
 #
 # 外观契约
 # --------
@@ -148,7 +148,12 @@
 # 先换用常见位置的 ≥4.2 bash 重跑，找不到就只输出「模型 · ctx%」的最简行。
 # --facts（自述模式，见下）不走守卫：它只用到 3.2 也有的语法，最坏环境里也要能回答问题。
 # 最简行与完整状态栏共用上下文百分比。+ 0 把 -0.0 归一为 0。
+read_frame() {
+  # 原始 NUL 不属于 JSON；jq 1.6 会忽略末尾的 NUL，须在交给 jq 前识别。
+  if IFS= read -r -d '' input; then input=""; fi
+}
 JQ_CONTEXT='
+  def frame: select(length == 1) | .[0] | objects;
   def obj: if type == "object" then . else {} end;
   def clamp: (if . < 0 then 0 elif . > 100 then 100 else . end) + 0;
   def ctx_percent:
@@ -162,9 +167,10 @@ if [ "${1:-}" != --facts ] && [ $(( ${BASH_VERSINFO[0]:-0} * 100 + ${BASH_VERSIN
       && exec "$b" "$0" "$@"
   done
   [ "${1:-}" = "--refresh" ] && exit 0
-  jq -r "$JQ_CONTEXT"'obj | [(.model | obj | .display_name | strings),
+  read_frame
+  jq -rs "$JQ_CONTEXT"'frame | [(.model | obj | .display_name | strings),
     (.context_window | obj | ctx_percent | numbers | tostring + "%")]
-    | map(gsub("\\p{Cc}"; "") | select(length > 0)) | join(" · ")' 2>/dev/null
+    | map(gsub("\\p{Cc}"; "") | select(length > 0)) | join(" · ")' 2>/dev/null <<< "$input"
   exit 0
 fi
 
@@ -599,14 +605,14 @@ if [ "${1:-}" = "--refresh" ]; then
 
   if [ -n "$tp" ] && [ "$tp" != "-" ] && [ -n "$sid" ] && [ "$sid" != "-" ]; then
     # 输入都没变、且距上次不足 TOK_MIN_GAP 秒 → 跳过 python
-    sig="${TOK_V}|$(transcript_sig "$tp")|${costraw}|${q5arg}|${q7arg}|${sparg}|${relayarg}"
+    sig="${TOK_V}|$(transcript_sig "$tp")|${costraw}|${q5arg}|${q7arg}|${sparg}|${relayarg}|${WARN_AT},${BAD_AT}"
     [[ $skey == _h* ]] && sig+="|${sid}"
     skipf="${SLT}/claude-sl-skip-${skey}"
     lsig=""; lts=0
     cache_ok "$skipf" && IFS=$'\t' read -r lsig lts < "$skipf"
     case "$lts" in ''|*[!0-9]*|???????????????????*) lts=0 ;; *) lts=$((10#$lts)) ;; esac
     not_future "$lts" lts
-    if [ "$sig" != "$lsig" ] || [ $((now - lts)) -ge "$TOK_MIN_GAP" ]; then
+    if [ "$sig" != "$lsig" ] || [ $((now - lts)) -ge "$TOK_MIN_GAP" ] || ! cache_ok "$tokf0"; then
       args=("th=${WARN_AT},${BAD_AT}" "fmt=${TOK_V}")
       [ "$costraw" != "-" ] && args+=("cost=${costraw}")
       [ "$q5arg" != "-" ] && args+=("q5=${q5arg}")
@@ -687,10 +693,10 @@ if [ "${1:-}" = "--refresh" ]; then
 fi
 
 # ── 同步路径：1 次 jq 提取全部字段（约束 5：空字段占位 "-"）──────────────
-IFS= read -r -d '' input || true      # 约束 17：读完 stdin 不 fork cat
+read_frame
 printf -v now '%(%s)T' -1             # 约束 17：内建取时间（EPOCHSECONDS 要 5.0，4.2–4.4 会 fork date）
 
-fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$CTX_BAD" "$JQ_CONTEXT"'
+fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$CTX_BAD" "$JQ_CONTEXT"'
   def hfmt:
     if . >= 999450000 then "\(. / 100000000 | round / 10)B"
     elif . >= 99950000 then "\(. / 1000000 | round)M"
@@ -728,7 +734,7 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
             else ($q.resets_at - $now | floor | dfmt) end),
            (if ($q.resets_at | num) == null then "-"
             else "\($q.used_percentage | clamp),\($q.resets_at + 0)" end) ] end;
-  obj as $in | ($in.context_window | obj) as $cw | ($in.prompt_cache | obj) as $p |
+  frame as $in | ($in.context_window | obj) as $cw | ($in.prompt_cache | obj) as $p |
   # period 在这里一处收口：缺失 / 不认识的周期（上游以后加别的）按没有周期处理——照常显示
   # 「限额 N%」，只是不外推节奏；类型就不对（数组 / 对象 / 数字）说明整份数据不可信，整项隐藏。
   # 这样显示与传给 token 助手的 sparg 都只会见到三个周期之一或 null。
