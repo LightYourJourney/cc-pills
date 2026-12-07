@@ -596,8 +596,12 @@ if [ "${1:-}" = "--refresh" ]; then
   not_future "$last" last
   if [ "$STATUS_PAGE" = on ] && [ $((now - last)) -ge "$STATUS_TTL" ]; then
     put "$try" status-try "$now"
-    ind=$(curl -s -m 4 "$STATUS_URL" 2>/dev/null | jq -r '.status.indicator // empty' 2>/dev/null)
-    [ -n "$ind" ] && put "${SLT}/claude-sl-status.cache" status "$now"$'\t'"$ind"
+    if ind=$(set -o pipefail
+      curl -fsS -m 4 "$STATUS_URL" 2>/dev/null | jq -ers '
+        select(length == 1) | .[0].status.indicator |
+        select(IN("none", "minor", "major", "critical", "maintenance"))' 2>/dev/null); then
+      put "${SLT}/claude-sl-status.cache" status "$now"$'\t'"$ind"
+    fi
   fi
 
   # 缓存生命周期（约束 19）：只清默认私有根，每天最多一次。find -type f 不跟随符号
@@ -730,7 +734,8 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
     ($p.hit_ratio | hit_percentages | .[]),
     # transcript 路径要原样交给后台。先编码再经过下方的制表符协议，保留换行与反斜杠。
     (($in.transcript_path | strings | select(index("\u0000") == null) | @uri) // "-"),
-    ($in.session_id // "-"),
+    # 会话标识参与选择缓存，改写控制字符或把数字转成文本会命中另一个会话。
+    (($in.session_id | strings | select(test("\\p{Cc}") | not)) // "-"),
     # 网关花费限额 rate_limits.spend_limit（官方 schema：已用可超过 100；resets_at 已过则不出现）
     (if ($sl.used_percentage | num) == null then "-" else ($sl.used_percentage | if . < 0 then 0 elif . > 999 then 999 else . + 0 end | pct | tostring) end),
     (if ($sl.used_percentage | num) == null or ($sl.resets_at | num) == null or $sl.period == null then "-"

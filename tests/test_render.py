@@ -335,6 +335,15 @@ class Robustness(unittest.TestCase):
             o3 = strip(sb.render(sb.stdin('nd', q5=40, q7=60), cols=55))
             self.assertIn('7d', o3, '风险态 7d 在窄屏被 drop 了')
 
+    def test_invalid_session_id_does_not_select_another_sessions_cache(self):
+        with Sandbox() as sb:
+            sb.write_tok('123', hit='91.7')
+            for sid in (123, '1\x0023'):
+                out = strip(sb.render(sb.stdin(sid=sid, prompt_cache={'hit_ratio': 0.5}), cols=240))
+                self.assertIn('进程 hit 50.0%', out)
+                self.assertNotIn('91.7%', out)
+            self.assertIn('hit 91.7%', strip(sb.render(sb.stdin(sid='123'), cols=240)))
+
     def test_empty_string_fields_do_not_shift(self):
         with Sandbox() as sb:
             d = sb.stdin(q5=58)

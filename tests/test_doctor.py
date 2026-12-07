@@ -1020,6 +1020,12 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '缓存/状态页'), 'WARN')
         self.assertIn('损坏', self.sb.detail(r, '缓存/状态页'))
 
+    def test_unknown_status_indicator_warns_even_when_fresh(self):
+        self.sb.healthy()
+        with open(os.path.join(self.sb.cache, 'claude-sl-status.cache'), 'w') as f:
+            f.write(f'{int(time.time())}\tunexpected\n')
+        self.assertEqual(self.sb.status(self.sb.run(), '缓存/状态页'), 'WARN')
+
     def test_status_page_off_skips_cache_check(self):
         self.sb.healthy()
         with open(os.path.join(self.sb.cfg, 'claude-statusline.conf'), 'w') as f:

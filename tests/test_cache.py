@@ -1172,6 +1172,31 @@ class RefreshState(unittest.TestCase):
             self.assertNotEqual(seen, str(stale), 'curl 启动时尝试时刻还没写：并发会话会各拉一次')
             self.assertGreaterEqual(int(seen), int(time.time()) - 60)
 
+    def test_failed_or_invalid_status_response_preserves_last_alert(self):
+        with Sandbox(conf_extra='status_page = on', status='major') as sb:
+            b = os.path.join(sb.dir, 'fake-status')
+            os.mkdir(b)
+            curl = os.path.join(b, 'curl')
+            with open(curl, 'w') as f:
+                f.write('#!/bin/sh\nprintf "%s" "$RESPONSE"\nexit "$CURL_RC"\n')
+            os.chmod(curl, 0o755)
+            path = os.path.join(sb.tmp, 'claude-sl-status.cache')
+            good = json.dumps({'status': {'indicator': 'none'}})
+            for body, rc in ((good, 18), (good + '\n' + good, 0),
+                             (json.dumps({'status': {'indicator': 'unrecognized'}}), 0), (good, 0)):
+                with self.subTest(body=body, rc=rc):
+                    with open(path, 'w') as f:
+                        f.write(f'{sb.now - 30}\tmajor\n')
+                    os.unlink(os.path.join(sb.tmp, 'claude-sl-status.try'))
+                    sb.refresh(sb.repo, env={'PATH': b + os.pathsep + sb.env['PATH'],
+                                             'RESPONSE': body, 'CURL_RC': str(rc)})
+                    with open(path) as f:
+                        value = f.read()
+                    if body == good and rc == 0:
+                        self.assertEqual(value.strip().split('\t')[-1], 'none')
+                    else:
+                        self.assertEqual(value, f'{sb.now - 30}\tmajor\n')
+
     def test_future_status_try_timestamp_still_fetches(self):
         """拉取尝试时刻落在未来（时钟回拨）：按 0 处理，否则状态页在回拨期间永远不再请求。"""
         with Sandbox(conf_extra='status_page = on') as sb:

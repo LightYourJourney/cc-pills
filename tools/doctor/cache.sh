@@ -253,9 +253,9 @@ else
   st_ts=""; st_ind=""; { IFS=$'\t' read -r st_ts st_ind < "$stf"; } 2>/dev/null
   case "$st_ts" in
     ''|*[!0-9]*|???????????????????*) res WARN 缓存/状态页 "状态缓存格式损坏：服务状态项会被隐藏" "删掉它，后台会重新拉取" ;;
-    *) if [ -z "$st_ind" ]; then
-         res WARN 缓存/状态页 "状态缓存缺少 indicator：服务状态项会被隐藏" "删掉它，后台会重新拉取"
-       else
+    *) case "$st_ind" in
+       '') res WARN 缓存/状态页 "状态缓存缺少 indicator：服务状态项会被隐藏" "删掉它，后台会重新拉取" ;;
+       none|minor|major|critical|maintenance)
          st_t=$((10#$st_ts))
          if [ "$st_t" -gt "$NOW" ]; then
            res WARN 缓存/状态页 "状态缓存时间戳在未来（疑似时钟回拨），按过期处理：服务状态项被隐藏" \
@@ -269,7 +269,9 @@ else
              res PASS 缓存/状态页 "${age}s 前更新"
            fi
          fi
-       fi ;;
+         ;;
+       *) res WARN 缓存/状态页 "状态缓存的 indicator 无效：服务状态项会被隐藏" "确认后台能从状态页取得有效响应" ;;
+       esac ;;
   esac
 fi
 
