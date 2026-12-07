@@ -70,6 +70,18 @@ class Base(unittest.TestCase):
 
 
 class Counting(Base):
+    def test_relative_transcript_checkpoint_identifies_the_source_directory(self):
+        first = self.write('first/log.jsonl', [line('a', 10, 20, 'end_turn')])
+        second = self.write('second/log.jsonl', [line('b', 30, 40, 'end_turn')])
+        for path, expected in ((first, ('10', '20')), (second, ('30', '40'))):
+            r = subprocess.run([sys.executable, PATH, 'log.jsonl', 'relative'], cwd=os.path.dirname(path),
+                               env=self.env, capture_output=True, text=True, check=True, timeout=60)
+            out = self.fields(r.stdout)
+            self.assertEqual((out[IDX['in']], out[IDX['out']]), expected)
+            recorded = self.state('relative')['files']
+            self.assertEqual(list(recorded), [os.path.realpath(path)])
+            self.assertIn('tp=' + os.path.realpath(path), r.stdout.splitlines())
+
     def test_changed_main_transcript_excludes_previous_existing_file(self):
         first = self.write('first.jsonl', [line('a', 1, 2, None)])
         second = self.write('second.jsonl', [line('b', 3, 4, None)])
@@ -77,6 +89,26 @@ class Counting(Base):
         out = self.fields(self.run_tok(second, 'moved').stdout)
         self.assertEqual(out[IDX['in']], '3')
         self.assertEqual(set(self.state('moved')['files']), {second})
+
+    def test_replaced_transcript_with_identical_size_and_tail(self):
+        tp = self.write('session.jsonl', [line('a', 10, 20, 'end_turn')])
+        replacement = self.write('replacement.jsonl', [line('a', 90, 80, 'end_turn')])
+        size = os.path.getsize(tp)
+        self.assertEqual(size, os.path.getsize(replacement))
+        self.assertEqual(self.t.tail_fp(tp, size), self.t.tail_fp(replacement, size))
+        self.assertEqual(self.fields(self.run_tok(tp, 'replace').stdout)[IDX['in']], '10')
+        os.replace(replacement, tp)
+        out = self.fields(self.run_tok(tp, 'replace').stdout)
+        self.assertEqual((out[IDX['in']], out[IDX['out']]), ('90', '80'))
+
+    def test_same_size_in_place_edit_before_fingerprint(self):
+        tp = self.write('edit.jsonl', [line('a', 10, 20, 'end_turn')])
+        self.assertEqual(self.fields(self.run_tok(tp, 'edit').stdout)[IDX['in']], '10')
+        old = os.stat(tp)
+        self.write('edit.jsonl', [line('a', 90, 80, 'end_turn')])
+        os.utime(tp, ns=(old.st_atime_ns, old.st_mtime_ns + 1_000_000_000))
+        out = self.fields(self.run_tok(tp, 'edit').stdout)
+        self.assertEqual((out[IDX['in']], out[IDX['out']]), ('90', '80'))
 
     def test_dedup_stop_reason_then_larger_output(self):
         tp = self.write('a.jsonl', [line('m1', 10, 5, None), line('m1', 10, 300, 'end_turn'),
@@ -184,7 +216,8 @@ class Counting(Base):
         """单行超过一整片时跳过着读、仍要推进游标：不推进就永远读回同一片，该文件后面
         的行再也读不到（每轮刷新都卡在这里，会话永久停更）。"""
         good = line('m2', 20, 40, 'end_turn')
-        tp = self.write('big.jsonl', ['x' * 1000, good])       # 第一行 1000 B，远长于下面的一片
+        # 超长坏行的尾部恰好是完整 JSON；从分片边界恢复不能把它误当独立消息。
+        tp = self.write('big.jsonl', ['x' * 1000 + line('bogus', 777, 888, 'end_turn'), good])
         self.assertLess(len(good), 500, '夹具前提：普通行短于一片，才能被正常读到')
         self.t.MAX_CHUNK = 500
         st, fs = json.loads(json.dumps(self.t.EMPTY)), {'off': 0, 'fp': 0}
@@ -269,11 +302,12 @@ class Counting(Base):
     def test_old_state_version_rescans_message_count(self):
         """状态版本升级后必须整体重扫，否则消息数只从升级那一刻起算（线上曾显示 1）。"""
         tp = self.write('v.jsonl', [line('a', 1, 1, 'end_turn'), line('b', 1, 1, 'end_turn')])
-        off = os.path.getsize(tp)
+        self.run_tok(tp, 'v1')
+        state = self.state('v1')
+        state['v'] -= 1
+        state['files'][tp]['msgs'] = 1  # 保留正确的游标、文件身份和指纹，只有版本会触发重扫
         with open(os.path.join(self.d, 'claude-statusline-v1.json'), 'w') as f:
-            # 指纹必须写对：fp 不符也会触发重扫，会掩盖「版本检查失效」
-            json.dump({'v': self.t.STATE_V - 1,
-                       'files': {tp: {'off': off, 'fp': self.t.tail_fp(tp, off)}}}, f)
+            json.dump(state, f)
         self.assertEqual(self.fields(self.run_tok(tp, 'v1').stdout)[IDX['msgs']], '2')
 
     def test_broken_state_shape_rescans_instead_of_stalling(self):
@@ -551,7 +585,7 @@ class Trackers(Base):
         self.assertEqual(out[IDX['rate']], '-', 'cost=nan 不得污染 rate 输出')
 
     def test_subsecond_cost_spike_keeps_state_reusable(self):
-        st = {'trk': {}}
+        st = dict(self.t.EMPTY, trk={})
         self.t.track(st, 'cost', 0.0, 1000)
         self.t.track(st, 'cost', 1e308, 1000.25)
         self.assertTrue(self.t.valid_state(st))
@@ -710,6 +744,20 @@ class Format(Base):
         with open(child, 'a') as f:
             f.write(json.dumps(missing) + '\n')
         self.assertEqual(read_hit(), ('75.0', '75'))  # 900 / (100 + 100 + 100 + 900)
+
+    def test_incomplete_checkpoint_rebuilds_unknown_cache_reads(self):
+        row = json.loads(line('a', 100, 1, 'end_turn'))
+        del row['message']['usage']['cache_read_input_tokens']
+        tp = self.write('missing-read.jsonl', [json.dumps(row)])
+        sid = 'incomplete'
+        self.assertEqual(self.fields(self.run_tok(tp, sid).stdout)[IDX['hit']], '-')
+        state = self.state(sid)
+        del state['unknown_reads']
+        with open(os.path.join(self.d, f'claude-statusline-{sid}.json'), 'w') as f:
+            json.dump(state, f)
+        out = self.fields(self.run_tok(tp, sid).stdout)
+        self.assertEqual((out[IDX['in']], out[IDX['hit']]), ('100', '-'))
+        self.assertEqual(self.state(sid)['unknown_reads'], 1)
 
     def test_zero_read_counter_and_empty_denominator(self):
         tp = self.write('empty.jsonl', [line('m', 0, 8, 'end_turn')])

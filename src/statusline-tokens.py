@@ -88,7 +88,7 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
      而旧行没有 → 替换；两者同有或同无 → 取 output 更大者。按差值修正总量；pending 映射
      FIFO 上限 PEND_KEEP，挤出的贡献冻结。
   5. 状态版本只认文件自身的 v：EMPTY 自带 v，先 update 再判版本恒为真。
-  6. 每个文件记录游标前 FP_BYTES 字节的 crc32；不符说明文件被原地改写（变短之外的情形），
+  6. 每个文件记录设备号、inode 和游标前 FP_BYTES 字节的 crc32；文件被替换、变短或指纹改变时，
      整体重扫。已记账的文件消失（subagent 目录被清理）同样整体重扫，总量只算还在的文件。
   7. 只读打开 CC Switch 数据库（mode=ro），且只在中转站模式下访问。
   8. 预筛子串只用来跳过不相干的行：含 "compact_boundary" 的行先确认真是 compact 行才跳过，
@@ -120,7 +120,7 @@ PEND_KEEP = 4096              # 去重 pending 映射的 FIFO 上限（见约束
 TOK_MAX = 2 ** 53
 SUM_MAX = 2 ** 100
 FP_BYTES = 64                 # 尾部指纹字节数（约束 6）
-STATE_V = 10                  # v10 区分缓存读取量缺失与显式零，升级后在后台重扫
+STATE_V = 11                  # v11 在游标中记录文件身份，旧断点在后台重建一次
 PROXY_DEDUP_WINDOW = 600      # 与 CC Switch SESSION_PROXY_DEDUP_WINDOW_SECONDS 一致
 PROXY_SETTLE = 900            # 消息发出超过此秒数仍匹配不到代理行，不再反复查
 
@@ -240,11 +240,21 @@ def parse_ts(s):
 def scan_chunk(path, fs, st, pend, main, track_unl):
     """从 fs['off'] 读一片并累加进 st；返回是否已追平该文件尾。"""
     with open(path, 'rb') as f:
-        f.seek(fs['off'])
+        # 旧断点也可能落在超长行中间。前一字节决定当前游标是否在行首。
+        off = fs['off']
+        f.seek(max(0, off - 1))
+        skip_prefix = off > 0 and f.read(1) != b'\n'
         raw = f.read(MAX_CHUNK)
     caught_up = len(raw) < MAX_CHUNK           # 读不满一片 = 已到当时的文件尾
+    if skip_prefix:
+        first = raw.find(b'\n')
+        if first < 0:
+            fs['off'] += len(raw)
+            return caught_up
+        fs['off'] += first + 1
+        raw = raw[first + 1:]
     nl = raw.rfind(b'\n')                      # 末尾不完整行留给下次
-    if nl < 0 and not caught_up:               # 单行超过一整片：跳过，否则游标永不前进
+    if nl < 0 and len(raw) == MAX_CHUNK:       # 单行占满一整片：跳过，否则游标永不前进
         fs['off'] += len(raw)
         return False
     raw = raw[:nl + 1] if nl >= 0 else b''
@@ -759,13 +769,13 @@ def valid_state(d):
     写回是原子替换，正常路径产不出坏形状；这里挡的是手工编辑、磁盘异常，以及将来
     改了结构却忘升 STATE_V——那时的坏形状会让下面每一轮都抛异常：同步路径只看到
     「助手没有输出」，于是该会话永久不出数，且没有任何提示。重扫最多多花几秒。"""
-    if not isinstance(d, dict):
+    if not isinstance(d, dict) or not EMPTY.keys() <= d.keys():
         return False
     if d.get('ledger_db') is not None and not isinstance(d.get('ledger_db'), str):
         return False
-    if not all(nn_int(d.get(k, 0)) and d.get(k, 0) < SUM_MAX for k in KEYS) or not nn_int(d.get('comp', 0)):
+    if not all(nn_int(d[k]) and d[k] < SUM_MAX for k in KEYS) or not nn_int(d['comp']):
         return False
-    files = d.get('files', {})
+    files = d['files']
     if not isinstance(files, dict):
         return False
     for p, fs in files.items():
@@ -774,7 +784,7 @@ def valid_state(d):
                 and nn_int(fs.get('msgs', 0))
                 and (fs.get('last_id') is None or isinstance(fs.get('last_id'), str))):
             return False
-    pend = d.get('pend', [])
+    pend = d['pend']
     if not isinstance(pend, list):
         return False
     for e in pend:                             # [message.id, [四列用量和读取量缺失标记, stop_reason]]
@@ -783,14 +793,14 @@ def valid_state(d):
                 and isinstance(e[1][0], list) and len(e[1][0]) == len(KEYS)
                 and all(nn_int(x) and x < TOK_MAX for x in e[1][0]) and e[1][0][4] <= 1):
             return False
-    trk = d.get('trk', {})
+    trk = d['trk']
     if not isinstance(trk, dict):
         return False
     for t in trk.values():                     # track() / rate() 直接取这四个键
         if not (isinstance(t, dict) and all(num(t.get(x)) for x in ('ew', 'lt', 'lv', 't0'))
                 and t['lt'] >= t['t0'] and t['lv'] >= 0):
             return False
-    unl = d.get('unl', {})
+    unl = d['unl']
     if not isinstance(unl, dict):
         return False
     for mid, row in unl.items():               # 按位置存 8 列，见 U_*
@@ -811,6 +821,9 @@ def main():
     if sys.argv[1] == '--provider-state':
         return provider_probe(sys.argv[2])
     path, sid = sys.argv[1], sys.argv[2]
+    if not os.path.isabs(path):
+        # doctor 与缓存清理可能从别的目录运行。保留路径内的符号链接及 .. 语义。
+        path = os.path.join(os.getcwd(), path)
     kv = dict(a.split('=', 1) for a in sys.argv[3:] if '=' in a)
 
     def nums(k):
@@ -842,14 +855,16 @@ def main():
             st.update(loaded)
     except Exception:
         pass
-    file_sizes = {p: os.path.getsize(p) for p in transcript_files(path)}
+    file_stats = {p: os.stat(p) for p in transcript_files(path)}
     # 路径移走但旧文件仍在，或首次接入账本时，旧游标不再代表这次要统计的文件与尾部。
     rebuild_ledger = db and (db != st.get('ledger_db') or st.get('ledger_v') != 1)
-    if not st['files'].keys() <= file_sizes.keys() or rebuild_ledger:
+    if not st['files'].keys() <= file_stats.keys() or rebuild_ledger:
         st = dict(EMPTY)
-    for p, size in file_sizes.items():         # 约束 6：变短或原地改写 → 整体重扫
+    for p, info in file_stats.items():         # 约束 6：替换、变短或游标处的内容变化 → 整体重扫
         fs = st['files'].get(p)
-        if fs and (size < fs['off'] or tail_fp(p, fs['off']) != fs['fp']):
+        if fs and (fs.get('file_id') != [info.st_dev, info.st_ino] or info.st_size < fs['off']
+                   or (info.st_size == fs['off'] and fs.get('end_mtime_ns', info.st_mtime_ns) != info.st_mtime_ns)
+                   or tail_fp(p, fs['off']) != fs['fp']):
             st = dict(EMPTY)
             break
     st['ledger_db'] = db
@@ -864,14 +879,19 @@ def main():
         if scanned:                            # 只有游标动过的文件要重算指纹，其余沿用状态里的
             fs = st['files'][scanned]
             fs['fp'] = tail_fp(scanned, fs['off'])
+            info = file_stats[scanned]
+            if fs['off'] == info.st_size:
+                fs['end_mtime_ns'] = info.st_mtime_ns
+            else:
+                fs.pop('end_mtime_ns', None)  # 分片中途或扫描期间又有追加，尚无对应文件尾的时间
         st['pend'] = list(pend.items())
         save(state_path, st)
 
     t0 = time.monotonic()
     caught_up = True
-    for p, size in file_sizes.items():
-        fs = st['files'].setdefault(p, {'off': 0, 'fp': 0})
-        if fs['off'] == size:
+    for p, info in file_stats.items():
+        fs = st['files'].setdefault(p, {'off': 0, 'fp': 0, 'file_id': [info.st_dev, info.st_ino]})
+        if fs['off'] == info.st_size:
             continue
         if time.monotonic() - t0 >= TIME_BUDGET:   # 约束 1：预算跨文件共用
             caught_up = False

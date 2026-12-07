@@ -719,6 +719,21 @@ class Install(unittest.TestCase):
                          '缺源文件时留下了备份')
         self.assertFalse(os.path.exists(os.path.join(self.dest, 'statusline-theme.py')))
 
+    def test_missing_requested_config_template_does_not_partly_install(self):
+        repo = os.path.join(self.d, 'repo')
+        os.mkdir(repo)
+        shutil.copy(INSTALL, repo)
+        for part in ('src', 'tools'):
+            os.symlink(os.path.join(REPO, part), os.path.join(repo, part))
+        command = ['bash', os.path.join(repo, 'install.sh'), '--with-conf']
+        r = subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(os.listdir(self.dest), [])
+        with open(os.path.join(self.cfg, 'claude-statusline.conf'), 'w') as f:
+            f.write('theme = nord\n')
+        r = subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_installed_files_are_executable(self):
         """安装副本要能直接执行；漏掉 chmod 时两个 .py 助手会保持源码的 0644。"""
         self.assertEqual(self.run_sh('--with-subagent').returncode, 0)

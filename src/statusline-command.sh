@@ -30,7 +30,7 @@
 #                                           同步路径丢弃派生项，只保留 stdin 的额度百分比）
 #     $SLT/claude-sl-status.cache          （拉取时刻 epoch \t indicator，全会话共享）
 #   并发刷新幂等（同输入同输出 + mv 原子替换）；被 abort 杀掉的刷新进程由下一周期重试补上。
-#   输入（transcript 大小 / 费用 / 额度）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
+#   输入（transcript 身份、大小、修改时间 / 费用 / 额度）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
 #
 # 外观契约
 # --------
@@ -235,6 +235,8 @@ ITEM_IDS=" dir git gitst model ctx ctxin q5 q5r q5out q7 q7r q7out cost rate day
 # ── 用户配置文件（覆盖上面的参数与优先级；不存在则全用默认）──────────────
 # 格式：每行「键 = 值」，# 开头为注释。只认白名单里的键，值不合法则忽略——
 # 用 read 逐行解析而非 source，配置文件里的任何内容都不会被当作代码执行。
+# 后台进程从工作区启动，沿用前台实际读到的配置目录。
+case ${XDG_CONFIG_HOME:-} in ''|/*) ;; *) XDG_CONFIG_HOME=${PWD%/}/$XDG_CONFIG_HOME ;; esac
 SL_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf"
 # CONF_UNKNOWN / CONF_BAD 记下不认识的键与不合法的值：渲染照旧忽略它们，--facts 把它们报给诊断工具。
 CONF_READ=0; CONF_UNKNOWN=""; CONF_BAD=""
@@ -323,10 +325,10 @@ fi
 # 约束 12：mtime / size。macOS 直接调 /usr/bin/stat（BSD）；其余先 GNU 后 BSD
 if [ "${OSTYPE#darwin}" != "$OSTYPE" ] && [ -x /usr/bin/stat ]; then
   mtime() { /usr/bin/stat -f %m "$1" 2>/dev/null; }
-  fsize() { /usr/bin/stat -f %z "$1" 2>/dev/null; }
+  transcript_sig() { /usr/bin/stat -Lf %d:%i:%z:%m -- "$1" 2>/dev/null; }
 else
   mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
-  fsize() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null; }
+  transcript_sig() { stat -Lc %d:%i:%s:%Y -- "$1" 2>/dev/null || stat -Lf %d:%i:%z:%m -- "$1" 2>/dev/null; }
 fi
 # 缓存读取前确认：是普通文件、可读、不是符号链接、且属于当前用户。跨用户预置的同名
 # 文件一律不读（-f / -r / -L / -O 都是内建，不 fork）。
@@ -564,7 +566,7 @@ if [ "${1:-}" = "--refresh" ]; then
 
   if [ -n "$tp" ] && [ "$tp" != "-" ] && [ -n "$sid" ] && [ "$sid" != "-" ]; then
     # 输入都没变、且距上次不足 TOK_MIN_GAP 秒 → 跳过 python
-    sig="$(fsize "$tp")|${costraw}|${q5arg}|${q7arg}|${sparg}|${relayarg}"
+    sig="$(transcript_sig "$tp")|${costraw}|${q5arg}|${q7arg}|${sparg}|${relayarg}"
     skipf="${SLT}/claude-sl-skip-${skey}"
     lsig=""; lts=0
     cache_ok "$skipf" && IFS=$'\t' read -r lsig lts < "$skipf"
@@ -638,7 +640,7 @@ if [ "${1:-}" = "--refresh" ]; then
           if [ -z "$p" ]; then rm -f "$f"; break; fi
           [ -e "$p" ] && break
         done < <(jq -sj 'select(length == 1) | .[0].files | objects | keys_unsorted |
-          select(all(.[]; length > 0 and index("\u0000") == null)) |
+          select(all(.[]; startswith("/") and index("\u0000") == null)) |
           (.[] + "\u0000"), "\u0000"' "$f" 2>/dev/null)
       done
     fi

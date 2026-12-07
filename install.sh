@@ -112,6 +112,11 @@ install)
   # 先把线上副本备份、再 cp 失败），留下半装状态和一个多余备份
   # 目标路径同理：某个是目录 / 非普通文件时逐个处理会先覆盖前面的、到它才失败，主脚本与
   # 助手版本错开（12-01 用户裁定整体拒绝）。断链与指向普通文件的链接照常处理，不算不可用。
+  example=$REPO/config/claude-statusline.conf.example
+  if [ "$WITH_CONF" = 1 ] && [ ! -e "$CONF" ] && [ ! -L "$CONF" ] &&
+     { [ ! -f "$example" ] || [ ! -r "$example" ]; }; then
+    echo "示例配置缺失或不可读：${example}，未安装任何副本" >&2; exit 1
+  fi
   for f in "${FILES[@]}"; do
     [ -f "$REPO/src/$f" ] || { echo "缺少源文件：$REPO/src/${f}（需要在完整的仓库里运行），未安装任何副本" >&2; exit 1; }
     dst=$DEST/$f
@@ -146,7 +151,7 @@ install)
     if [ -e "$CONF" ] || [ -L "$CONF" ]; then
       echo "  配置已存在，未覆盖：$CONF"
     else
-      if mkdir -p "$(dirname "$CONF")" && cp "$REPO/config/claude-statusline.conf.example" "$CONF"; then
+      if mkdir -p "$(dirname "$CONF")" && cp "$example" "$CONF"; then
         echo "  已写入示例配置 → $CONF"
       else
         echo "  写入示例配置失败：$CONF" >&2; rc=1

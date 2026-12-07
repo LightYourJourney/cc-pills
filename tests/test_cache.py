@@ -527,7 +527,12 @@ class Lifecycle(CacheBase):
         with open(dead, 'w') as f:
             json.dump({'v': 9, 'files': {os.path.join(self.d, 'gone.jsonl'): {'off': 3}}}, f)
         self.old(dead, days=400)
+        legacy = os.path.join(p, 'claude-statusline-relative.json')
+        with open(legacy, 'w') as f:
+            json.dump({'v': 9, 'files': {'old/project.jsonl': {}, '/missing/abs.jsonl': {}}}, f)
+        self.old(legacy, days=400)
         self.refresh(self.env)
+        self.assertTrue(os.path.exists(legacy), '无法解析旧相对路径时误删了断点')
         self.assertTrue(os.path.exists(state), 'transcript 仍在的会话状态被清理了')
         self.assertFalse(os.path.exists(dead), 'transcript 已不存在的死会话状态没有被清理')
 
@@ -1064,13 +1069,19 @@ class RefreshState(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(other, 'slt')),
                              '相对路径被带到了 cd 之后的目录')
 
-    def test_relative_slt_reaches_the_spawned_refresh_as_absolute(self):
-        """同步路径先 cd 到工作目录、最后才派生后台刷新：环境里的 CLAUDE_SL_TMP 还是相对路径的话，
-        刷新进程会对着工作目录解析它，找不到缓存根就直接退出，git 缓存永远写不出来。"""
+    def test_relative_cache_and_config_reach_the_spawned_refresh(self):
+        """同步路径切到工作目录后派生刷新进程，后台仍应使用启动时的缓存根、主题和状态页设置。"""
         with Sandbox(conf_extra='status_page = off') as sb:
             base, other = os.path.join(sb.dir, 'base'), os.path.join(sb.dir, 'other')
             slt = os.path.join(base, 'slt')
             os.makedirs(slt, mode=0o700)
+            os.mkdir(os.path.join(base, 'cfg'))
+            with open(os.path.join(base, 'cfg', 'claude-statusline.conf'), 'w') as f:
+                f.write('theme = nord\nstatus_page = off\n')
+            marker = os.path.join(base, 'unexpected-network')
+            with open(os.path.join(base, 'curl'), 'w') as f:
+                f.write('#!/bin/sh\n: > "$NETWORK_MARKER"\n')
+            os.chmod(os.path.join(base, 'curl'), 0o755)
             os.makedirs(other)
             subprocess.run(['git', 'init', '-q', '.'], cwd=other, check=True, timeout=60, env=sb.env)
             env = {k: v for k, v in sb.env.items() if k != 'CLAUDE_SL_NO_REFRESH'}
@@ -1079,7 +1090,8 @@ class RefreshState(unittest.TestCase):
                 f.write('{}\n')
             stdin = sb.stdin(cwd=other, transcript_path=tp)
             r = subprocess.run(['bash', SCRIPT], input=json.dumps(stdin), cwd=base,
-                               env=dict(env, CLAUDE_SL_TMP='slt', COLUMNS='200'),
+                               env=dict(env, CLAUDE_SL_TMP='slt', XDG_CONFIG_HOME='cfg', COLUMNS='200',
+                                        NETWORK_MARKER=marker, PATH=base + os.pathsep + env['PATH']),
                                capture_output=True, text=True, timeout=60)
             self.assertEqual((r.returncode, r.stderr), (0, ''))
             deadline = time.time() + 20
@@ -1093,6 +1105,10 @@ class RefreshState(unittest.TestCase):
                 self.fail(f'后台刷新没把 git 缓存写进 base/slt（或锁没放）：{os.listdir(slt)}')
             with open(os.path.join(slt, 'claude-statusline-t1.json')) as f:
                 self.assertIn(tp, json.load(f)['files'])
+            self.assertFalse(os.path.exists(marker), '后台丢失 status_page=off 后尝试联网')
+            palette = next(f for f in files if f.startswith('claude-sl-theme-') and f.endswith('.cache'))
+            with open(os.path.join(slt, palette)) as f:
+                self.assertTrue(f.readline().startswith('THEME=nord/'))
             with open(os.path.join(slt, 'claude-sl-tok-t1.cache')) as f:
                 cache = f.read().splitlines()
             self.assertIn('tp=', cache)
@@ -1299,10 +1315,12 @@ class RefreshState(unittest.TestCase):
                                                 'cache_read_input_tokens': 0}}})
         with open(tp, 'w') as f:
             f.write(row + '\n')
+        link = os.path.join(self.sb.dir, 'current.jsonl')
+        os.symlink(tp, link)
         env, marker = self.fake_python(f'exec "{sys.executable}" "$@"')
 
         def run():
-            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'gap', 'sub', '1.5'],
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, link, 'gap', 'sub', '1.5'],
                            env=env, capture_output=True, timeout=60)
         run()
         self.assertEqual(self.calls(marker), 1)
@@ -1313,6 +1331,15 @@ class RefreshState(unittest.TestCase):
             f.write(row.replace('"m1"', '"m2"') + '\n')
         run()
         self.assertEqual(self.calls(marker), 2, 'transcript 变了却没有重跑 token 助手')
+
+        replacement = tp + '.new'
+        with open(tp) as src, open(replacement, 'w') as dst:
+            dst.write(src.read().replace('"input_tokens": 10', '"input_tokens": 90'))
+        os.replace(replacement, tp)
+        run()
+        self.assertEqual(self.calls(marker), 3, '目标被等长文件替换后仍沿用旧统计')
+        with open(os.path.join(self.sb.tmp, 'claude-sl-tok-gap.cache')) as f:
+            self.assertIn('in=180', f.read().splitlines())
 
     def _gap_fixture(self):
         """一条 transcript + 假 python（计数后转给真解释器），返回 (tp, env, marker)。"""

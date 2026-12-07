@@ -107,6 +107,8 @@ collect_session_paths() {  # 把存在的路径追加到批量 stat 参数；没
   if [ "${#paths[@]}" -eq 0 ]; then stale_live[owner]=1; return; fi
   stale_live[owner]=0
   for p in "${paths[@]}"; do
+    # 旧断点没有记录工作目录，无法从 doctor 的 cwd 判断相对路径是否仍活跃。
+    case $p in /*) ;; *) stale_live[owner]=1; return ;; esac
     [ -e "$p" ] || continue
     n_arg=$((n_arg + 1)); arg_path[n_arg]=$p; arg_owner[n_arg]=$owner
   done

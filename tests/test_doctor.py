@@ -890,6 +890,25 @@ class Doctor(unittest.TestCase):
             f.write(f'{int(time.time() - TOK_STALE - 60)}\n')
         return tp
 
+    def test_symlink_transcript_uses_target_age_and_size(self):
+        env = self.sb.healthy(tok_age=None)
+        link = self.stale_cache('doctor', transcript_age=TOK_STALE + 60)
+        target = link + '.real'
+        os.rename(link, target)
+        os.symlink(target, link)
+        r = self.sb.run('--transcript', link, env=env)
+        self.assertEqual(self.sb.status(r, '缓存/token'), 'PASS')
+        self.assertIn('3 字节', self.sb.detail(r, '数据/transcript'))
+        old = time.time() - TOK_STALE - 60
+        os.utime(link, (old, old), follow_symlinks=False)
+        os.utime(target, None)
+        self.assertEqual(self.sb.status(self.sb.run(env=env), '缓存/token'), 'WARN')
+
+    def test_legacy_relative_transcript_cannot_establish_inactivity(self):
+        env = self.sb.healthy(tok_age=TOK_STALE + 60)
+        self.session_state(body=json.dumps({'files': {'relative/transcript.jsonl': {}}}))
+        self.assertEqual(self.sb.status(self.sb.run(env=env), '缓存/token'), 'WARN')
+
     def test_main_transcript_activity_when_state_only_lists_idle_child(self):
         """状态里只记有闲置子任务时，tp= 仍能识别主会话重新开始写入。"""
         env = self.sb.healthy(tok_age=None)
