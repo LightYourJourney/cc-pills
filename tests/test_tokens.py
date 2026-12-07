@@ -299,6 +299,21 @@ class Counting(Base):
         out = self.fields(self.run_tok(tp, 'c7').stdout)
         self.assertEqual(out[IDX['msgs']], '4', '主对话 3 条（a 的三行只算一次）+ subagent 1 条')
 
+    def test_partial_file_checkpoint_restores_message_count(self):
+        tp = self.write('msgs.jsonl', [line('a', 10, 1, 'end_turn')])
+        for missing in ('msgs', 'last_id'):
+            with self.subTest(missing=missing):
+                sid = missing.replace('_', '-')
+                self.run_tok(tp, sid)
+                state = self.state(sid)
+                del state['files'][tp][missing]
+                with open(os.path.join(self.d, f'claude-statusline-{sid}.json'), 'w') as f:
+                    json.dump(state, f)
+                with open(tp, 'a') as f:
+                    f.write(line('a', 10, 2, 'end_turn') + '\n')
+                out = self.fields(self.run_tok(tp, sid).stdout)
+                self.assertEqual(out[IDX['msgs']], '1')
+
     def test_old_state_version_rescans_message_count(self):
         """状态版本升级后必须整体重扫，否则消息数只从升级那一刻起算（线上曾显示 1）。"""
         tp = self.write('v.jsonl', [line('a', 1, 1, 'end_turn'), line('b', 1, 1, 'end_turn')])

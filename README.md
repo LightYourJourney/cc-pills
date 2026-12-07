@@ -140,8 +140,9 @@ keys off that file, and reports "panel installed but not configured" while it is
 panel stays until upstream actually stops calling it — reinstall with `--with-subagent` to switch back.
 
 Copy-install means the repo is the source of truth and the installed files are snapshots:
-re-run `bash install.sh` after pulling. `--with-conf` writes the example config only when you
-have no config file yet. `bash install.sh --check` reports drift; `--uninstall` removes the
+re-run `bash install.sh` after pulling. `--with-conf` preserves existing configs. If it needs
+to create a config and cannot, installation stops before replacing any scripts.
+`bash install.sh --check` reports drift; `--uninstall` removes the
 copies (and refuses if they differ from this checkout — edited locally, or not reinstalled after a
 pull — add `--force` to remove them anyway).
 
@@ -308,7 +309,7 @@ five system-bash-3.2 cases only run on macOS (evidence in [docs/DECISIONS.md](do
 
 The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If the denominator is zero or a contributing message lacks a valid cache-read count, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available.
 
-On the first refresh after upgrading to checkpoint format v11, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
+On the first refresh after upgrading to checkpoint format v12, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
 
 Token counts, costs, `$/h`, hit rates and quota pacing are **client-side estimates**, not
 billing records. On a relay, the ledger comes from CC Switch's database (≈30-day retention) and is reconciled with its

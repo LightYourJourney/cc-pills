@@ -147,6 +147,14 @@
 # 关联数组需要 bash ≥ 4.2；macOS 自带 /bin/bash 是 3.2。
 # 先换用常见位置的 ≥4.2 bash 重跑，找不到就只输出「模型 · ctx%」的最简行。
 # --facts（自述模式，见下）不走守卫：它只用到 3.2 也有的语法，最坏环境里也要能回答问题。
+# 最简行与完整状态栏共用上下文百分比。+ 0 把 -0.0 归一为 0。
+JQ_CONTEXT='
+  def obj: if type == "object" then . else {} end;
+  def clamp: (if . < 0 then 0 elif . > 100 then 100 else . end) + 0;
+  def ctx_percent:
+    ((.used_percentage | numbers) // (.remaining_percentage | numbers | 100 - .) // null)
+    | if . == null then null else clamp | round end;
+'
 BASH_MIN=402             # 主版本 × 100 + 次版本
 if [ "${1:-}" != --facts ] && [ $(( ${BASH_VERSINFO[0]:-0} * 100 + ${BASH_VERSINFO[1]:-0} )) -lt "$BASH_MIN" ]; then
   for b in /opt/homebrew/bin/bash /usr/local/bin/bash /usr/bin/bash; do
@@ -154,7 +162,9 @@ if [ "${1:-}" != --facts ] && [ $(( ${BASH_VERSINFO[0]:-0} * 100 + ${BASH_VERSIN
       && exec "$b" "$0" "$@"
   done
   [ "${1:-}" = "--refresh" ] && exit 0
-  jq -r '[.model.display_name, ((.context_window.used_percentage // empty | round | tostring) + "%")] | map(select(. != null) | tostring | gsub("\\p{Cc}"; "")) | join(" · ")' 2>/dev/null
+  jq -r "$JQ_CONTEXT"'obj | [(.model | obj | .display_name | strings),
+    (.context_window | obj | ctx_percent | numbers | tostring + "%")]
+    | map(gsub("\\p{Cc}"; "") | select(length > 0)) | join(" · ")' 2>/dev/null
   exit 0
 fi
 
@@ -191,7 +201,7 @@ PALETTE_V=5              # 色板缓存格式版本：theme.py 新增 / 改名�
                          # v5：新增 X_*（256 色复核后的备用色号）
 JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
-TOK_V=2                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
+TOK_V=3                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
 TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
@@ -275,6 +285,34 @@ fi
 SELF=${BASH_SOURCE[0]}; [ "${SELF#/}" = "$SELF" ] && SELF="$PWD/$SELF"
 HERE=${SELF%/*}
 
+# PK 返回 UTF-8 字节的 FNV-1a 64 位摘要，热路径只用 bash 内建。
+fnv64() {
+  local LC_ALL=C k=$1 h=-3750763034362895579 i c
+  for (( i = 0; i < ${#k}; i++ )); do
+    printf -v c '%d' "'${k:i:1}"
+    h=$(( (h ^ (c & 255)) * 1099511628211 ))
+  done
+  printf -v PK '%016x' "$h"
+}
+
+# 常规 ID 保留原名。特殊 ID 只用小写 ASCII，避免路径分隔、大小写与 Unicode 归一化混用。
+session_key() {
+  local LC_ALL=C id=$1 i byte
+  # 参数截尾始终区分大小写，即使调用方导出了 BASHOPTS=nocasematch。
+  if [ "${#id}" -le 180 ] && [ "${id%%[!a-z0-9-]*}" = "$id" ]; then
+    skey=$id
+  elif [ "${#id}" -le 89 ]; then
+    skey=_x
+    for (( i = 0; i < ${#id}; i++ )); do
+      printf -v byte '%d' "'${id:i:1}"
+      printf -v byte '%02x' "$((byte & 255))"
+      skey+=$byte
+    done
+  else
+    fnv64 "$id"; skey="_h${PK}-${#id}"
+  fi
+}
+
 # 路径 → 缓存文件名用的键 → 全局 PK。可逆转义（_ → _u、空格 → _s、/ → _d、大写 X → _cX），不同路径
 # 不撞名——缓存根在不区分大小写的文件系统上（macOS 默认的 APFS）也不撞：只差大小写的两个目录此前
 # 落到同一个文件，互相显示对方的分支（11-25）；
@@ -282,20 +320,16 @@ HERE=${SELF%/*}
 # 终审：此前直接用全路径，超长目录的 git 缓存永远写不进去，每次渲染都同步跑 git）。
 # 色板键也用它，所以定义在 --facts 之前，保持 bash 3.2 可跑
 pathkey() {
-  local k=$1 h i c
+  local k=$1 c
   k=${k//_/_u}; k=${k// /_s}; k=${k//\//_d}
   for c in A B C D E F G H I J K L M N O P Q R S T U V W X Y Z; do
     case $k in *$c*) k=${k//$c/_c$c} ;; esac
   done
   local LC_ALL=C
   if [ "${#k}" -gt 180 ]; then
-    h=-3750763034362895579                       # FNV-1a 64 偏移基（0xcbf29ce484222325）
-    for (( i = 0; i < ${#k}; i++ )); do
-      printf -v c '%d' "'${k:i:1}"; [ "$c" -lt 0 ] && c=$((c + 256))
-      h=$(( (h ^ c) * 1099511628211 ))
-    done
+    fnv64 "$k"
     c=${k: -60}; c=${c//[^A-Za-z0-9_]/}
-    printf -v PK 'h%016x_%s' "$h" "$c"
+    PK="h${PK}_${c}"
   else
     PK=$k
   fi
@@ -468,7 +502,7 @@ git_data() {
 if [ "${1:-}" = "--refresh" ]; then
   dir=${2:-}; tp=${3:-}; sid=${4:-}; mode=${5:-sub}; costraw=${6:--}; q5arg=${7:--}; q7arg=${8:--}; sparg=${9:--}
   printf -v now '%(%s)T' -1
-  skey=${sid//\//_}; skey=${skey// /_}
+  session_key "$sid"
   # 私有缓存目录：默认位置不存在则创建（0700）；已存在但不是我们的就整轮放弃写缓存。
   # 显式 CLAUDE_SL_TMP 也要求目录存在且属于本人（预览 / 测试会自己建好）。
   if [ -z "${CLAUDE_SL_TMP:-}" ] && [ "$SLT_OK" != 1 ]; then
@@ -506,10 +540,9 @@ if [ "${1:-}" = "--refresh" ]; then
   # 避免跨文件系统并发拷贝与整段重扫。只搬自己的普通文件（非符号链接），目标已存在则不覆盖。
   tokf0="${SLT}/claude-sl-tok-${skey}.cache"
   if [ -n "$sid" ] && [ "$sid" != "-" ]; then
-    if [ -z "${CLAUDE_SL_TMP:-}" ] && [ "$SLT" != "/tmp" ] && [ -d /tmp ]; then
-      sbase=${sid##*/}
+    if [ -z "${CLAUDE_SL_TMP:-}" ] && [ "$SLT" != "/tmp" ] && [ -d /tmp ] && [ "$skey" = "$sid" ]; then
       for f in "claude-sl-tok-${skey}.cache" "claude-sl-tok-${skey}.cache.ts" \
-               "claude-sl-skip-${skey}" "claude-statusline-${sbase}.json"; do
+               "claude-sl-skip-${skey}" "claude-statusline-${skey}.json"; do
         src="/tmp/$f"; dst="$SLT/$f"
         [ ! -e "$dst" ] && [ -f "$src" ] && [ ! -L "$src" ] && [ -O "$src" ] &&
           mv -f "$src" "$dst" 2>/dev/null && chmod 600 "$dst" 2>/dev/null
@@ -566,7 +599,8 @@ if [ "${1:-}" = "--refresh" ]; then
 
   if [ -n "$tp" ] && [ "$tp" != "-" ] && [ -n "$sid" ] && [ "$sid" != "-" ]; then
     # 输入都没变、且距上次不足 TOK_MIN_GAP 秒 → 跳过 python
-    sig="$(transcript_sig "$tp")|${costraw}|${q5arg}|${q7arg}|${sparg}|${relayarg}"
+    sig="${TOK_V}|$(transcript_sig "$tp")|${costraw}|${q5arg}|${q7arg}|${sparg}|${relayarg}"
+    [[ $skey == _h* ]] && sig+="|${sid}"
     skipf="${SLT}/claude-sl-skip-${skey}"
     lsig=""; lts=0
     cache_ok "$skipf" && IFS=$'\t' read -r lsig lts < "$skipf"
@@ -656,7 +690,7 @@ fi
 IFS= read -r -d '' input || true      # 约束 17：读完 stdin 不 fork cat
 printf -v now '%(%s)T' -1             # 约束 17：内建取时间（EPOCHSECONDS 要 5.0，4.2–4.4 会 fork date）
 
-fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$CTX_BAD" '
+fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$CTX_BAD" "$JQ_CONTEXT"'
   def hfmt:
     if . >= 999450000 then "\(. / 100000000 | round / 10)B"
     elif . >= 99950000 then "\(. / 1000000 | round)M"
@@ -679,13 +713,8 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
           else ((tostring | split(".")[1]) + "0000")[:4] | tonumber end) as $bp
     | (($bp + 5) / 10 | floor) as $tenths
     | ["\($tenths / 10 | floor).\($tenths % 10)", (($bp + 50) / 100 | floor | tostring)] end;
-  def obj: if type == "object" then . else {} end;          # 约束 18：类型不符当作缺失
-  # 目录字段含控制字符（\t \n 等 \p{Cc}）时按缺失处理，回落到进程 cwd：下面 map 里的
-  # gsub("[\t\n]"; " ") 会把 "my\tproj" 改写成 "my proj"，拿改写后的路径去 cd 会进同名
-  # 空格目录，显示别家的分支。改写过的路径不能当目录用；显示侧的剔除逻辑仍保留作兜底。
-  def dirfield: if type == "string" then (if test("\\p{Cc}") then "-" else . end) else . end;
-  # + 0：把 -0.0 归一成 0（IEEE 的 -0 + 0 = +0），否则 round / tostring 会打出「-0」
-  def clamp: (if . < 0 then 0 elif . > 100 then 100 else . end) + 0;
+  # 目录只接受非空、无控制字符的字符串。改写或字符串化后再 cd 可能选中别的仓库。
+  def dirfield: strings | select(length > 0 and (test("\\p{Cc}") | not));
   # 额度取整：未满 100 的不进位到 100——「用尽」只在已用 ≥ 100% 时显示，99.6 不算
   def pct: if . < 100 then ([round, 99] | min) else round end;
   # 网关 spend_limit 的 period 只认三个周期。入参只能是字符串或 null（调用处先按类型把关）：
@@ -709,12 +738,10 @@ fields=$(jq -r --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$C
    | (.period | type) as $t
    | if $t == "string" or $t == "null" then .period = (.period | okperiod) else {} end) as $sl |
   # ctx 先取整再比阈值：显示 70% 就该是黄（约束 13 同理，显示值与着色同源）
-  (if ($cw.used_percentage | num) != null then ($cw.used_percentage | clamp | round)
-   elif ($cw.remaining_percentage | num) != null then (100 - $cw.remaining_percentage | clamp | round)
-   else null end) as $ctx |
-  [ ((($in.workspace | obj).current_dir // $in.cwd // "-") | dirfield),
-    (($in.model | obj).display_name // "-"),
-    (($in.effort | obj).level // "-"),
+  ($cw | ctx_percent) as $ctx |
+  [ ((($in.workspace | obj).current_dir | dirfield) // ($in.cwd | dirfield) // "-"),
+    ((($in.model | obj).display_name | strings) // "-"),
+    ((($in.effort | obj).level | select(type == "string" or type == "number")) // "-"),
     (if $ctx == null then "-" else ($ctx | tostring) end),
     (if $ctx == null then "-" elif $ctx >= $bad then "bad" elif $ctx >= $warn then "warn" else "ok" end),
     (if ($cw.total_input_tokens | nn) == null then "-" else ($cw.total_input_tokens | hfmt) end),
@@ -828,7 +855,7 @@ strip_c1 branch; strip_c1 gstatus
 [ "$gstatus" = "-" ] && gstatus=""
 
 # ── token / 节奏 / 中转站缓存（键=值，见 statusline-tokens.py）───────────
-skey=${sid//\//_}; skey=${skey// /_}
+session_key "$sid"
 declare -A TK=()                                  # 缓存里读到的「键 → 值」，最后按 TOK_MAP 落到变量
 tokf="${SLT}/claude-sl-tok-${skey}.cache"
 tok_ok=1
@@ -854,6 +881,9 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
   # pl / al / risky 只认四个已知值，其余等同于没有。
   {
     read -r k
+    if [ "$k" = "TOK=$TOK_V" ] && [[ $skey == _h* ]]; then
+      IFS= read -r owner_line && [ "$owner_line" = "sid=$sid" ] || k=""
+    fi
     [ "$k" = "TOK=$TOK_V" ] && while IFS='=' read -r k v || [ -n "$k" ]; do
       case "$k" in
         ''|*[!a-z0-9]*) continue ;;

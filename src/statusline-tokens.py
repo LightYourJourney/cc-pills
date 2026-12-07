@@ -61,7 +61,7 @@
      有输入或缓存写入的消息缺少有效缓存读取量时，整场会话的累计比例未知。主栏回退到
      stdin 的 prompt_cache.hit_ratio 并标「进程」；两者皆未知时隐藏。
 
-输出：首行 TOK=<fmt>，其后每行「键=值」，键见 FIELDS；拿不到的指标整行不写（不用占位符）。
+输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个 FIELDS 指标；拿不到的指标整行不写（不用占位符）。
 bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一行；首行与它的 TOK_V 不符（别的
 版本写的缓存）则整份不读。各键：
   in / out 总输入、输出    rate $/h    comp compact 次数    hit 命中率%（一位小数）    msgs 消息数
@@ -104,6 +104,7 @@ import glob
 import json
 import math
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -120,7 +121,7 @@ PEND_KEEP = 4096              # 去重 pending 映射的 FIFO 上限（见约束
 TOK_MAX = 2 ** 53
 SUM_MAX = 2 ** 100
 FP_BYTES = 64                 # 尾部指纹字节数（约束 6）
-STATE_V = 11                  # v11 在游标中记录文件身份，旧断点在后台重建一次
+STATE_V = 12                  # v12 按完整会话身份隔离断点，旧断点可能归属不明
 PROXY_DEDUP_WINDOW = 600      # 与 CC Switch SESSION_PROXY_DEDUP_WINDOW_SECONDS 一致
 PROXY_SETTLE = 900            # 消息发出超过此秒数仍匹配不到代理行，不再反复查
 
@@ -181,6 +182,19 @@ def ledger_amount(value):
     """缓存保留账本金额的有效小数，显示到分时才舍入。兼容旧缓存的四位小数写法。"""
     whole, _, fraction = format(Decimal(str(value)), 'f').partition('.')
     return whole + '.' + fraction.ljust(4, '0')
+
+
+def session_key(sid):
+    """与渲染器的 session_key 共用命名协议；账本查询继续使用原始 sid。"""
+    if re.fullmatch(r'[a-z0-9-]{1,180}', sid):
+        return sid
+    data = sid.encode('utf-8')
+    if len(data) <= 89:
+        return '_x' + data.hex()
+    digest = 0xcbf29ce484222325
+    for byte in data:
+        digest = ((digest ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    return f'_h{digest:016x}-{len(data)}'
 
 
 def transcript_files(path):
@@ -781,8 +795,9 @@ def valid_state(d):
     for p, fs in files.items():
         if not (isinstance(p, str) and isinstance(fs, dict)
                 and nn_int(fs.get('off')) and nn_int(fs.get('fp'))
-                and nn_int(fs.get('msgs', 0))
-                and (fs.get('last_id') is None or isinstance(fs.get('last_id'), str))):
+                and nn_int(fs.get('msgs')) and 'last_id' in fs
+                and ((fs['msgs'] == 0 and fs['last_id'] is None)
+                     or (fs['msgs'] > 0 and isinstance(fs['last_id'], str) and fs['last_id']))):
             return False
     pend = d['pend']
     if not isinstance(pend, list):
@@ -839,9 +854,11 @@ def main():
     th = th_v if th_v and len(th_v) >= 2 else [50, 80]
     relay_path = kv.get('relay')
     db = relay_path if relay_path and os.path.isfile(relay_path) else None
-    if not os.path.isfile(path):
+    if not os.path.isfile(path) or not sid or re.search(r'[\x00-\x1f\x7f-\x9f]', sid):
         return
-    state_path = os.path.join(TMP, f'claude-statusline-{os.path.basename(sid)}.json')
+    skey = session_key(sid)
+    hashed = skey.startswith('_h')
+    state_path = os.path.join(TMP, f'claude-statusline-{skey}.json')
     st = dict(EMPTY)
     try:
         # 与 bash 侧同一条：只读本人的普通文件，不跟随符号链接（O_NOFOLLOW）。
@@ -851,7 +868,8 @@ def main():
             if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
                 raise OSError
             loaded = json.load(f)
-        if loaded.get('v') == STATE_V and valid_state(loaded):   # 约束 5：版本 + 结构
+        if (loaded.get('v') == STATE_V and valid_state(loaded)
+                and (not hashed or loaded.get('sid') == sid)):
             st.update(loaded)
     except Exception:
         pass
@@ -867,6 +885,8 @@ def main():
                    or tail_fp(p, fs['off']) != fs['fp']):
             st = dict(EMPTY)
             break
+    if hashed:
+        st['sid'] = sid
     st['ledger_db'] = db
     if db:
         st['ledger_v'] = 1  # 旧断点可能按错误时区移除消息，首次升级重建账本尾部
@@ -890,7 +910,8 @@ def main():
     t0 = time.monotonic()
     caught_up = True
     for p, info in file_stats.items():
-        fs = st['files'].setdefault(p, {'off': 0, 'fp': 0, 'file_id': [info.st_dev, info.st_ino]})
+        fs = st['files'].setdefault(p, {'off': 0, 'fp': 0, 'file_id': [info.st_dev, info.st_ino],
+                                        'msgs': 0, 'last_id': None})
         if fs['off'] == info.st_size:
             continue
         if time.monotonic() - t0 >= TIME_BUDGET:   # 约束 1：预算跨文件共用
@@ -993,6 +1014,8 @@ def main():
         d['splv'] = d['spout'] = d['spwindow'] = '-'
     d['msgs'] = str(sum(fs.get('msgs', 0) for fs in st['files'].values()))   # 消息数（见 1 的计数）
     print(f"TOK={kv.get('fmt', '0')}")
+    if hashed:
+        print(f'sid={sid}')  # 摘要只用于定位，读数仍按完整 ID 核对归属。
     for f in FIELDS:
         if d[f] != '-':
             print(f'{f}={d[f]}')

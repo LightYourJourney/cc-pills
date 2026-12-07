@@ -734,6 +734,29 @@ class Install(unittest.TestCase):
         r = subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_unwritable_config_destination_preserves_installed_scripts(self):
+        dst = os.path.join(self.dest, 'statusline-command.sh')
+        with open(dst, 'w') as f:
+            f.write('old copy\n')
+        r = self.run_sh('--with-conf', env=dict(self.env, XDG_CONFIG_HOME=dst))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(os.listdir(self.dest), ['statusline-command.sh'])
+        with open(dst) as f:
+            self.assertEqual(f.read(), 'old copy\n')
+
+    def test_config_created_during_install_is_preserved(self):
+        bindir = self.minimal_path(omit=('mkdir',))
+        mkdir = os.path.join(bindir, 'mkdir')
+        with open(mkdir, 'w') as f:
+            f.write('#!/bin/sh\n"$REAL_MKDIR" "$@" || exit 1\n'
+                    'if [ "$2" = "$XDG_CONFIG_HOME" ]; then\n'
+                    '  echo "theme = nord" > "$2/claude-statusline.conf"\nfi\n')
+        os.chmod(mkdir, 0o755)
+        r = self.run_sh('--with-conf', env=dict(self.env, PATH=bindir, REAL_MKDIR=shutil.which('mkdir')))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.cfg, 'claude-statusline.conf')) as f:
+            self.assertEqual(f.read(), 'theme = nord\n')
+
     def test_installed_files_are_executable(self):
         """安装副本要能直接执行；漏掉 chmod 时两个 .py 助手会保持源码的 0644。"""
         self.assertEqual(self.run_sh('--with-subagent').returncode, 0)

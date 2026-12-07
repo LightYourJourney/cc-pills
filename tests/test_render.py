@@ -353,6 +353,23 @@ class Robustness(unittest.TestCase):
             self.assertIn('ctx 42%', o)
             self.assertIn('5h 58%', o)
 
+    def test_invalid_workspace_uses_cwd_and_ignores_malformed_labels(self):
+        with Sandbox() as sb:
+            os.mkdir(os.path.join(sb.dir, '123'))
+            for current_dir in (123, '', 'bad\tpath'):
+                with self.subTest(current_dir=current_dir):
+                    d = sb.stdin(workspace={'current_dir': current_dir}, model={'bad-model': 1},
+                                 effort=['bad-effort'])
+                    r = subprocess.run(['bash', SCRIPT], input=json.dumps(d), cwd=sb.dir,
+                                       capture_output=True, text=True,
+                                       env=dict(sb.env, COLUMNS='240'), timeout=60)
+                    self.assertEqual((r.returncode, r.stderr), (0, ''))
+                    out = strip(r.stdout)
+                    self.assertIn(os.path.basename(sb.repo), out)
+                    self.assertIn('ctx 42%', out)
+                    self.assertNotIn('bad-model', out)
+                    self.assertNotIn('bad-effort', out)
+
     def test_config_leading_zero(self):
         with Sandbox(conf_extra='safe_margin = 08') as sb:
             r = sb.render(sb.stdin(), 60, raw=True)
@@ -1080,6 +1097,16 @@ class OldBash(unittest.TestCase):
             r = subprocess.run(['/bin/bash', copy], input=json.dumps(sb.stdin(ctx=42, model='Opus\x1b[31m\u009b5.5')),
                                capture_output=True, text=True, env=sb.env, timeout=60)
             self.assertEqual(r.stdout, 'Opus[31m5.5 · 42%\n')
+            for model, window, expected in (
+                ({'bad-model': 1}, {'remaining_percentage': 24.5}, '76%'),
+                ('Opus', {'used_percentage': 105}, 'Opus · 100%'),
+                ('Opus', {'used_percentage': '12'}, 'Opus'),
+            ):
+                with self.subTest(window=window):
+                    d = sb.stdin(model=model, context_window=window)
+                    r = subprocess.run(['/bin/bash', copy], input=json.dumps(d), capture_output=True,
+                                       text=True, env=sb.env, timeout=60)
+                    self.assertEqual((r.stdout, r.stderr, r.returncode), (expected + '\n', '', 0))
             r = subprocess.run(['/bin/bash', copy, '--refresh', sb.repo, '-', 'x', 'sub'], capture_output=True,
                                text=True, env=sb.env, timeout=60)
             self.assertEqual((r.stdout, r.stderr, r.returncode), ('', '', 0))

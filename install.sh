@@ -118,7 +118,7 @@ install)
     echo "示例配置缺失或不可读：${example}，未安装任何副本" >&2; exit 1
   fi
   for f in "${FILES[@]}"; do
-    [ -f "$REPO/src/$f" ] || { echo "缺少源文件：$REPO/src/${f}（需要在完整的仓库里运行），未安装任何副本" >&2; exit 1; }
+    [ -f "$REPO/src/$f" ] && [ -r "$REPO/src/$f" ] || { echo "缺少源文件或不可读：$REPO/src/${f}（需要在完整的仓库里运行），未安装任何副本" >&2; exit 1; }
     dst=$DEST/$f
     if [ -d "$dst" ]; then
       echo "安装失败：${dst} 是目录（不覆盖），未安装任何副本" >&2; exit 1
@@ -127,6 +127,36 @@ install)
     fi
   done
   mkdir -p "$DEST" || exit 1
+  if [ "$WITH_CONF" = 1 ]; then
+    if [ -e "$CONF" ] || [ -L "$CONF" ]; then
+      echo "  配置已存在，未覆盖：$CONF"
+    else
+      mkdir -p "$(dirname "$CONF")" || exit 1
+      # 先写配置再替换脚本。独占创建可保留预检后由另一进程新建的文件或链接。
+      python3 - "$example" "$CONF" <<'PYCONF' || exit 1
+import sys
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:])
+try:
+    template = source.read_bytes()
+    try:
+        out = target.open("xb")
+    except FileExistsError:
+        print(f"  配置已存在，未覆盖：{target}")
+    else:
+        try:
+            with out:
+                out.write(template)
+        except OSError:
+            target.unlink()
+            raise
+        print(f"  已写入示例配置 → {target}")
+except OSError as error:
+    sys.exit(f"写入示例配置失败：{error}")
+PYCONF
+    fi
+  fi
   rc=0
   for f in "${FILES[@]}"; do
     src=$REPO/src/$f; dst=$DEST/$f
@@ -147,17 +177,6 @@ install)
       rm -f "$tmp" 2>/dev/null; echo "  安装失败：${f} → $dst" >&2; rc=1
     fi
   done
-  if [ "$WITH_CONF" = 1 ]; then
-    if [ -e "$CONF" ] || [ -L "$CONF" ]; then
-      echo "  配置已存在，未覆盖：$CONF"
-    else
-      if mkdir -p "$(dirname "$CONF")" && cp "$example" "$CONF"; then
-        echo "  已写入示例配置 → $CONF"
-      else
-        echo "  写入示例配置失败：$CONF" >&2; rc=1
-      fi
-    fi
-  fi
   echo
   [ "$SJ_BAD" = 1 ] && { echo "⚠ $SJ_BAD_MSG"; exit "$rc"; }
   cmd=$(settings_cmd "$SJ" statusLine)

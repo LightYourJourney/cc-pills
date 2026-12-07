@@ -1329,6 +1329,39 @@ class RefreshState(unittest.TestCase):
         self.assertEqual(self.calls(marker), 1, '旧版本色板没有立即重算')
 
     # ── token 助手节流 ───────────────────────────────────────────────────
+    def test_session_ids_keep_caches_and_checkpoints_separate(self):
+        ids = ('team/run', 'team run', 'team_run', 'other/run', 'Run', 'run',
+               '工/作', 'z' * 280 + 'a', '工' * 100 + 'b')
+        with Sandbox(conf_extra='status_page = off') as sb:
+            for n, sid in enumerate(ids, 1):
+                tp = os.path.join(sb.dir, f'{n}.jsonl')
+                with open(tp, 'w') as f:
+                    f.write(json.dumps({'message': {'id': 'm', 'usage': {'input_tokens': n,
+                                      'cache_read_input_tokens': 0, 'output_tokens': 1}}}) + '\n')
+                subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, tp, sid, 'sub'],
+                               env=sb.env, capture_output=True, check=True, timeout=60)
+            for n, sid in enumerate(ids, 1):
+                with self.subTest(sid=sid):
+                    self.assertIn(f'↑{n} ↓1', strip(sb.render(sb.stdin(sid=sid), cols=240)))
+            upper = sb.render(sb.stdin(sid='Run'), cols=240, env={'BASHOPTS': 'nocasematch'})
+            self.assertIn('↑5 ↓1', strip(upper))
+            caches = glob.glob(os.path.join(sb.tmp, 'claude-sl-tok-*.cache'))
+            self.assertEqual(len(caches), len(ids))
+            for cache in caches:
+                key = os.path.basename(cache)[len('claude-sl-tok-'):-len('.cache')]
+                self.assertTrue(os.path.isfile(os.path.join(sb.tmp, f'claude-statusline-{key}.json')))
+
+            # 摘要只定位文件，错放在同一键下的记录仍需核对完整会话 ID。
+            for cache in caches:
+                if os.path.basename(cache).startswith('claude-sl-tok-_h'):
+                    with open(cache) as f:
+                        lines = f.readlines()
+                    sid = lines[1].rstrip('\n').removeprefix('sid=')
+                    lines[1] = 'sid=other\n'
+                    with open(cache, 'w') as f:
+                        f.writelines(lines)
+                    self.assertNotIn('↑', strip(sb.render(sb.stdin(sid=sid), cols=240)))
+
     def test_token_helper_skipped_when_inputs_unchanged(self):
         """输入没变且距上次不足 TOK_MIN_GAP：跳过 python；transcript 变了就再跑。"""
         import sys
