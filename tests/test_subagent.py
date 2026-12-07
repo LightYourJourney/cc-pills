@@ -127,6 +127,23 @@ class SubagentState(unittest.TestCase):
                              'lock': os.path.exists(st + '.lock')})
         self.assertEqual(lost, [], f'{len(lost)}/30 次并发写入丢失了另一实例的条目：{lost}')
 
+    def test_late_writer_preserves_a_newer_baseline_for_the_same_task(self):
+        # 在旧采样已渲染、尚未拿锁时，先让另一个实例完成一次正常写回。
+        env = self.shim('mkdir',
+                        'PATH="$ORIGINAL_PATH" "$BASH_BIN" "$PANEL" < "$NEW_FRAME" >/dev/null || exit 1\n'
+                        'exec "$REAL" "$@"')
+        frame = os.path.join(self.d, 'new-frame')
+        env.update(ORIGINAL_PATH=os.environ['PATH'], BASH_BIN=shutil.which('bash'), PANEL=SCRIPT,
+                   NEW_FRAME=frame)
+        for old_status, new_count in (('completed', 1200), ('running', None)):
+            with self.subTest(old_status=old_status):
+                st = os.path.join(self.d, old_status + '.json')
+                with open(frame, 'w') as f:
+                    json.dump({'tasks': [{'id': 'a', 'status': 'running', 'tokenCount': new_count}]}, f)
+                self.panel({'tasks': [{'id': 'a', 'status': old_status, 'tokenCount': 900}]}, st, env)
+                with open(st) as f:
+                    self.assertEqual(json.load(f)['a']['k'], new_count)
+
     def test_stale_lock_is_recovered(self):
         st = os.path.join(self.d, 's.json')
         with open(st, 'w') as f:

@@ -1325,6 +1325,16 @@ class Doctor(unittest.TestCase):
         self.assertIn('relay.example', d)
         self.assertIn('settings.json', d)
 
+    def test_invalid_settings_base_url_falls_back_to_shell(self):
+        self.sb.healthy()
+        for value in ({'bad': 'invalid-shape'}, 'https://invalid-host\n', 'https://invalid\0-host'):
+            with self.subTest(value=value):
+                self.sb.write_settings({'env': {'ANTHROPIC_BASE_URL': value}})
+                r = self.sb.run(env={'ANTHROPIC_BASE_URL': 'https://relay.example'})
+                detail = self.sb.detail(r, '数据/CCSwitch库')
+                self.assertIn('ANTHROPIC_BASE_URL=relay.example', detail)
+                self.assertNotIn('invalid', detail)
+
     def test_db_is_not_opened_in_subscription_mode(self):
         """订阅模式渲染侧从不打开 CC Switch 库（tokens.py 约束 7），诊断也不该打开。"""
         self.sb.healthy()

@@ -86,7 +86,8 @@ fi
 # 没有 settings 值时才回退到 shell。
 base=""; base_src=""
 if [ "$SJ_OK" = 1 ]; then
-  base=$(jq -r '.env.ANTHROPIC_BASE_URL // empty' "$sj" 2>/dev/null)
+  base=$(jq -r '.env | objects | .ANTHROPIC_BASE_URL | strings |
+    select(length > 0 and (test("\\p{Cc}") | not))' "$sj" 2>/dev/null)
   [ -n "$base" ] && base_src="settings.json 的 env"
 fi
 if [ -z "$base" ]; then

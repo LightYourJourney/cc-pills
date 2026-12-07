@@ -925,7 +925,8 @@ class Semantics(unittest.TestCase):
             self.assertNotIn('$17.54*', o, '无额度、无 BASE_URL 应按订阅口径')
             o = strip(sb.render(sb.stdin(), env={'ANTHROPIC_BASE_URL': 'https://relay.example'}))
             self.assertIn('$17.54*', o)
-            o = strip(sb.render(sb.stdin(), env={'ANTHROPIC_BASE_URL': 'https://api.anthropic.com'}))
+            o = strip(sb.render(sb.stdin(), env={'ANTHROPIC_BASE_URL': 'https://API.ANTHROPIC.COM:443/v1'}))
+            self.assertIn('$17.54', o)
             self.assertNotIn('$17.54*', o)
 
     def test_cache_cold_only_when_expired(self):
@@ -1211,7 +1212,10 @@ class Facts(unittest.TestCase):
     def test_relay_judgement_follows_base_url(self):
         with Sandbox() as sb:
             for url, want in (('', '0'), ('https://api.anthropic.com', '0'),
-                              ('https://api.anthropic.com/v1', '0'), ('https://relay.example/v1', '1')):
+                              ('https://api.anthropic.com/v1', '0'), ('HTTPS://Api.Anthropic.Com:443/v1', '0'),
+                              ('https://api.anthropic.com?mode=test', '0'), ('https://relay.example/v1', '1'),
+                              ('https://api.anthropic.com.example', '1'), ('https://api.anthropic.com:8443', '1'),
+                              ('https://api.anthropic.com@relay.example', '1'), ('http://api.anthropic.com', '1')):
                 self.assertEqual(facts(sb, {'ANTHROPIC_BASE_URL': url})[0]['relay_env'], want, url)
 
     def test_has_no_side_effects(self):

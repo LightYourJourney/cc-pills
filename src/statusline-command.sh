@@ -399,7 +399,17 @@ strip_c1() {
 }
 # 设了非官方 ANTHROPIC_BASE_URL → 真（模式判定的后半句，见头部「费用口径」）
 relay_env() {
-  case "${ANTHROPIC_BASE_URL:-}" in ''|https://api.anthropic.com|https://api.anthropic.com/*) return 1 ;; esac
+  local LC_ALL=C url=${ANTHROPIC_BASE_URL:-} authority restore=0 rc=0
+  [ -n "$url" ] || return 1
+  # HTTPS 的协议名与主机名不区分大小写。--facts 也在 bash 3.2 上运行。
+  if ! shopt -q nocasematch; then shopt -s nocasematch; restore=1; fi
+  case $url in https://*)
+    authority=${url#*://}; authority=${authority%%[/?#]*}
+    case $authority in api.anthropic.com|api.anthropic.com:443) rc=1 ;; esac
+    ;;
+  esac
+  [ "$restore" = 0 ] || shopt -u nocasematch
+  return "$rc"
 }
 # 读色板缓存 → P_* / T_* / L_* / W_* / X_*；NC=0 表示本轮可以上色，PAL_OK 是不看终端色深时的结论，
 # CDEPTH 是色深（2 真彩 / 5 256 色 / 0 无色）。同步路径与 --facts 共用这一份判定。

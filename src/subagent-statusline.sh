@@ -346,10 +346,11 @@ if [ "$got" = 1 ]; then
          # status 与渲染用同一个 clean 口径：直接拿原值比对时 " running" 会被当成已结束，
          # 这一帧刚显示过速率、写回却把条目删掉。
          $t.id as $i | ($t.status // "" | tostring | clean) as $s | $t.tokenCount as $c
-         | if (["running", "", "pending", "waiting"] | index($s)) == null then del(.[$i])
+         | if .[$i].t > $n then .  # 锁内重读到了更新的基线，旧采样的状态和读数都已过时
+           elif (["running", "", "pending", "waiting"] | index($s)) == null then del(.[$i])
            elif ($c | type) != "number" or $c < 0 then .[$i] //= {t: $n, k: null}
            # 压缩立即重置速率；晚拿到锁的旧采样不能回写覆盖更近的基线。
-           elif (.[$i].k | type) != "number" or (($c < .[$i].k or (.[$i].k == 0 and $c > 0)) and $n >= .[$i].t)
+           elif (.[$i].k | type) != "number" or $c < .[$i].k or (.[$i].k == 0 and $c > 0)
              then .[$i] = {t: $n, k: $c, r: null}
            elif $c > .[$i].k and ($n - .[$i].t) >= 1 then
              (.[$i].k) as $k | ($n - .[$i].t) as $dt
