@@ -86,8 +86,12 @@ fi
 # 没有 settings 值时才回退到 shell。
 base=""; base_src=""
 if [ "$SJ_OK" = 1 ]; then
-  base=$(jq -r '.env | objects | .ANTHROPIC_BASE_URL | strings |
-    select(length > 0 and (test("\\p{Cc}") | not))' "$sj" 2>/dev/null)
+  # 值原样取（含尾部的换行 / 制表符）：算不算中转站交给渲染脚本判，这里不自己过滤（12-08 用户裁定）。
+  # 末尾补一个 x 再去掉，$(…) 才不会吃掉尾部换行。不是字符串 / 空串按没有处理；NUL 进不了
+  # 环境变量，含 NUL 的值也按没有处理。
+  base=$(jq -j '.env | objects | .ANTHROPIC_BASE_URL | strings |
+    select(length > 0 and index("\u0000") == null) | . + "x"' "$sj" 2>/dev/null)
+  base=${base%x}
   [ -n "$base" ] && base_src="settings.json 的 env"
 fi
 if [ -z "$base" ]; then
@@ -106,6 +110,7 @@ if [ "$relay" = 1 ]; then
   # 显示出来。路径里带 @ 的地址因此只显示 @ 之后的一段——宁可 host 不准，凭据不进屏幕
   host=${base#*://}; host=${host##*@}
   host=${host%%[/?#]*}                   # 路径 / query / fragment 也不进屏幕，只给 host
+  host=${host//[[:cntrl:]]/}             # 只在显示时去掉控制字符：别把换行 / 转义序列打上屏
   note="ANTHROPIC_BASE_URL=${host}（${base_src}）"
 elif [ "$SJ_OK" = 1 ]; then
   note="未设置自定义 ANTHROPIC_BASE_URL（shell 环境变量与 settings.json 的 env 都查过）"

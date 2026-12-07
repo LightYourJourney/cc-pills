@@ -944,6 +944,74 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '缓存/token'), 'WARN')
         self.assertIn('有 1 个缓存', self.sb.detail(r, '缓存/token'))
 
+    def test_session_state_jq_calls_do_not_grow_with_sessions(self):
+        """陈旧会话的状态文件要交给同一次 jq，不能每个会话 fork 一次（300 个会话时 CPU 0.75s → 3.7s）。
+        PATH 上的假 jq 记调用次数：5 个与 30 个陈旧会话时次数相同。结论仍逐会话对应——序号是 5 的
+        倍数的状态文件是坏的（只影响它自己，回落 tp= 的旧 transcript → 闲置），其余奇数号的子任务
+        transcript 刚写过（活跃）、偶数号的也是旧的（闲置）。"""
+        env = self.sb.healthy(tok_age=None)
+        b = os.path.join(self.sb.d, 'jqbin')
+        os.makedirs(b)
+        log = os.path.join(self.sb.d, 'jq-calls')
+        self.sb.fake(b, 'jq', f'#!/bin/sh\necho x >> "{log}"\nexec "{shutil.which("jq")}" "$@"\n')
+        env = dict(env, PATH=b + os.pathsep + BASE_PATH)
+        calls, made = {}, 0
+        for n in (5, 30):
+            for i in range(made, n):
+                main = self.stale_cache(f's{i}', transcript_age=TOK_STALE + 50)
+                body = 'not json\n'
+                if i % 5:
+                    child = os.path.join(self.sb.d, f'agent 子任务 {i}.jsonl')
+                    with open(child, 'w') as f:
+                        f.write('{}\n')
+                    if i % 2 == 0:
+                        old = time.time() - TOK_STALE - 50
+                        os.utime(child, (old, old))
+                    body = json.dumps({'files': {main: {}, child: {}}})
+                with open(os.path.join(self.sb.cache, f'claude-statusline-s{i}.json'), 'w') as f:
+                    f.write(body)
+            made = n
+            open(log, 'w').close()
+            r = self.sb.run(env=env)
+            with open(log) as f:
+                calls[n] = len(f.readlines())
+            self.assertEqual(r.stderr, '')
+            live = sum(1 for i in range(n) if i % 5 and i % 2)
+            self.assertEqual(self.sb.status(r, '缓存/token'), 'WARN')
+            self.assertIn(f'有 {live} 个缓存', self.sb.detail(r, '缓存/token'))
+        self.assertGreater(calls[5], 0, '假 jq 没被调用，计数无效')
+        self.assertEqual(calls[5], calls[30], f'jq 调用次数随陈旧会话数增长：{calls}')
+
+    def test_oversized_timestamps_are_rejected_not_wrapped(self):
+        """19 位以上的数字进 $((10#…)) 会溢出回绕（2**64+now 回绕成 now，被当成刚写的合法时间戳），
+        进 [ -gt ] 则报 integer expression expected。四处时间戳都要在算术之前按损坏判掉。"""
+        self.sb.healthy()
+        now = int(time.time())
+        wrap = 2**64 + now                                   # 回绕后恰好是「现在」
+        with open(os.path.join(self.sb.cache, 'claude-sl-tok-doctor.cache.ts'), 'w') as f:
+            f.write(f'{wrap}\n')
+        with open(os.path.join(self.sb.cache, 'claude-sl-git-x.cache'), 'w') as f:
+            f.write(f'/repo\tmain\t-\t{wrap}\n')        # 旗标段不能空：连续的 tab 会被 read 并成一个
+        stf = os.path.join(self.sb.cache, 'claude-sl-status.cache')
+        with open(stf, 'w') as f:
+            f.write(f'{wrap}\tminor\n')
+        os.chmod(stf, 0o600)
+        # 回绕后是一个早就过了 PANEL_FAIL_STALE 的时刻；按损坏处理则算「刚刚」
+        self.sb.make_panel_fail(line=f'{wrap - PANEL_FAIL_STALE - 100} busy\n')
+        repo = os.path.join(self.sb.d, 'repo')
+        os.mkdir(repo)
+        subprocess.run(['git', 'init', '-q', '.'], cwd=repo, check=True, timeout=60, env=self.sb.env)
+        r = self.sb.run('--dir', repo)
+        self.assertEqual(r.stderr, '', f'不该有 stderr 泄漏：{r.stderr!r}')
+        self.assertIn('汇总', r.stdout, '诊断提前中断')
+        self.assertEqual(self.sb.status(r, '缓存/token'), 'WARN')
+        self.assertIn('时间戳损坏', self.sb.detail(r, '缓存/token'))
+        self.assertIn('1 个格式异常', self.sb.detail(r, '缓存/git'))
+        self.assertEqual(self.sb.status(r, '缓存/状态页'), 'WARN')
+        self.assertIn('格式损坏', self.sb.detail(r, '缓存/状态页'))
+        self.assertEqual(self.sb.status(r, '缓存/面板锁'), 'WARN')
+        self.assertNotIn('可能已停跑', self.sb.detail(r, '缓存/面板锁'))
+
     def test_deleted_transcript_means_idle(self):
         """tp= 指的 transcript 已删：会话已结束，陈旧不报 WARN。"""
         env = self.sb.healthy(tok_age=None)
@@ -1121,6 +1189,17 @@ class Doctor(unittest.TestCase):
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/色板'), 'PASS', '已安装副本答不出时应回落到仓库源文件')
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'SKIP', '答不出自述的副本不执行，冒烟也不跑')
+
+    def test_facts_with_nonzero_exit_are_not_used(self):
+        """已安装副本打印了看似完整的自述却以非 0 退出（中途出错）：这份输出不可信，问仓库源文件。"""
+        self.sb.healthy()
+        src = os.path.join(SRC, 'statusline-command.sh')
+        self.sb.set_installed('#!/usr/bin/env bash\n# cc-pills-facts=\n'
+                              f'"$BASH" "{src}" --facts | sed "s/^theme=.*/theme=nord/"\nexit 3\n')
+        r = self.sb.run()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('仓库源文件', r.stdout.splitlines()[0])
+        self.assertEqual(self.sb.status(r, '缓存/色板'), 'PASS', '用了非 0 退出的副本报出的 theme=nord')
 
     def test_old_installed_copy_is_not_executed(self):
         """只读承诺：不认识 --facts 的旧副本会把它当普通参数、照常跑一遍（建缓存目录）。
@@ -1326,14 +1405,39 @@ class Doctor(unittest.TestCase):
         self.assertIn('settings.json', d)
 
     def test_invalid_settings_base_url_falls_back_to_shell(self):
+        """不是字符串 / 空串 / 含 NUL（进不了环境变量）的值按没有处理，回落 shell。"""
         self.sb.healthy()
-        for value in ({'bad': 'invalid-shape'}, 'https://invalid-host\n', 'https://invalid\0-host'):
+        for value in ({'bad': 'invalid-shape'}, '', 'https://invalid\0-host'):
             with self.subTest(value=value):
                 self.sb.write_settings({'env': {'ANTHROPIC_BASE_URL': value}})
                 r = self.sb.run(env={'ANTHROPIC_BASE_URL': 'https://relay.example'})
+                self.assertEqual(r.stderr, '')
                 detail = self.sb.detail(r, '数据/CCSwitch库')
-                self.assertIn('ANTHROPIC_BASE_URL=relay.example', detail)
+                self.assertIn('ANTHROPIC_BASE_URL=relay.example（shell', detail)
                 self.assertNotIn('invalid', detail)
+
+    def test_settings_base_url_with_control_chars_is_judged_by_renderer(self):
+        """settings 的值带控制字符（尾部 \n / \t）时算不算中转站由渲染脚本的自述判（12-08 用户裁定）：
+        doctor 不自己过滤、不回落 shell，结论与 --facts 的 relay_env 一致；只在显示 host 时剔除控制字符。
+        官方地址带尾部换行时渲染侧按中转站处理，所以值必须原样（含尾部换行）交给它。"""
+        self.sb.healthy()
+        official = 'https://api.anthropic.com'
+        for value, host in ((official + '\n', 'api.anthropic.com'), (official + '\t', 'api.anthropic.com'),
+                            ('https://relay.example\n', 'relay.example'),
+                            ('https://re\tlay.example\x1b[31m/v1\n', 'relay.example[31m')):
+            with self.subTest(value=value):
+                facts = subprocess.run([BASE_BASH, os.path.join(SRC, 'statusline-command.sh'), '--facts'],
+                                       env=dict(self.sb.env, ANTHROPIC_BASE_URL=value), text=True,
+                                       capture_output=True, stdin=subprocess.DEVNULL, timeout=60).stdout
+                self.assertIn('\nrelay_env=1\n', facts, '前提：渲染脚本把这个值当中转站')
+                self.sb.write_settings({'env': {'ANTHROPIC_BASE_URL': value}})
+                r = self.sb.run(env={'ANTHROPIC_BASE_URL': official})   # shell 里是官方地址：回落就会报订阅
+                self.assertEqual(r.stderr, '')
+                self.assertNotEqual(self.sb.status(r, '数据/CCSwitch库'), 'SKIP', r.stdout)
+                self.assertIn(f'ANTHROPIC_BASE_URL={host}（settings.json 的 env）',
+                              self.sb.detail(r, '数据/CCSwitch库'))
+                self.assertIn('「中转站」', self.sb.detail(r, '数据/计费模式'))
+                self.assertFalse(re.search(r'[\x00-\x09\x0b-\x1f\x7f]', r.stdout), '控制字符进了输出')
 
     def test_db_is_not_opened_in_subscription_mode(self):
         """订阅模式渲染侧从不打开 CC Switch 库（tokens.py 约束 7），诊断也不该打开。"""
@@ -1457,6 +1561,20 @@ class Doctor(unittest.TestCase):
         r = self.sb.run(env=env)
         self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'WARN')
         self.assertIn('供应商', self.sb.detail(r, '数据/CCSwitch库'))
+
+    def test_unattributable_current_provider_warns(self):
+        """当前供应商唯一但 ID 为空 / 是 _session：账本行归不到它头上，日限额与预测隐藏，要单独说明
+        （不能并进「日限额值非法」——限额本身是好的）。"""
+        env = self.sb.healthy(relay=True)
+        for pid in ('', '   ', '_session'):
+            with self.subTest(pid=pid):
+                db = self.sb.make_ccswitch([(pid, 'claude', 1, 50, None)])
+                probe = subprocess.run(['python3', os.path.join(SRC, 'statusline-tokens.py'),
+                                        '--provider-state', db], capture_output=True, text=True, timeout=60)
+                self.assertEqual(probe.stdout.split('\t')[1:], ['1', 'unattributed\n'], '前提：探针报 unattributed')
+                r = self.sb.run(env=env)
+                self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'WARN')
+                self.assertIn('可归属', self.sb.detail(r, '数据/CCSwitch库'))
 
     def test_billing_mode_is_unknown_without_stdin(self):
         self.sb.healthy()

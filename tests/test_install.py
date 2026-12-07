@@ -757,6 +757,93 @@ class Install(unittest.TestCase):
         with open(os.path.join(self.cfg, 'claude-statusline.conf')) as f:
             self.assertEqual(f.read(), 'theme = nord\n')
 
+    def repo_copy(self):
+        """把安装器要用到的部分复制成一份可改动的仓库（src / config 是真副本，可以 chmod）。"""
+        repo = os.path.join(self.d, 'repo')
+        os.mkdir(repo)
+        shutil.copy(INSTALL, repo)
+        for part in ('src', 'config'):
+            shutil.copytree(os.path.join(REPO, part), os.path.join(repo, part),
+                            ignore=shutil.ignore_patterns('__pycache__'))
+        os.symlink(os.path.join(REPO, 'tools'), os.path.join(repo, 'tools'))
+        return repo
+
+    @unittest.skipIf(os.geteuid() == 0, 'root 读得了 000 的文件')
+    def test_unreadable_source_file_refuses_before_installing_anything(self):
+        """源文件在但不可读：只判 -f 的话前面几个照装、到它才 cp 失败，留下主脚本与助手错开的半装。"""
+        repo = self.repo_copy()
+        bad = os.path.join(repo, 'src', 'statusline-theme.py')
+        os.chmod(bad, 0o000)
+        r = subprocess.run(['bash', os.path.join(repo, 'install.sh')], capture_output=True,
+                           text=True, env=self.env, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('statusline-theme.py', r.stderr)
+        self.assertIn('未安装任何副本', r.stderr)
+        self.assertEqual(os.listdir(self.dest), [], '源文件不可读时仍装了部分副本')
+
+    @unittest.skipIf(os.geteuid() == 0, 'root 读得了 000 的文件')
+    def test_unreadable_config_template_installs_nothing_and_creates_no_config_dir(self):
+        """--with-conf 而示例配置不可读：要在动任何东西之前拒绝，脚本不装、配置目录也不建。"""
+        repo = self.repo_copy()
+        example = os.path.join(repo, 'config', 'claude-statusline.conf.example')
+        os.chmod(example, 0o000)
+        cfg = os.path.join(self.d, 'no-such-cfg')
+        r = subprocess.run(['bash', os.path.join(repo, 'install.sh'), '--with-conf'],
+                           capture_output=True, text=True, timeout=60,
+                           env=dict(self.env, XDG_CONFIG_HOME=cfg))
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('示例配置', r.stderr)
+        self.assertEqual(os.listdir(self.dest), [], '示例配置不可读时仍装了副本')
+        self.assertFalse(os.path.lexists(cfg), '示例配置不可读时仍建了配置目录')
+
+    def test_with_conf_does_not_import_modules_from_cwd_or_pythonpath(self):
+        """`python3 -` 的 sys.path[0] 是当前目录：cwd 里的 pathlib.py / types.py / operator.py 不能被
+        当成标准库执行。-I 同时不认 PYTHONPATH，那里的 sitecustomize.py 也不能在写配置的那次 python 里跑。"""
+        evil = os.path.join(self.d, 'evil')
+        os.mkdir(evil)
+        marker = os.path.join(self.d, 'executed')
+        for name in ('pathlib', 'types', 'operator'):
+            with open(os.path.join(evil, name + '.py'), 'w') as f:
+                f.write(f'open({marker!r}, "a").write({name!r} + "\\n")\nraise SystemExit(7)\n')
+        # 只记写配置那一次（argv[0] 是 -）：依赖检查里的 python3 -c 不在本用例范围内
+        with open(os.path.join(evil, 'sitecustomize.py'), 'w') as f:
+            f.write('import sys\nif sys.argv[:1] == ["-"]:\n'
+                    f'    open({marker!r}, "a").write("sitecustomize\\n")\n')
+        r = subprocess.run(['bash', INSTALL, '--with-conf'], cwd=evil, capture_output=True,
+                           text=True, timeout=60, env=dict(self.env, PYTHONPATH=evil))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(marker), '执行了 cwd / PYTHONPATH 里的伪造模块')
+        self.assertIn('已写入示例配置', r.stdout)
+        self.assertTrue(os.path.isfile(os.path.join(self.cfg, 'claude-statusline.conf')))
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, 'statusline-command.sh')))
+
+    def test_with_conf_survives_non_utf8_locale(self):
+        """非 UTF-8 的输出编码下 Python 打印中文会抛 UnicodeEncodeError：配置已写、脚本却没装。"""
+        env = dict(self.env, PYTHONIOENCODING='ascii', PYTHONUTF8='0')
+        locales = subprocess.run(['locale', '-a'], capture_output=True, text=True,
+                                 errors='replace', timeout=60).stdout.split()
+        if 'en_US.ISO8859-1' in locales:
+            env['LC_ALL'] = 'en_US.ISO8859-1'
+        r = subprocess.run(['bash', INSTALL, '--with-conf'], capture_output=True, env=env, timeout=60)
+        out = r.stdout.decode('utf-8', 'replace')
+        self.assertEqual(r.returncode, 0, out + r.stderr.decode('utf-8', 'replace'))
+        self.assertIn('已写入示例配置', out)
+        self.assertTrue(os.path.isfile(os.path.join(self.cfg, 'claude-statusline.conf')))
+        for f in ('statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py'):
+            self.assertTrue(os.path.isfile(os.path.join(self.dest, f)), f)
+
+    def test_with_conf_mode_is_644_capped_by_umask(self):
+        """按 0666 创建的话 umask 000 时配置对所有人可写；应是 0644 再过 umask。"""
+        for umask, want in (('000', 0o644), ('022', 0o644), ('077', 0o600)):
+            with self.subTest(umask=umask):
+                cfg = os.path.join(self.d, 'cfg-' + umask)
+                r = subprocess.run(['bash', '-c', 'umask "$1"; exec bash "$2" --with-conf',
+                                    '_', umask, INSTALL], capture_output=True, text=True,
+                                   timeout=60, env=dict(self.env, XDG_CONFIG_HOME=cfg))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                mode = os.stat(os.path.join(cfg, 'claude-statusline.conf')).st_mode & 0o777
+                self.assertEqual(mode, want, oct(mode))
+
     def test_installed_files_are_executable(self):
         """安装副本要能直接执行；漏掉 chmod 时两个 .py 助手会保持源码的 0644。"""
         self.assertEqual(self.run_sh('--with-subagent').returncode, 0)

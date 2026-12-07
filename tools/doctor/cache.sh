@@ -89,33 +89,32 @@ fi
 # 陈旧缓存的会话是否仍活跃：它的任一 transcript 在 TOK_STALE 内写过。已结束的会话缓存陈旧是常态
 # （不再刷新），不该报 WARN。合并 tp= 里的主 transcript 与会话状态记录的所有路径（含 subagent）。
 # 两处都读不到路径时按活跃处理。
-collect_session_paths() {  # 把存在的路径追加到批量 stat 参数；没有已知路径时按活跃处理
-  local cache=$1 owner=$2 main="" line sid st p
-  local -a paths=()
+add_session_path() {  # add_session_path <会话序号> <路径>：存在的绝对路径追加到批量 stat 参数
+  local owner=$1 p=$2
+  stale_seen[owner]=1
+  [ "${stale_rel[owner]}" = 1 ] && return
+  # 旧断点没有记录工作目录，无法从 doctor 的 cwd 判断相对路径是否仍活跃。
+  case $p in /*) ;; *) stale_rel[owner]=1; stale_live[owner]=1; return ;; esac
+  [ -e "$p" ] || return 0
+  n_arg=$((n_arg + 1)); arg_path[n_arg]=$p; arg_owner[n_arg]=$owner
+}
+collect_session_paths() {  # 记下 tp= 的主 transcript；会话状态文件留到循环后交给同一次 jq
+  local cache=$1 owner=$2 main="" line sid st
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in tp=*) main=${line#tp=} ;; esac
   done < "$cache"
-  [ -n "$main" ] && paths+=("$main")
+  stale_live[owner]=0; stale_seen[owner]=0; stale_rel[owner]=0; stale_main[owner]=$main
+  [ -n "$main" ] && add_session_path "$owner" "$main"
   sid=${cache##*/claude-sl-tok-}; sid=${sid%.cache}
   st="$SLT/claude-statusline-$sid.json"
   if [ -n "$jq" ] && [ -f "$st" ] && [ -r "$st" ] && [ ! -L "$st" ] && [ -O "$st" ]; then
-    while IFS= read -r -d '' p; do
-      [ "$p" = "$main" ] || paths+=("$p")
-    done < <(jq -sj 'select(length == 1) | .[0].files | objects | keys_unsorted[] |
-      select(length > 0 and index("\u0000") == null) | . + "\u0000"' "$st" 2>/dev/null)
+    n_st=$((n_st + 1)); st_owner[n_st]=$owner
+    st_args[${#st_args[@]}]=--rawfile; st_args[${#st_args[@]}]=s$owner; st_args[${#st_args[@]}]=$st
   fi
-  if [ "${#paths[@]}" -eq 0 ]; then stale_live[owner]=1; return; fi
-  stale_live[owner]=0
-  for p in "${paths[@]}"; do
-    # 旧断点没有记录工作目录，无法从 doctor 的 cwd 判断相对路径是否仍活跃。
-    case $p in /*) ;; *) stale_live[owner]=1; return ;; esac
-    [ -e "$p" ] || continue
-    n_arg=$((n_arg + 1)); arg_path[n_arg]=$p; arg_owner[n_arg]=$owner
-  done
 }
 tok_newest=-1; tok_n=0; tok_notmine=0; tok_unreadable=0; tok_tsbad=0; tok_malformed=0; tok_link=0
 tok_old_ts=0; tok_no_ts_old=0; tok_idle=0
-n_stale=0; n_arg=0
+n_stale=0; n_arg=0; n_st=0; st_args=()
 if [ "$SLT_OK" = 1 ]; then
 for f in "$SLT"/claude-sl-tok-*.cache; do
   stale=""                                        # 陈旧时是哪一种：old_ts（有 .ts）/ no_ts（按 mtime）
@@ -151,6 +150,28 @@ for f in "$SLT"/claude-sl-tok-*.cache; do
   [ "$t" -gt "$tok_newest" ] && tok_newest=$t
 done
 fi
+# 全部陈旧会话的状态文件交给一次 jq（不逐条 fork）：每份按原文读进来各自解析，某一份坏了
+# （不是恰好一个 JSON 值、.files 不是对象）只是它自己没有路径。输出「s<序号><TAB>路径<NUL>」，
+# 末尾的 ok 记录表示 jq 正常跑完；没有它（如预检后文件被删，jq 启动即失败）时这些会话按活跃处理。
+if [ "$n_st" -gt 0 ]; then
+  st_ok=0
+  while IFS= read -r -d '' rec; do
+    if [ "$rec" = ok ]; then st_ok=1; continue; fi
+    o=${rec%%$'\t'*}; o=${o#s}; p=${rec#*$'\t'}
+    [ "$p" = "${stale_main[o]}" ] || add_session_path "$o" "$p"
+  done < <(jq -nj '($ARGS.named | to_entries[] | .key as $k |
+      (try (.value | fromjson | .files) catch null) | objects | keys_unsorted[] |
+      select(length > 0 and index("\u0000") == null) | $k + "\t" + . + "\u0000"), "ok\u0000"' \
+      "${st_args[@]}" 2>/dev/null)
+  if [ "$st_ok" = 0 ]; then
+    j=1; while [ "$j" -le "$n_st" ]; do stale_live[st_owner[j]]=1; j=$((j + 1)); done
+  fi
+fi
+i=1
+while [ "$i" -le "$n_stale" ]; do
+  [ "${stale_seen[i]}" = 1 ] || stale_live[i]=1
+  i=$((i + 1))
+done
 # 全部陈旧会话的 transcript 一次 stat 取完（不逐条 fork）。先用内建 -e 筛掉不存在的（transcript 已删 =
 # 会话已结束）；stat 与 -e 之间文件消失会让行数对不上，此时这些会话一律按活跃处理
 if [ "$n_arg" -gt 0 ]; then

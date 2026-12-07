@@ -133,28 +133,41 @@ install)
     else
       mkdir -p "$(dirname "$CONF")" || exit 1
       # 先写配置再替换脚本。独占创建可保留预检后由另一进程新建的文件或链接。
-      python3 - "$example" "$CONF" <<'PYCONF' || exit 1
+      # -I：不把当前目录放进 sys.path（cwd 里的同名 .py 会被当成标准库导入执行），也不读 PYTHON* 环境变量。
+      # Python 不打印中文：非 UTF-8 locale 下 print 会抛 UnicodeEncodeError（配置已写、脚本没装）。
+      # 结果只走退出码（0 已写入 / 3 已存在 / 其他失败），提示语由 bash 打印。
+      # 权限 0644 再过 umask：open("xb") 按 0666 创建，umask 000 时配置会是 666。
+      python3 -I - "$example" "$CONF" <<'PYCONF'
+import os
 import sys
-from pathlib import Path
 
-source, target = map(Path, sys.argv[1:])
+source, target = sys.argv[1:]
 try:
-    template = source.read_bytes()
+    with open(source, "rb") as src:
+        template = src.read()
     try:
-        out = target.open("xb")
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     except FileExistsError:
-        print(f"  配置已存在，未覆盖：{target}")
-    else:
-        try:
-            with out:
-                out.write(template)
-        except OSError:
-            target.unlink()
-            raise
-        print(f"  已写入示例配置 → {target}")
+        sys.exit(3)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(template)
+    except OSError:
+        os.unlink(target)
+        raise
 except OSError as error:
-    sys.exit(f"写入示例配置失败：{error}")
+    # 按字节写：错误文本里的路径可能编不进当前 locale，不能为了报错再抛一次
+    try:
+        sys.stderr.buffer.write(str(error).encode("utf-8", "backslashreplace") + b"\n")
+    except Exception:
+        pass
+    sys.exit(1)
 PYCONF
+      case $? in
+        0) echo "  已写入示例配置 → $CONF" ;;
+        3) echo "  配置已存在，未覆盖：$CONF" ;;
+        *) echo "写入示例配置失败：$CONF" >&2; exit 1 ;;
+      esac
     fi
   fi
   rc=0
