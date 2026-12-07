@@ -403,7 +403,7 @@ class SubagentState(unittest.TestCase):
         st = os.path.join(self.d, 'same.json')
         with open(st, 'w') as f:
             json.dump({'r': {'t': 1700000499, 'k': 100000},
-                       'compacted': {'t': 1700000499.75, 'k': 200000, 'r': 2000}}, f)
+                       'compacted': {'t': 1700000498, 'k': 200000, 'r': 2000}}, f)
         b = tempfile.mkdtemp(dir=self.d, prefix='bin-')
         p = os.path.join(b, 'jq')
         with open(p, 'w') as f:
@@ -458,6 +458,35 @@ class SubagentState(unittest.TestCase):
                 return
         self.skipTest('机器太忙：5 次运行都超过 0.8 秒，无法判定「不足 1 秒」')
 
+    def test_reading_drop_resets_the_baseline_only_after_a_second(self):
+        """读数回落：距上次采样满 1 秒才当成上下文压缩、重置基线；不满 1 秒的多半是带旧读数的
+        并发进程晚到（新帧已写回 1200，旧帧的 1000 随后才渲染 / 拿锁），不动该条目——否则基线被
+        拉回旧值、r 清空，下一次读数到来时速率偏高约 3 倍。渲染侧不分间隔：回落的这一帧都不出速率。"""
+        st = os.path.join(self.d, 'drop.json')
+        row = {'id': 'a', 'status': 'running', 'description': 'work', 'tokenCount': 1000}
+        for _ in range(5):
+            t0 = time.time()
+            entry = {'t': t0, 'k': 1200, 'r': 300}
+            with open(st, 'w') as f:
+                json.dump({'a': entry}, f)
+            content = self.panel({'columns': 120, 'tasks': [row]}, st)[0]['content']
+            if time.time() - t0 < 0.8:
+                self.assertNotIn('↑', content, '读数回落的这一帧仍显示速率')
+                with open(st) as f:
+                    self.assertEqual(json.load(f)['a'], entry, '不足 1 秒的回落改动了基线')
+                break
+        else:
+            self.skipTest('机器太忙：5 次运行都超过 0.8 秒，无法判定「不足 1 秒」')
+        t0 = time.time()
+        with open(st, 'w') as f:
+            json.dump({'a': {'t': t0 - 2, 'k': 1200, 'r': 300}}, f)
+        content = self.panel({'columns': 120, 'tasks': [row]}, st)[0]['content']
+        self.assertNotIn('↑', content, '压缩后仍显示此前的增速')
+        with open(st) as f:
+            got = json.load(f)['a']
+        self.assertEqual((got['k'], got['r']), (1000, None), '满 1 秒的回落没有重置基线')
+        self.assertGreaterEqual(got['t'], t0)
+
     def test_first_real_reading_after_zero_has_no_rate(self):
         st = os.path.join(self.d, 'first.json')
         with open(st, 'w') as f:
@@ -508,7 +537,9 @@ class SubagentState(unittest.TestCase):
         with open(st, 'rb') as f:
             original = f.read()
         for raw in (b'not json', b'[]', b'"x"', b'{"tasks":"abc"}', b'{} {}',
-                    b'{"tasks":[{"id":"a","description":"x\0y"}]}'):
+                    b'{"tasks":[{"id":"a","description":"x\0y"}]}',
+                    # NUL 之前已是完整合法的一帧：仍按整批违约丢弃，不能只渲染 NUL 前的那一段
+                    b'{"tasks":[{"id":"a","description":"work","tokenCount":1000}]}\0junk'):
             r = subprocess.run(['bash', SCRIPT], input=raw, capture_output=True, env=e, timeout=60)
             self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b'', b''), raw)
             self.assertFalse(os.path.lexists(st + '.fail'), f'{raw!r} 被记成了写回失败')

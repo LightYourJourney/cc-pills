@@ -46,7 +46,8 @@
 #   覆盖别家条目）；抢锁超过 1s 就放弃本次写回。条目超 600s 剪枝（本轮输入里还在的条目
 #   不参与：剪掉后会被当成新条目重建，读数没变也把速率基线挪到现在），mkstemp/mktemp + mv
 #   原子替换，状态文件 0600；条目 = tokenCount 上次变化的 (t, k) 与那一段的速率 r，
-#   读数不变就不动（事件驱动的密集重跑不冲刷速率基线）。
+#   读数不变就不动（事件驱动的密集重跑不冲刷速率基线）；读数回落（压缩）距上次采样满 1 秒
+#   才重置基线，不满 1 秒的回落当成并发进程晚到的旧读数、不动条目。
 #   锁路径被普通文件 / 符号链接占住时先清掉再重试；mtime 取不到（锁刚被释放）就重试、不当 0；
 #   残锁超过 5s 后回收，但有 owner 且持有者 PID 仍存活时只放弃本轮、不动别人的锁；mtime 在
 #   未来时，2 秒以内的按新锁继续等（取完时刻后对方才跨进下一秒建的新锁，可能还没写 owner），
@@ -349,15 +350,19 @@ if [ "$got" = 1 ]; then
          | if .[$i].t > $n then .  # 锁内重读到了更新的基线，旧采样的状态和读数都已过时
            elif (["running", "", "pending", "waiting"] | index($s)) == null then del(.[$i])
            elif ($c | type) != "number" or $c < 0 then .[$i] //= {t: $n, k: null}
-           # 压缩立即重置速率；晚拿到锁的旧采样不能回写覆盖更近的基线。
-           elif (.[$i].k | type) != "number" or $c < .[$i].k or (.[$i].k == 0 and $c > 0)
+           elif (.[$i].k | type) != "number" or (.[$i].k == 0 and $c > 0)
              then .[$i] = {t: $n, k: $c, r: null}
+           # 读数回落：距上次采样满 1 秒才当成压缩、重置基线并清空速率。不满 1 秒的多半是带旧
+           # 读数的并发进程晚到（新帧已写回之后才渲染 / 拿锁，上面的 t > $n 拦不住），不动该
+           # 条目——否则基线被拉回旧值、r 清空，随后的速率偏高约 3 倍。渲染侧不看间隔，回落的
+           # 这一帧照旧不显示速率。
+           elif $c < .[$i].k then
+             if ($n - .[$i].t) >= 1 then .[$i] = {t: $n, k: $c, r: null} else . end
            elif $c > .[$i].k and ($n - .[$i].t) >= 1 then
              (.[$i].k) as $k | ($n - .[$i].t) as $dt
              | .[$i] = {t: $n, k: $c, r: (if $dt < 600 then (($c - $k) / $dt) else null end)}
            else . end)
   ' 2>/dev/null)
-  case $new in *$'\n'*) new="" ;; esac       # stdin 违约给了多个对象：多行结果不能落盘
   if [ -n "$new" ]; then
     tmp=$(mktemp "$sdir/.claude-sl-panel.XXXXXX" 2>/dev/null)   # .claude-sl-*：残留由主栏每日清理收走
     if [ -z "$tmp" ]; then mark_fail tmp
