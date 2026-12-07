@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import unittest
 
 from _util import EXAMPLE_CONF, LOCALE, SCRIPT, STYLES, THEME, Sandbox, color_of, run_facts, strip, width
@@ -1069,6 +1070,141 @@ class Semantics(unittest.TestCase):
             d['rate_limits']['spend_limit']['resets_at'] = sb.now
             o = strip(sb.render(d, env=dict(env, ANTHROPIC_BASE_URL='https://gw.example')))
             self.assertNotIn('今日', o, 'resets_at == now 仍显示了花费限额')
+
+    def test_relay_mode_keeps_prewarmed_git_flags(self):
+        """relay_env 临时打开 nocasematch 比主机名，返回前必须关掉：残留的话 pathkey 会把小写字母
+        也当大写转义，同步路径算出的 git 缓存键与后台写的对不上，预热过的状态旗标就没了。"""
+        with Sandbox() as sb:
+            with open(os.path.join(sb.repo, 'untracked.txt'), 'w') as f:
+                f.write('x\n')
+            for name in os.listdir(sb.tmp):
+                if name.startswith('claude-sl-git-'):
+                    os.remove(os.path.join(sb.tmp, name))   # 不等 GIT_TTL：让下一次刷新重写 git 缓存
+            sb.refresh(sb.repo)
+            for env in ({}, {'ANTHROPIC_BASE_URL': 'https://relay.example/v1'}):
+                with self.subTest(env=env):
+                    r = sb.render(sb.stdin(), cols=240, env=env, raw=True)
+                    self.assertEqual((r.returncode, r.stderr), (0, ''))
+                    self.assertIn('[?]', strip(r.stdout))
+
+    def test_relay_today_without_limit_has_no_denominator(self):
+        """今日花费没有 CC Switch 日限额、也没有网关限额：只显示金额，不能拼出「/$0.00」。"""
+        with Sandbox() as sb:
+            sb.write_tok('nolimit', rcost='4.20', rtoday='17.23')
+            o = strip(sb.render(sb.stdin('nolimit'), cols=240,
+                                env={'ANTHROPIC_BASE_URL': 'https://relay.example/v1'}))
+            self.assertIn('$4.20 $17.23', o)
+            self.assertNotIn('/$', o)
+
+    def test_relay_invalid_session_cost_is_hidden(self):
+        """缓存里的 rcost 不是金额：会话费用项整项隐藏，不显示 $0.00，也不留下孤零零的「+」。"""
+        with Sandbox() as sb:
+            for bad in ('1.2.3', '1ex'):                # 多个小数点；带 e 却不是指数写法
+                with self.subTest(rcost=bad):
+                    sb.write_tok('badcost', rcost=bad, runpriced='1', rtoday='17.23')
+                    r = sb.render(sb.stdin('badcost'), cols=240, raw=True,
+                                  env={'ANTHROPIC_BASE_URL': 'https://relay.example/v1'})
+                    self.assertEqual((r.returncode, r.stderr), (0, ''))
+                    o = strip(r.stdout)
+                    self.assertIn('$17.23', o)
+                    self.assertNotIn('$0.00', o)
+                    self.assertNotIn('+', o)
+                    self.assertNotIn(bad, o)
+
+    def test_relay_invalid_today_cost_is_hidden(self):
+        """缓存里的 rtoday 不是金额：今日项整项隐藏，不能只剩「/$限额」。"""
+        with Sandbox() as sb:
+            sb.write_tok('badtoday', rcost='4.20', rtoday='1.2.3', rlimit='50.00')
+            r = sb.render(sb.stdin('badtoday'), cols=240, raw=True,
+                          env={'ANTHROPIC_BASE_URL': 'https://relay.example/v1'})
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            o = strip(r.stdout)
+            self.assertIn('$4.20', o)
+            self.assertNotIn('$50.00', o)
+            self.assertNotIn('$0.00', o)
+            self.assertNotIn('/$', o)
+
+    def test_non_scalar_effort_is_dropped_without_losing_the_model(self):
+        """effort.level 是数组：只丢 effort，模型名照常显示，数组的 JSON 文本不进状态栏。"""
+        with Sandbox() as sb:
+            r = sb.render('{"model":{"display_name":"Opus"},"effort":{"level":["bad-effort"]}}',
+                          cols=240, raw=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            o = strip(r.stdout)
+            self.assertIn('Opus', o)
+            self.assertNotIn('bad-effort', o)
+
+    def test_cdpath_does_not_redirect_relative_cwd(self):
+        """相对工作目录按进程 cwd 解析：CDPATH 里有同名目录也不能被带到那边去。"""
+        with Sandbox() as sb:
+            for d in ('base', 'other'):
+                os.makedirs(os.path.join(sb.dir, d, 'proj'))
+            r = subprocess.run(['bash', SCRIPT], input=json.dumps(sb.stdin(cwd='proj')),
+                               cwd=os.path.join(sb.dir, 'base'), capture_output=True, text=True,
+                               env=dict(sb.env, COLUMNS='240', CDPATH=os.path.join(sb.dir, 'other')),
+                               timeout=60)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            o = strip(r.stdout)
+            self.assertIn('base/proj', o)
+            self.assertNotIn('other/proj', o)
+
+    def test_transcript_path_with_nul_is_treated_as_missing(self):
+        """transcript_path 含 NUL：bash 变量存不下 NUL，解码后只剩 NUL 之前那一截。按缺失处理，
+        不能把截断出来的另一个路径交给 token 助手。"""
+        with Sandbox() as sb:
+            truncated = os.path.join(sb.dir, 'a')        # 截断后恰好是一份真实的 transcript
+            with open(truncated, 'w') as f:
+                f.write(json.dumps({'type': 'assistant', 'timestamp': '2026-10-28T06:00:00Z',
+                                    'message': {'id': 'm1', 'model': 'claude-opus-5-5',
+                                                'stop_reason': 'end_turn',
+                                                'usage': {'input_tokens': 10, 'output_tokens': 1,
+                                                          'cache_creation_input_tokens': 0,
+                                                          'cache_read_input_tokens': 0}}}) + '\n')
+            # 后台刷新的顺序是 token 助手 → 状态页：假 curl 留下标记即说明 token 那一步已经过去
+            b = os.path.join(sb.dir, 'bin')
+            os.makedirs(b)
+            mark = os.path.join(sb.dir, 'curl-ran')
+            with open(os.path.join(b, 'curl'), 'w') as f:
+                f.write('#!/bin/sh\necho x > "%s"\nprintf \'{"status":{"indicator":"none"}}\'\n' % mark)
+            os.chmod(os.path.join(b, 'curl'), 0o755)
+            with open(os.path.join(sb.tmp, 'claude-sl-status.try'), 'w') as f:
+                f.write(f'{sb.now - 3600}\n')
+            d = sb.stdin('nul', transcript_path=truncated + '\x00b/x.jsonl')
+            r = sb.render(d, cols=240, raw=True,
+                          env={'CLAUDE_SL_NO_REFRESH': '', 'PATH': b + os.pathsep + sb.env['PATH']})
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertIn('ctx 42%', strip(r.stdout))
+            lock = os.path.join(sb.tmp, 'claude-sl-lock-nul')
+            deadline = time.time() + 30
+            while time.time() < deadline and not (os.path.exists(mark) and not os.path.exists(lock)):
+                time.sleep(0.05)
+            self.assertTrue(os.path.exists(mark), '后台刷新没有跑到状态页那一步')
+            self.assertFalse(os.path.exists(os.path.join(sb.tmp, 'claude-sl-tok-nul.cache')),
+                             '截断后的路径被当成 transcript 交给了 token 助手')
+
+    def test_context_tokens_just_under_one_million_round_to_1m(self):
+        """999600 四舍五入到千位已是 1000k：应进位显示成 1M。"""
+        with Sandbox() as sb:
+            o = strip(sb.render(sb.stdin(ctx_tok=999600), cols=240))
+            self.assertIn('ctx 42% 1M', o)
+            self.assertNotIn('1000k', o)
+
+    def test_float_spend_reset_matches_cached_window(self):
+        """resets_at 写成浮点（….0）与整数是同一个窗口：窗口标识按数值规范化，缓存里的预测照常显示。"""
+        with Sandbox() as sb:
+            resets = sb.now + 8 * 3600 + 30
+            sb.write_tok('flt', splv='warn', spout='3h10m', spwindow=f'{resets},daily')
+            d = sb.stdin('flt', spend={'used_percentage': 47, 'period': 'daily', 'resets_at': float(resets)})
+            self.assertIn(f'"resets_at": {resets}.0', json.dumps(d))
+            o = strip(sb.render(d, cols=240, env={'ANTHROPIC_BASE_URL': 'https://gw.example'}))
+            self.assertIn('今日 47% out 3h10m', o)
+
+    def test_negative_zero_cost_renders_as_zero(self):
+        """total_cost_usd 为 -0.0：数值上就是 0，显示 $0.00，不因 jq 打出「-0」而整项消失。"""
+        with Sandbox() as sb:
+            d = sb.stdin(cost=-0.0)
+            self.assertIn('"total_cost_usd": -0.0', json.dumps(d))
+            self.assertIn('$0.00', strip(sb.render(d, cols=240)))
 
 
 class OldBash(unittest.TestCase):

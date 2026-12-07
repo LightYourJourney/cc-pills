@@ -1219,6 +1219,63 @@ class RefreshState(unittest.TestCase):
         self.sb.refresh(self.sb.repo, sid='gk')
         self.assertEqual(self.git_cache()[1], 'main', '未来时间戳让 git 缓存永不过期')
 
+    # ── 超过 64 位的时间戳：回绕后恰好等于「现在」，不能被当成刚写的 ──────────
+    def wrapped(self):
+        return (1 << 64) + int(time.time())
+
+    def refresh_clean(self, *args, env=None):
+        """跑一轮后台刷新，要求退出码 0、stderr 为空。"""
+        r = subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, *args], env=env or self.sb.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+
+    def test_overflowing_theme_fail_timestamp_does_not_extend_backoff(self):
+        tc = next(os.path.join(self.sb.tmp, f) for f in os.listdir(self.sb.tmp)
+                  if f.startswith('claude-sl-theme-') and f.endswith('.cache'))
+        with open(tc, 'w') as f:
+            f.write('THEME=bogus\n')
+        want = run_facts(SCRIPT, self.sb.env)[0]['theme_want']
+        with open(tc + '.fail', 'w') as f:
+            f.write(f'{self.wrapped()}\t{want}\n')
+        env, marker = self.fake_python('exit 1')
+        self.refresh_clean('-', 'wrapfail', 'sub', env=env)
+        self.assertEqual(self.calls(marker), 1, '回绕的失败退避时刻把色板重算挡住了')
+
+    def test_overflowing_git_cache_timestamp_is_refreshed(self):
+        self.plant_git_cache('wrapped', age=0)
+        with open(self.git_cache_path(), 'w') as f:
+            f.write(f'{self.sb.repo}\twrapped\t-\t{self.wrapped()}\n')
+        self.refresh_clean('-', 'wrapgit', 'sub')
+        self.assertEqual(self.git_cache()[1], 'main', '回绕的写入时刻让 git 缓存被当成新鲜')
+
+    def test_overflowing_skip_timestamp_does_not_freeze_helper(self):
+        tp, env, marker = self._gap_fixture()
+        self.refresh_clean(tp, 'wrapskip', 'sub', '1.5', env=env)
+        self.assertEqual(self.calls(marker), 1)
+        skip = os.path.join(self.sb.tmp, 'claude-sl-skip-wrapskip')
+        with open(skip) as f:
+            sig = f.read().split('\t')[0]
+        with open(skip, 'w') as f:
+            f.write(f'{sig}\t{self.wrapped()}\n')
+        self.refresh_clean(tp, 'wrapskip', 'sub', '1.5', env=env)
+        self.assertEqual(self.calls(marker), 2, '回绕的跳过时刻让 token 助手被节流')
+
+    def test_overflowing_status_try_timestamp_still_fetches(self):
+        with Sandbox(conf_extra='status_page = on') as sb:
+            with open(os.path.join(sb.tmp, 'claude-sl-status.try'), 'w') as f:
+                f.write(f'{self.wrapped()}\n')
+            b = os.path.join(sb.dir, 'bin')
+            os.makedirs(b, exist_ok=True)
+            mark = os.path.join(sb.dir, 'curl-ran')
+            with open(os.path.join(b, 'curl'), 'w') as f:
+                f.write('#!/bin/sh\necho x > "%s"\nprintf \'{"status":{"indicator":"minor"}}\'\n' % mark)
+            os.chmod(os.path.join(b, 'curl'), 0o755)
+            r = subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, '-', 'wraptry', 'sub'],
+                               env=dict(sb.env, PATH=b + os.pathsep + sb.env['PATH']),
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertTrue(os.path.exists(mark), '回绕的尝试时刻让状态页不再拉取')
+
     # ── 色板失败退避 ─────────────────────────────────────────────────────
     def break_theme(self, fail_age):
         tc = next(os.path.join(self.sb.tmp, f) for f in os.listdir(self.sb.tmp)
@@ -1361,6 +1418,29 @@ class RefreshState(unittest.TestCase):
                     with open(cache, 'w') as f:
                         f.writelines(lines)
                     self.assertNotIn('↑', strip(sb.render(sb.stdin(sid=sid), cols=240)))
+
+    def test_session_key_length_boundaries_match_token_helper(self):
+        """session_key 的两处分界与 statusline-tokens.py 一致：常规 ID 至多 180 字符保留原名；
+        特殊 ID 至多 89 字节用 _x 十六进制，再长走 _h 摘要。两边差一位，缓存与断点就落到不同的键。"""
+        cases = (('a' * 180, ''), ('a' * 181, '_h'),
+                 ('A' + 'a' * 88, '_x'), ('A' + 'a' * 89, '_h'),
+                 ('工' * 29 + 'ab', '_x'), ('工' * 30, '_h'))       # 按 UTF-8 字节计：89 / 90
+        with Sandbox(conf_extra='status_page = off') as sb:
+            for n, (sid, kind) in enumerate(cases, 1):
+                with self.subTest(length=len(sid.encode()), kind=kind):
+                    key = TOKENS.session_key(sid)
+                    self.assertEqual(key[:2] if kind else key, kind or sid)
+                    tp = os.path.join(sb.dir, f'b{n}.jsonl')
+                    with open(tp, 'w') as f:
+                        f.write(json.dumps({'message': {'id': 'm', 'usage': {'input_tokens': n,
+                                          'cache_read_input_tokens': 0, 'output_tokens': 1}}}) + '\n')
+                    r = subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, tp, sid, 'sub'],
+                                       env=sb.env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual((r.returncode, r.stderr), (0, ''))
+                    self.assertTrue(os.path.isfile(os.path.join(sb.tmp, f'claude-sl-tok-{key}.cache')),
+                                    '渲染器写的 token 缓存不在 token 助手算出的会话键下')
+                    self.assertTrue(os.path.isfile(os.path.join(sb.tmp, f'claude-statusline-{key}.json')))
+                    self.assertIn(f'↑{n} ↓1', strip(sb.render(sb.stdin(sid=sid), cols=240)))
 
     def test_token_helper_skipped_when_inputs_unchanged(self):
         """输入没变且距上次不足 TOK_MIN_GAP：跳过 python；transcript 变了就再跑。"""

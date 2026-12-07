@@ -25,7 +25,9 @@
 #                                           THEME=<主题>/<彩度>/<风格>/v<PALETTE_V>；THEME_TTL 节流）
 #     $SLT/claude-sl-git-<路径键>.cache    （repo_root \t branch \t 状态旗标 \t 写入时刻；GIT_TTL 节流，
 #                                           .git/HEAD 或 index 不比缓存旧则立即重算；路径键见 pathkey）
-#     $SLT/claude-sl-tok-<sid>.cache       （statusline-tokens.py 的输出：首行 TOK=<TOK_V>，其后每行「键=值」；
+#     $SLT/claude-sl-tok-<会话键>.cache    （statusline-tokens.py 的输出：首行 TOK=<TOK_V>，其后每行「键=值」；
+#                                           会话键见 session_key：常规 ID 用原名，特殊 ID 为 _x… / _h…，
+#                                           摘要键（_h…）的缓存第二行另有 sid=<完整 ID>；
 #                                           旁的 .cache.ts 是写入时刻，超过 TOK_STALE 秒
 #                                           同步路径丢弃派生项，只保留 stdin 的额度百分比）
 #     $SLT/claude-sl-status.cache          （拉取时刻 epoch \t indicator，全会话共享）
