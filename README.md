@@ -185,8 +185,8 @@ bash tools/preview.sh                 # default four styles
 bash tools/preview.sh tint tokyo-glass
 ```
 
-Preview runs against `src/` in an isolated cache directory with fake data; it never touches a
-live session's caches. Palette warm-up runs with status-page requests disabled.
+Preview runs against `src/` in an isolated cache directory; it never touches a live session's
+caches. Palette warm-up runs with status-page requests disabled, and the alert scenarios use built-in data.
 
 ## Troubleshooting
 
@@ -258,7 +258,7 @@ The render path never calls the diagnostic, so refreshes do not get slower.
 | Cache directory not writable | FAIL | `缓存/后台刷新` |
 | Explicit `CLAUDE_SL_TMP` missing (renderer never creates it) | FAIL | `缓存/根` |
 | Relay mode but no CC Switch database | WARN | `数据/CCSwitch库` |
-| CC Switch provider not unique / invalid daily limit | WARN | `数据/CCSwitch库` |
+| CC Switch provider not unique / invalid daily limit / current provider has no attributable ID | WARN | `数据/CCSwitch库` |
 | Daily limit not set (single current provider) | SKIP | `数据/CCSwitch库` |
 | Subscription mode (database not opened) | SKIP | `数据/CCSwitch库` |
 | Installed copy cannot answer `--facts` (old version; not run, and `安装/副本-statusline-command.sh` warns) | SKIP | `数据/stdin` |
@@ -307,7 +307,7 @@ five system-bash-3.2 cases only run on macOS (evidence in [docs/DECISIONS.md](do
 
 ## Accuracy caveats
 
-The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If the denominator is zero or a contributing message lacks a valid cache-read count, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available.
+The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If the denominator is zero or a contributing message lacks a valid cache-read count, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available. An explicitly reported zero counts as a valid reading.
 
 On the first refresh after upgrading to checkpoint format v12, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
 

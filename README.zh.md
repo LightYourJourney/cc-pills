@@ -166,7 +166,7 @@ bash tools/preview.sh                 # 默认四种
 bash tools/preview.sh tint tokyo-glass
 ```
 
-预览使用 `src/` 和独立缓存目录。预热时关闭状态页请求，告警场景使用内置数据。
+预览使用 `src/` 和独立缓存目录，不碰线上会话的缓存。预热时关闭状态页请求，告警场景使用内置数据。
 
 ## 故障排查
 
@@ -234,7 +234,7 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 | 缓存目录不可写 | FAIL | `缓存/后台刷新` |
 | 显式 `CLAUDE_SL_TMP` 指向的目录不存在（渲染不会创建） | FAIL | `缓存/根` |
 | 中转站模式但找不到 CC Switch 库 | WARN | `数据/CCSwitch库` |
-| CC Switch 供应商不唯一 / 日限额值非法 | WARN | `数据/CCSwitch库` |
+| CC Switch 供应商不唯一 / 日限额值非法 / 当前供应商缺少可归属的 ID | WARN | `数据/CCSwitch库` |
 | 日限额未设置（当前供应商唯一） | SKIP | `数据/CCSwitch库` |
 | 订阅模式（不打开数据库） | SKIP | `数据/CCSwitch库` |
 | 已安装副本答不出 `--facts`（旧版本，不执行；另有一条 `安装/副本-statusline-command.sh` WARN） | SKIP | `数据/stdin` |
