@@ -17,9 +17,11 @@ import tempfile
 import time
 import unittest
 
-from _util import REPO, THEME, TOKENS, sandbox_git_env, tok_line
+from _util import REPO, THEME, TOKENS, need_system_bash, sandbox_git_env, tok_line
 
 DOCTOR = os.path.join(REPO, 'tools', 'doctor.sh')
+PAL_KEYS = ('P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT '
+            'L_CTX L_QUOTA L_Q7 L_USD T_WARN T_BAD T_MUTED T_DIM').split()
 DOCTOR_LIB = os.path.join(REPO, 'tools', 'doctor')
 INSTALL = os.path.join(REPO, 'install.sh')
 SRC = os.path.join(REPO, 'src')
@@ -198,7 +200,8 @@ class DoctorSandbox:
         if theme_line is not None:
             p = os.path.join(self.cache, 'claude-sl-theme-term-other.cache')
             with open(p, 'w') as f:
-                f.write(theme_line + '\nNAME=dracula\nP_CTX=98;114;164\n')
+                # 渲染要用的键缺一个整份色板就不可用（12-10），所以写全；名单与 statusline-command.sh 的 PAL_KEYS 一致
+                f.write(theme_line + '\nNAME=dracula\n' + ''.join(f'{k}=98;114;164\n' for k in PAL_KEYS))
             os.utime(p, (time.time() - theme_age, time.time() - theme_age))
             os.chmod(p, 0o600)
         if tok_age is not None:
@@ -1343,6 +1346,24 @@ class Doctor(unittest.TestCase):
         p = os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache')
         with open(p, 'w') as f:
             f.write(f'THEME=dracula/12/tint/v{PALETTE_V}\nNAME=dracula\nP_CTX=garbage\n')
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '缓存/色板'), 'WARN')
+        self.assertIn('无色', self.sb.detail(r, '缓存/色板'))
+
+    def test_palette_missing_a_rendered_key_is_not_colourable(self):
+        """P_CTX 合法、但缺 T_DIM 这类没有同层级旧键可退的颜色（写了一半 / 手工改过）：渲染会拼出非法 SGR，
+        整份不用（12-10）。诊断同口径，不能报 PASS。"""
+        self.sb.install()
+        with open(os.path.join(self.sb.cfg, 'claude-statusline.conf'), 'w') as f:
+            f.write('theme = dracula\n')
+        self.sb.make_cache(theme_line=f'THEME=dracula/12/tint/v{PALETTE_V}')
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '缓存/色板'), 'PASS', '前提：写全的色板可用')
+        p = os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache')
+        with open(p) as f:
+            rows = [l for l in f if not l.startswith('T_DIM=')]
+        with open(p, 'w') as f:
+            f.writelines(rows)
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/色板'), 'WARN')
         self.assertIn('无色', self.sb.detail(r, '缓存/色板'))
@@ -2514,11 +2535,11 @@ class Doctor(unittest.TestCase):
         """macOS 自带 /bin/bash 是 3.2，症状最重的环境里诊断必须还能跑。"""
         sysbash = '/bin/bash'
         if not os.path.exists(sysbash):
-            self.skipTest('没有 /bin/bash')
+            need_system_bash(self, '没有 /bin/bash')
         v = subprocess.run([sysbash, '-c', 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"'],
                            capture_output=True, text=True, timeout=60).stdout.strip()
         if not v.startswith('3.'):
-            self.skipTest(f'/bin/bash 是 {v}，不是 3.2')
+            need_system_bash(self, f'/bin/bash 是 {v}，不是 3.2')
         sb = DoctorSandbox()
         self.addCleanup(sb.close)
         r = subprocess.run([sysbash, DOCTOR], capture_output=True, text=True, env=sb.env, timeout=60)

@@ -119,8 +119,8 @@
 #      父 shell 的数组，且每次 fork 都是开销
 #   9. 后台刷新按会话加 mkdir 锁（原子），超过 LOCK_STALE 秒视为残锁清除；锁目录里记
 #      属主，退出时只删自己那把——否则刷新超时被接管后，先退出的进程会把新锁删掉
-#  10. token 助手输出为空（未追平 / 异常）时保留旧缓存不覆盖，否则该项闪烁消失
-#  11. 色板缓存缺失或与 THEME 不符时整行无色输出，不在同步路径算颜色
+#  10. token 助手输出为空（未追平 / 异常）或不以 tp= 行结尾（半截）时保留旧缓存不覆盖，否则该项闪烁消失
+#  11. 色板缓存缺失、与 THEME 不符或缺渲染要用的键时整行无色输出，不在同步路径算颜色
 #  12. 可移植：macOS 直接用 /usr/bin/stat -f；其余先试 GNU（-c）再试 BSD（-f）——GNU 的 -f 是
 #      查文件系统，不报错但结果是错的，顺序不能反
 #  13. 显示宽度：CJK / 全角字符占两列而 ${#s} 只算一个，dw() 按 UTF-8 字节数推算
@@ -413,11 +413,15 @@ relay_env() {
   [ "$restore" = 0 ] || shopt -u nocasematch
   return "$rc"
 }
+# 渲染要用到的全部颜色键：load_palette 判缺键、同步路径改写成 SGR 片段共用这一份。必须写在一行里。
+PAL_KEYS="P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT L_CTX L_QUOTA L_Q7 L_USD T_WARN T_BAD T_MUTED T_DIM"
 # 读色板缓存 → P_* / T_* / L_* / W_* / X_*；NC=0 表示本轮可以上色，PAL_OK 是不看终端色深时的结论，
 # CDEPTH 是色深（2 真彩 / 5 256 色 / 0 无色）。同步路径与 --facts 共用这一份判定。
 load_palette() {
   local k v n
-  NC=1; cache_theme=""; P_CTX=""
+  NC=1; cache_theme=""
+  # shellcheck disable=SC2086  # 有意展开成变量名单
+  unset $PAL_KEYS                                 # 后台一轮里会读两次：上一次读到的键不能算进这一次
   if [ "$SLT_OK" = 1 ] && cache_ok "$THEME_CACHE"; then
     while IFS='=' read -r k v || [ -n "$k" ]; do
       case "$k" in
@@ -436,7 +440,16 @@ load_palette() {
       esac
     done < "$THEME_CACHE"
     # 只改了 pill_chroma / pill_style 时先沿用旧色板（后台按首行不符重算），免得闪一次无色
-    [ "${cache_theme%%/*}" = "$THEME" ] && [ -n "${P_CTX:-}" ] && NC=0
+    if [ "${cache_theme%%/*}" = "$THEME" ] && [ -n "${P_CTX:-}" ]; then
+      # 旧版色板缓存缺少后加的键时回退到同层级的旧键：否则会拼出 "38;m" 这种非法 SGR，
+      # iTerm 连带丢掉该格底色（2026-10-28 实测：模型、尾段胶囊只剩两端圆角帽）
+      : "${P_GIT:=$P_NEU}" "${P_MODEL:=$P_NEU}" "${P_CTX:=$P_NEU}" "${P_Q5:=$P_NEU}" "${P_Q7:=$P_NEU}"
+      : "${P_USD:=$P_NEU}" "${P_TAIL:=$P_NEU}" "${T_MODEL:=$T_NEU}" "${T_TER:=$T_SEC}" "${T_CRIT:=$T_BAD}"
+      : "${L_Q7:=$L_QUOTA}"
+      # 回退之后渲染要用的键还有空的（写了一半 / 手工改过的色板，缺 T_SEC、T_DIM 这类没有旧键可退的）
+      # → 整份不用、等后台重算：照用的话缺的那一个同样拼出非法 SGR（12-10）
+      NC=0; for k in $PAL_KEYS; do [ -n "${!k}" ] || NC=1; done
+    fi
   fi
   PAL_OK=$((1 - NC))
   case "${COLORTERM:-}" in
@@ -445,7 +458,7 @@ load_palette() {
   esac
 }
 
-# 后台复用渲染器的可用性判定：首行匹配但 P_CTX 损坏的缓存也需要重算。
+# 后台复用渲染器的可用性判定：首行匹配但缺键 / 键损坏的缓存也需要重算。
 palette_current() {
   local header
   cache_ok "$THEME_CACHE" && IFS= read -r header < "$THEME_CACHE" && [ "$header" = "$THEME_WANT" ] || return 1
@@ -634,7 +647,9 @@ if [ "${1:-}" = "--refresh" ]; then
       tok=$(CLAUDE_SL_TMP=$SLT python3 "${HERE}/statusline-tokens.py" "$tp" "$sid" "${args[@]}" 2>/dev/null)
       # 约束 10：输出为空不覆盖旧缓存。新鲜度时间戳：同步路径据此丢弃长期未更新的派生值
       # （约束 10 只防抖，不防永久陈旧）
-      if [ -n "$tok" ] && put "$tokf0" "tok-${skey}" "$tok"; then
+      # 助手总是最后打印 tp=…：末行不是它就是半截输出（非 UTF-8 locale 下打印「用尽」抛异常那次，
+      # 半截输出把完整的缓存换成了缺项的，12-10），同样不覆盖
+      if [[ ${tok##*$'\n'} == tp=* ]] && put "$tokf0" "tok-${skey}" "$tok"; then
         put "${tokf0}.ts" "tokts-${skey}" "$now"
         put "$skipf" "skip-${skey}" "$sig"$'\t'"$now"
       fi
@@ -709,8 +724,9 @@ read_frame
 printf -v now '%(%s)T' -1             # 约束 17：内建取时间（EPOCHSECONDS 要 5.0，4.2–4.4 会 fork date）
 
 fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$CTX_BAD" "$JQ_CONTEXT"'
-  def hfmt:
-    if . >= 999450000 then "\(. / 100000000 | round / 10)B"
+  def hfmt:                                   # 四舍五入后 ≥ 1000B 的不是 token 数（1e300 会打出 1e+291B）：隐藏
+    if . >= 999950000000 then "-"
+    elif . >= 999450000 then "\(. / 100000000 | round / 10)B"
     elif . >= 99950000 then "\(. / 1000000 | round)M"
     elif . >= 999500 then "\(. / 100000 | round / 10)M"
     elif . >= 999.5 then "\(. / 1000 | round)k"
@@ -742,7 +758,9 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
     if ($q.used_percentage | num) == null then ["-", "-", "-"]
     elif ($q.resets_at | num) != null and $q.resets_at <= $now then ["expired", "-", "-"]
     else [ ($q.used_percentage | clamp | pct | tostring),
-           (if ($q.resets_at | num) == null then "-"
+           # 重置倒计时超过一年不显示（与下面 cache 倒计时的一年上限同口径，12-10 用户裁定）：
+           # resets_at 离谱（1e19 / 1e300）时会打出「↺115740740719943d15h」
+           (if ($q.resets_at | num) == null or $q.resets_at - $now > 31536000 then "-"
             else ($q.resets_at - $now | floor | dfmt) end),
            (if ($q.resets_at | num) == null then "-"
             else "\($q.used_percentage | clamp),\($q.resets_at + 0)" end) ] end;
@@ -766,7 +784,9 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
     (quota($rl.five_hour | obj) | .[]),
     (quota($rl.seven_day | obj) | .[]),
     ($c.total_cost_usd | usd),
-    (if ($c.total_api_duration_ms | nn) == null then "-" else ($c.total_api_duration_ms / 1000 | floor | dfmt) end),
+    # 超过一年不是 api 时长（1e300 毫秒会打出「api 1.157e+292d15h」），隐藏该项（12-10）
+    (if ($c.total_api_duration_ms | nn) == null or ($c.total_api_duration_ms / 1000 | floor) > 31536000 then "-"
+     else ($c.total_api_duration_ms / 1000 | floor | dfmt) end),
     # cache 项："<剩余秒数> <TTL 秒数>"；expires_at 已过记作 "cold"；warm=false 而未到期、
     # 未观察到缓存或缺 expires_at 为 "-"（只按过期时间判冷）
     (if $p.caching_observed != true or ($p.expires_at | num) == null then "-"
@@ -841,13 +861,8 @@ sgr() {   # sgr <变量名>：把 "R;G;B" 改写成当前色深的 SGR 片段
   if [ "$gd" -lt "$cd" ]; then printf -v "$1" '5;%d' $(( 232 + gl ))
   else printf -v "$1" '5;%d' $(( 16 + 36 * ri + 6 * gi + bi )); fi
 }
-# 旧版色板缓存缺少后加的键时回退到同层级的旧键：否则会拼出 "38;m" 这种非法 SGR，
-# iTerm 连带丢掉该格底色（2026-10-28 实测：模型、尾段胶囊只剩两端圆角帽）
-: "${P_GIT:=$P_NEU}" "${P_MODEL:=$P_NEU}" "${P_CTX:=$P_NEU}" "${P_Q5:=$P_NEU}" "${P_Q7:=$P_NEU}"
-: "${P_USD:=$P_NEU}" "${P_TAIL:=$P_NEU}" "${T_MODEL:=$T_NEU}" "${T_TER:=$T_SEC}" "${T_CRIT:=$T_BAD}"
-: "${L_Q7:=$L_QUOTA}"
 if [ "$NC" = 0 ]; then
-  for v in P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT L_CTX L_QUOTA L_Q7 L_USD T_WARN T_BAD T_MUTED T_DIM; do sgr "$v"; done
+  for v in $PAL_KEYS; do sgr "$v"; done
 fi
 
 # ── 目录归一化 ─────────────────────────────────────────────────────────
@@ -896,7 +911,9 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
   # 其后每行「键=值」，按 TOK_MAP 落到变量；不认识的键忽略。缓存内容同样不可信（约束 16）：
   # 键只收小写字母与数字（它要当数组下标；目标变量名只取自 TOK_MAP）；值只收生产者会写的
   # 形状——字母数字加 . $ / 或「用尽」，不符的那一项按没有处理（宁缺勿假）。等级不在这里认：
-  # pl / al / risky 只认四个已知值，其余等同于没有。
+  # pl / al / risky 只认四个已知值，其余等同于没有。值另有长度上限 64（12-10 用户裁定）：生产者
+  # 写得出的最长值约 31 个字符（窗口标识「1.7976931348623157e+308,monthly」），留一倍余量；
+  # 字符集合法的超长值会原样上屏。
   {
     read -r k
     if [ "$k" = "TOK=$TOK_V" ] && [[ $skey == _h* ]]; then
@@ -905,6 +922,9 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
     [ "$k" = "TOK=$TOK_V" ] && while IFS='=' read -r k v || [ -n "$k" ]; do
       case "$k" in
         ''|*[!a-z0-9]*) continue ;;
+      esac
+      [ "${#v}" -le 64 ] || continue
+      case "$k" in
         q5reset|q7reset|spwindow) case "$v" in *[!A-Za-z0-9.,+-]*) continue ;; esac ;; # 指数写法可含正负号，仅作字符串比对
         *) case "$v" in 用尽) ;; *[!A-Za-z0-9.\$/]*) continue ;; esac ;;
       esac
@@ -1001,6 +1021,9 @@ money() {
     nines=${i##*[!9]}; i=${i%"$nines"}; digit=${i: -1}
     i=${i%?}$((${digit:-0} + 1))${nines//9/0}; cents=0
   fi
+  # 一百万美元以上不是可信的金额（1e300 会打出 301 位数字，把别的项都挤掉）：按没有处理，调用方
+  # 都已把空 MONEY 当作「隐藏该项」（12-10）。舍入进位之后再判，999999.999 → $1000000.00 也隐藏
+  [ "${#i}" -le 6 ] || { MONEY=""; return; }
   printf -v MONEY '$%s.%02d' "$i" "$cents"
 }
 
@@ -1012,6 +1035,11 @@ money() {
 # LB[id] = 标签（写法以它开头时，这段用组标签色 L_*，其余按角色上色）。
 # 取舍顺序见「默认降级序列」（可被配置文件替换）；风险态由调用方置 NODROP。
 declare -A GRP ROLE NODROP NV LV V VW LB
+# 附属项 → 主项：附属项的文字自己不带标签（↺12m、out 3h、$24/h、今日金额），主项不在时看不出它属于谁。
+# 回填时主项仍被丢就不恢复它（见 fit）。后六项的主项（5h / ctx / cache / git）默认序列永不丢弃，
+# 配置里写了 step = drop q5 这类才会被丢。claudem / cachet 与 claude / cache 互斥且自带标签，不列。
+declare -A MAIN=([q7r]=q7 [q7out]=q7 [rate]=cost [today]=cost [dout]=day [spout]=spend
+                [q5r]=q5 [q5out]=q5 [ctxin]=ctx [comp]=ctx [recache]=cache [gitst]=git)
 ITEMS=()
 item() {
   local id=$1 g=$2 r=$3 k=0; shift 3
@@ -1039,6 +1067,27 @@ dw() {
   b=${#s}
   t=${s//[$'\xc2'-$'\xdf'][$'\x80'-$'\xbf']/}
   DW=$(( n + (b - m - (b - ${#t}) / 2) / 2 ))
+}
+
+# 非 UTF-8 locale（LC_ALL=C 等）下 ${s:0:n} / ${s%?} 按字节算，截断会落在多字节字符中间，输出里
+# 出现非法 UTF-8（12-10 用户裁定）。下面两个函数只在这种 locale 下调用（UTF8=0）——UTF-8 locale 的
+# 截断本来就落在字符边界，输出逐字节不变；全用内建、按字节匹配（约束 17）。
+UTF8=0; u=…; [ "${#u}" = 1 ] && UTF8=1               # 三字节字符在当前 locale 下算一个字符 = UTF-8
+# utf8_tail <变量名>：去掉末尾不完整的 UTF-8 序列（首字节后面的后继字节不够数）
+utf8_tail() {
+  local LC_ALL=C s=${!1}
+  case $s in
+    *[$'\xc0'-$'\xf7']) s=${s%?} ;;
+    *[$'\xe0'-$'\xf7'][$'\x80'-$'\xbf']) s=${s%??} ;;
+    *[$'\xf0'-$'\xf7'][$'\x80'-$'\xbf'][$'\x80'-$'\xbf']) s=${s%???} ;;
+  esac
+  printf -v "$1" '%s' "$s"
+}
+# utf8_first <变量名> <串>：串的第一个完整字符（首字节 + 紧跟着的后继字节）
+utf8_first() {
+  local LC_ALL=C s=$2 r
+  r=${s#?}; r=${r#"${r%%[!$'\x80'-$'\xbf']*}"}
+  printf -v "$1" '%s' "${s%"$r"}"
 }
 
 # 整行宽度 → 全局 W：每个可见胶囊组 = 2 端帽 + 各项宽度 + 组内 (项数 − 1) 个 JOIN；组间 1 空格。
@@ -1078,7 +1127,7 @@ setlv() {
 # 前面那些牺牲就不必要了。从倒数第二步起逆序逐步撤销——越晚被牺牲的越重要、越先恢复——
 # 撤销后仍在预算内才保留；最后一步正是让它放得下的那一步，撤销必然超宽，不试。
 fit() {
-  local st act id old new i ok=0 budget cols
+  local st act id old new i m ok=0 budget cols
   local -a applied=()
   # 先判纯数字再按十进制规范化：COLUMNS=80x 或 080 进 $(( )) 会报错，0100 会被当八进制 64
   case "${COLUMNS:-}" in ''|*[!0-9]*) return ;; esac
@@ -1101,6 +1150,11 @@ fit() {
   for (( i = ${#applied[@]} - 2; i >= 0; i-- )); do
     set -- ${applied[i]}; id=$1; old=$2; new=$3
     [ "${LV[$id]}" = "$new" ] || continue
+    # 主项仍被丢的附属项不恢复（12-10）：主项太宽放不回来（四位数的费用、7d 百分比）时，更窄的
+    # 附属项此前会单独回来，行里只剩一个「↺12m」「$24/h」。默认序列里 ↺ / $/h / 今日的主项排在
+    # 它们之后，逆序先轮到主项，到这里去留已定；out 排在主项之前，轮到它时主项还没回来，同样不恢复
+    # （主项能被丢说明不在风险态，本来就不该有 out）
+    m=${MAIN[$id]:-}; [ "$new" -lt 0 ] && [ -n "$m" ] && [ "${LV[$m]:-0}" -lt 0 ] && continue
     setlv "$id" "$old"; [ "$W" -le "$budget" ] || setlv "$id" "$new"
   done
 }
@@ -1206,6 +1260,7 @@ if [ -n "$branch" ]; then
     # 从前 20 个字符起截：dw ≥ 字符数，更长的前缀不可能放进 20 列，结果与从全名逐字去尾相同，
     # 但不再按全名长度逐字量宽（109 字符的分支名此前每次渲染多约 5 ms）
     b=${branch:0:20}; while dw "$b"; [ "$DW" -gt 20 ]; do b=${b%?}; done
+    [ "$UTF8" = 1 ] || utf8_tail b
     gs="${GLYPH_BRANCH}${b}…"
   fi
 fi
@@ -1221,7 +1276,8 @@ item gitst git SEC "${gstatus:+[${gstatus}]}"
 mbase=${model#Claude }; mbase=${mbase% (*)}
 m1=${mbase%% *}; mshort=$mbase
 if [ "$m1" != "$mbase" ]; then
-  mshort="${m1:0:1}${mbase#* }"
+  mf=${m1:0:1}; [ "$UTF8" = 1 ] || utf8_first mf "$m1"
+  mshort="${mf}${mbase#* }"
 elif [ "$mbase" != "${mbase%%-*}" ]; then
   mrest=${mbase#*-}; mtail=""
   case "$mrest" in *'['*) mtail="[${mrest#*[}" ;; esac
@@ -1279,16 +1335,20 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
 elif [ -n "$costraw" ]; then
   money "$costraw"
   if [ "$mode" = sub ]; then item cost usd ACC "$MONEY"
-  else                       item cost usd ACC "${MONEY}*"; fi
+  else                       item cost usd ACC "${MONEY:+${MONEY}*}"; fi
   item rate usd SEC "$p_rate"
 fi
 # 网关花费限额 rate_limits.spend_limit：今日 / 本周 / 本月 $已用/$限额，
 # 缺美元时显示百分比；着色与 5h / 7d 同规则，节奏由 statusline-tokens.py 按 period 窗口外推
 if [ -n "$sp" ]; then
   case "$spper" in daily) pn=今日 ;; weekly) pn=本周 ;; monthly) pn=本月 ;; *) pn=限额 ;; esac
+  t1=""
   if [ -n "$spusd" ] && [ -n "$splim" ]; then
-    money "$spusd"; t1=$MONEY; money "$splim"; v0="${pn} ${t1}/${MONEY}"; v1="${t1}/${MONEY}"
-  else
+    money "$spusd"; t1=$MONEY; money "$splim"
+    # 任一金额不可信（被隐藏）时退回百分比，不拼出「今日 /$5.00」
+    if [ -n "$t1" ] && [ -n "$MONEY" ]; then v0="${pn} ${t1}/${MONEY}"; v1="${t1}/${MONEY}"; else t1=""; fi
+  fi
+  if [ -z "$t1" ]; then
     v0="${pn} ${sp}%"; v1="${sp}%"
   fi
   [ "$sp" -ge 100 ] && { splv=bad; spout=用尽; }

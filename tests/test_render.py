@@ -10,7 +10,8 @@ import subprocess
 import time
 import unittest
 
-from _util import EXAMPLE_CONF, LOCALE, SCRIPT, STYLES, THEME, Sandbox, color_of, run_facts, strip, width
+from _util import (EXAMPLE_CONF, LOCALE, SCRIPT, STYLES, THEME, Sandbox, color_of, need_system_bash, run_facts,
+                   strip, width)
 
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'golden', 'render.json')
 WIDTHS = (220, 120, 80)
@@ -190,6 +191,140 @@ class WidthProperty(unittest.TestCase):
             self.assertIn('Claude Opus 5.5 (1M context)', o)
             self.assertIn('5h60%', o)
 
+    # 附属项的文字自己不带标签（↺12m、out 3h、$24/h、+275k）：主项不在时看不出它属于谁
+    # （DECISIONS「信息项与降级」）。所以任何胶囊的第一项都不该是这种写法。
+    DEPENDENT = re.compile(r'↺|out |!|用尽|\+|\$[0-9.]+/h')
+
+    def assert_no_orphan(self, o, where, pairs=()):
+        """pairs：同一胶囊里靠位置区分、正则认不出的附属项 → (附属项文字, 主项文字)。"""
+        o = strip(o)
+        for p in re.split('[]', o):
+            self.assertIsNone(self.DEPENDENT.match(p), f'{where}：胶囊「{p}」只剩附属项｜{o}')
+        for dep, main in pairs:
+            if dep in o:
+                self.assertIn(main, o, f'{where}：「{dep}」在、它的主项「{main}」不在｜{o}')
+
+    def test_backfill_does_not_restore_a_dependent_without_its_main_item(self):
+        """回填按逆序撤销降级步骤：主项（7d 百分比 / 会话费用）太宽放不回来时，更窄的附属项
+        （重置倒计时 / $/h / 今日金额）此前会单独回来，行里只剩一个「↺12m」「$24/h」（12-10）。"""
+        relay = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+        with Sandbox() as sb:
+            d = sb.stdin('bo1', q5=20, q7=62, cost=1234.56)
+            d['rate_limits']['seven_day']['resets_at'] = sb.now + 12 * 60 + 30
+            self.assertRegex(strip(sb.render(d, 400)), r'7d 62% ↺1\dm', '前提：宽屏时倒计时跟在 7d 后面')
+            for c in (64, 65, 75, 76):
+                self.assert_no_orphan(sb.render(d, c), f'订阅 7d C={c}')
+            sb.write_tok('bo2', rate='$24/h')
+            d = sb.stdin('bo2', cost=27.35)
+            self.assertIn('$27.35 $24/h', strip(sb.render(d, 400)))
+            for c in range(50, 70):
+                self.assert_no_orphan(sb.render(d, c), f'订阅 $/h C={c}')
+            sb.write_tok('bo3', rcost='1234.56', rate='$1.8/h', rtoday='23.40')
+            sb.write_tok('bo4', rcost='1234.56', rate='$1.8/h', rtoday='23.40',
+                         **{'in': '30.1M'}, out='290k', hit='97.4')
+            self.assertIn('$1234.56 $1.8/h $23.40', strip(sb.render(sb.stdin('bo4'), 400, env=relay)))
+            for sid, widths in (('bo3', (57, 58)), ('bo4', (70, 71))):
+                for c in widths:
+                    self.assert_no_orphan(sb.render(sb.stdin(sid), c, env=relay), f'中转站 {sid} C={c}',
+                                          [('$23.40', '$1234.56')])
+            # 主项在场时附属项照常回填：86 列时模型名已缩短（说明走到了序列后段），7d 放不回来，
+            # 会话费用回来了，$/h 跟着回来（把规则写成「附属项一律不恢复」时这里只剩 $27.35）
+            sb.write_tok('bo5', rate='$24/h', **{'in': '30.1M'}, out='290k', hit='97.4', msgs='517')
+            d = sb.stdin('bo5', q5=55, q7=62, cost=27.35, model='Claude Opus 5.5 (1M context)')
+            o = strip(sb.render(d, 86))
+            self.assertIn('\ue0b6$27.35 $24/h\ue0b4', o)
+            self.assertNotIn('(1M context)', o)
+            self.assertNotIn('7d', o)
+
+    def test_backfill_does_not_restore_out_without_its_main_item(self):
+        """「out 3h」同样是附属项。正常情况下有 out 必在风险态、主项不可丢；缓存自相矛盾（有 out 却没有
+        风险等级，缓存内容不可信）时主项会被丢，回填不能把 out / ! 单独放回来。宽度取自实测：这些列数下
+        序列走到了「drop q7out / dout / spout」之后，缩短模型名省出的空间足够放回一个 out。"""
+        relay = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+        tail = dict(**{'in': '30.1M'}, out='290k', hit='97.4', msgs='517')
+        long = 'Claude Opus 5.5 (1M context)'
+        with Sandbox() as sb:
+            sb.write_tok('oq', q7out='3h', **tail)
+            sb.write_tok('od', rcost='3.21', rtoday='923.40', rlimit='5000.00', dout='3h10m', **tail)
+            sb.write_tok('os', spout='1d2h', **tail)
+            spend = {'used_percentage': 47, 'used_usd': 2340.5, 'limit_usd': 5000, 'period': 'weekly'}
+            for name, d, env, widths in (
+                    ('7d', sb.stdin('oq', q5=20, q7=62, model=long), {}, (76, 80)),
+                    ('日限额', sb.stdin('od', model=long), relay, (70, 76)),
+                    ('网关限额', sb.stdin('os', spend=spend, model=long), relay, (70, 76))):
+                self.assertIn('out ', strip(sb.render(d, 400, env=env)), f'{name}：前提是宽屏时有 out')
+                for c in widths:
+                    self.assert_no_orphan(sb.render(d, c, env=env), f'{name} C={c}')
+
+    def test_no_dependent_item_without_its_main_item_at_any_width(self):
+        """不变量：若干代表性输入 × 一段连续宽度，附属项都不会在主项缺席时出现。输入特意让主项
+        很宽（四位数的费用、长模型名）——回填时主项放不回、附属项放得回的情形才会出现。"""
+        relay = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+        tail = dict(**{'in': '30.1M'}, out='290k', hit='97.4', msgs='517')
+        with Sandbox() as sb:
+            soon = sb.now + 12 * 60 + 30
+            cases = []
+            d = sb.stdin('ia', q5=20, q7=62, cost=1234.56, cache=1200)
+            d['rate_limits']['seven_day']['resets_at'] = soon
+            sb.write_tok('ia', rate='$24/h', comp='2', **tail)
+            cases.append(('订阅 7d + 四位数费用', d, {}, []))
+            d = sb.stdin('ib', q5=55, q7=62, cost=1234.56, model='Claude Opus 5.5 (1M context)')
+            d['rate_limits']['seven_day']['resets_at'] = soon
+            sb.write_tok('ib', rate='$24/h', **tail)
+            cases.append(('订阅 长模型名', d, {}, []))
+            sb.write_tok('ic', rcost='1234.56', rate='$1.8/h', rtoday='23.40', **tail)
+            cases.append(('中转站 今日', sb.stdin('ic'), relay, [('$23.40', '$1234.56')]))
+            sb.write_tok('id', rcost='1234.56', rate='$1.8/h', rtoday='923.40', rlimit='5000.00',
+                         dlv='ok', **tail)
+            cases.append(('中转站 日限额', sb.stdin('id', model='Claude Opus 5.5 (1M context)'), relay, []))
+            for name, d, env, pairs in cases:
+                for c in range(48, 126):
+                    self.assert_no_orphan(sb.render(d, c, env=env), f'{name} C={c}', pairs)
+
+    def test_backfill_orphans_with_configured_drop_of_a_never_dropped_main_item(self):
+        """配置里写 step = drop git / ctx / cache / q5 时，默认永不丢弃的主项也会被丢；它们的附属项
+        （[状态]、↻ compact、419k、+重写 token、↺ 重置倒计时）同样不能在主项缺席时单独回填（12-10）。
+        步骤按「附属项先、主项后、再一个宽项」写（默认序列的次序）：宽项让行放得下，回填时主项放不回、
+        更窄的附属项放得回。宽度范围取自实测：旧代码下这些列数都会留下孤儿。"""
+        plant_git = lambda sb: self.plant_git_status(sb)
+        cases = (
+            # (名字, 配置步骤, 准备, 孤儿的判据)
+            ('q5r', 'drop q5r\ndrop q5', lambda sb: sb.stdin('bq5', q5=60), lambda p: p.startswith('↺')),
+            # out 缩成「!」之后比 5h 窄：缓存自相矛盾（有 out 却没有风险等级）时主项才会被丢
+            ('q5out', 'shrink q5out\ndrop q5out\ndrop q5',
+             lambda sb: (sb.write_tok('bqo', q5lv='ok', q5out='36m'), sb.stdin('bqo', q5=40))[1],
+             lambda p: p.startswith('!')),
+            ('recache', 'drop recache\ndrop cache', lambda sb: sb.stdin('brc', q5=20, cache='cold'),
+             lambda p: p.startswith('+')),
+            ('comp', 'drop comp\ndrop ctx', lambda sb: sb.stdin('bcp', q5=20),
+             lambda p: '↻' in p and 'ctx' not in p),
+            ('ctxin', 'drop ctxin\ndrop ctx', lambda sb: sb.stdin('bci', q5=20),
+             lambda p: re.search(r'\d[kM]\b', p) and 'ctx' not in p),
+            ('gitst', 'drop gitst\ndrop git', lambda sb: (plant_git(sb), sb.stdin('bgs', q5=20))[1],
+             lambda p: '[' in p and 'main' not in p),
+        )
+        for name, steps, prep, orphan in cases:
+            conf = ''.join(f'step = {x}\n' for x in steps.split('\n')) + 'step = drop api\n'
+            with Sandbox(conf_extra=conf) as sb:
+                # 附属项以外的内容改变每一步放得下与否，宽度窗口是按这些输入实测的
+                for sid in ('bcp', 'bci', 'bgs'):
+                    sb.write_tok(sid, rate='$24/h', comp='2', msgs='517')
+                d = prep(sb)
+                if name == 'q5r':
+                    d['rate_limits']['five_hour']['resets_at'] = sb.now + 750      # 「↺12m」比「5h 60%」窄
+                self.assertIn({'q5r': '↺12m', 'q5out': 'out 36m', 'recache': '+419k', 'comp': '↻2', 'ctxin': '419k',
+                               'gitst': '[?1]'}[name], strip(sb.render(d, 400)), f'{name}：前提是宽屏时有附属项')
+                for c in range(60, 92):
+                    o = strip(sb.render(d, c))
+                    bad = [q for q in re.split('[\ue0b4\ue0b6]', o) if orphan(q)]
+                    self.assertEqual(bad, [], f'{name} C={c}：主项被丢，附属项单独回来了｜{o}')
+
+    def plant_git_status(self, sb):
+        """直接改写 git 缓存里的状态字段（渲染只读缓存）。"""
+        gc = next(os.path.join(sb.tmp, f) for f in os.listdir(sb.tmp) if f.startswith('claude-sl-git-'))
+        with open(gc, 'w') as f:
+            f.write(f'{sb.repo}\tmain\t?1\t{sb.now}\n')
+
 
 class ColumnsTrust(unittest.TestCase):
     def test_columns_at_or_below_10_does_not_degrade(self):
@@ -231,9 +366,10 @@ class Robustness(unittest.TestCase):
                                   '{"period":"daily","used_percentage":10,"used_usd":1.25e2,"limit_usd":1e3}}}'))
             self.assertIn('$100.00', out)
             self.assertIn('今日 $125.00/$1000.00', out)
-            sb.write_tok('carry', rcost='99999999999999999.995')
+            # 进位贯穿整数部分的连续 9（一百万美元以上按不可信隐藏，见 test_absurd_api_duration_and_money_are_hidden）
+            sb.write_tok('carry', rcost='99999.995')
             out = strip(sb.render(sb.stdin('carry'), env={'ANTHROPIC_BASE_URL': 'https://relay.example'}))
-            self.assertIn('$100000000000000000.00', out)
+            self.assertIn('$100000.00', out)
 
     def test_invalid_input_stream_does_not_select_a_session(self):
         with Sandbox() as sb:
@@ -668,6 +804,196 @@ class Robustness(unittest.TestCase):
             self.assertNotRegex(r.stdout, r'\x1b\[[0-9;]*;m', '缺键回退后拼出了非法 SGR')
             self.assertEqual(color_of(r.stdout, '95%'), th['T_BAD'], 'T_CRIT 没有回退到 T_BAD')
 
+    @staticmethod
+    def sgr_valid(params):
+        """SGR 参数串是否合法：38 / 48 后面必须跟 2;R;G;B 或 5;N，其余是 0..107 的单个数字（或空）。"""
+        t, i = params.split(';'), 0
+        while i < len(t):
+            if t[i] in ('38', '48'):
+                if t[i + 1:i + 2] == ['2'] and len(t) >= i + 5 and all(x.isdigit() and int(x) < 256 for x in t[i + 2:i + 5]):
+                    i += 5
+                elif t[i + 1:i + 2] == ['5'] and len(t) >= i + 3 and t[i + 2].isdigit() and int(t[i + 2]) < 256:
+                    i += 3
+                else:
+                    return False
+            elif t[i] == '' or (t[i].isdigit() and int(t[i]) <= 107):
+                i += 1
+            else:
+                return False
+        return True
+
+    def test_palette_missing_a_rendered_key_is_not_used(self):
+        """色板首行与 P_CTX 都合法、但缺别的键（写了一半 / 手工改过）：缺的那个颜色会拼出 ESC[22;38;m、
+        ESC[38;m、ESC[48;m 这类非法 SGR。渲染要用到的键缺一个就整份不用（整行无色，等后台重算），
+        --facts 的 palette_usable 同口径（doctor 靠它判断能不能上色）。有同层级回退的键缺了照常上色。"""
+        fallback = {'P_GIT', 'P_MODEL', 'P_Q5', 'P_Q7', 'P_USD', 'P_TAIL', 'T_MODEL', 'T_TER', 'T_CRIT', 'L_Q7'}
+        with Sandbox() as sb:
+            tc = next(os.path.join(sb.tmp, f) for f in os.listdir(sb.tmp)
+                      if f.startswith('claude-sl-theme-') and f.endswith('.cache'))
+            with open(tc) as f:
+                first = f.readline().rstrip('\n')
+            th = sb.theme()
+            keys = [k for k in th if k[:2] in ('P_', 'T_', 'L_')]
+            self.assertLess(fallback, set(keys), '色板的键变了：这条用例的回退名单要跟着改')
+            # 每种角色、每个胶囊都出现：PRI ctx、CRIT 5h、WARN out、BAD 7d / cache、ACC 费用、尾段
+            sb.write_tok('pal', **{'in': '30.1M'}, out='290k', hit='97.4', q5lv='warn', q5out='36m')
+            d = sb.stdin('pal', q5=95, q7=85, cache='cold')
+            # 每个键都要经 sgr() 改写成当前色深的片段：漏改的键会把原始「R;G;B」拼进序列（如 ESC[48;98;114;164m）
+            for extra in ({}, {'COLORTERM': ''}):
+                o = sb.render(d, 400, env=extra)
+                self.assertIn('\x1b[', o)
+                for params in re.findall(r'\x1b\[([0-9;]*)m', o):
+                    self.assertTrue(self.sgr_valid(params), f'非法 SGR ESC[{params}m（{extra}）')
+            for k in keys:
+                with self.subTest(missing=k):
+                    with open(tc, 'w') as f:
+                        f.write(first + '\n' + ''.join(f'{n}={v}\n' for n, v in th.items()
+                                                       if n not in ('THEME', k)))
+                    r = sb.render(d, 400, raw=True)
+                    self.assertEqual((r.returncode, r.stderr), (0, ''))
+                    self.assertNotRegex(r.stdout, r'\x1b\[[0-9;]*;m', f'缺 {k} 时拼出了非法 SGR')
+                    usable = facts(sb)[0]['palette_usable']
+                    if k in fallback:
+                        self.assertIn('38;2;', r.stdout, f'{k} 有同层级回退，缺它不该整行无色')
+                        self.assertEqual(usable, '1')
+                    else:
+                        self.assertNotIn('\x1b', r.stdout, f'缺 {k} 的色板仍被用来上色')
+                        self.assertEqual(usable, '0', f'缺 {k}：--facts 仍说色板可用')
+                    self.assertIn('ctx 42%', strip(r.stdout))
+
+    def test_absurd_reset_times_and_token_counts_are_hidden(self):
+        """离谱数值（12-10 用户裁定）：resets_at 是 1e19 / 1e300 时倒计时显示成
+        「↺115740740719943d15h」「↺1.1574074074074075e+295d15h」——超过一年就隐藏倒计时（与 cache
+        倒计时的一年上限同口径），百分比照常；token 数四舍五入后超出最大单位 B 能写的范围
+        （≥ 1000B）时隐藏该读数，不输出「1e+291B」。"""
+        year = 31536000
+        with Sandbox() as sb:
+            frozen = {'BASH_ENV': frozen_now(sb)}
+            for ra, shown in ((1e19, ''), (1e300, ''), (10 ** 19, ''), (sb.now + year + 1, ''),
+                              (sb.now + year, '↺365d0h'), (sb.now + 3600, '↺1h00m')):
+                d = sb.stdin('abs', q5=60, q7=62)
+                d['rate_limits']['five_hour']['resets_at'] = d['rate_limits']['seven_day']['resets_at'] = ra
+                r = sb.render(d, 400, env=frozen, raw=True)
+                o = strip(r.stdout)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), f'resets_at={ra!r}')
+                if shown:
+                    self.assertIn(f'5h 60% {shown}', o)
+                    self.assertIn(f'7d 62% {shown}', o)
+                else:
+                    self.assertNotIn('↺', o, f'resets_at={ra!r} 显示了离谱的倒计时')
+                    self.assertIn('5h 60%', o, '倒计时隐藏时百分比要照常显示')
+                    self.assertIn('7d 62%', o)
+            for n, want in ((999_949_999_999, '999.9B'), (999_950_000_000, ''), (10 ** 12, ''),
+                            (10 ** 19, ''), (1e300, '')):
+                r = sb.render(sb.stdin(ctx_tok=n, cache='cold'), 400, raw=True)
+                o = strip(r.stdout)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), f'token={n!r}')
+                if want:
+                    self.assertIn(f'ctx 42% {want}', o)
+                    self.assertIn(f'cache cold +{want}', o)
+                else:
+                    self.assertIn('ctx 42%', o, f'token={n!r} 显示了离谱的 token 数')
+                    self.assertIn('cache cold', o, f'token={n!r} 显示了离谱的重写 token 数')
+
+    def test_absurd_api_duration_and_money_are_hidden(self):
+        """离谱数值（12-10 主会话延伸裁定）：api 时长超过一年不显示（1e300 毫秒曾打出「api 1.157e+292d15h」）；
+        金额一百万美元以上视为不可信、隐藏该项（1e300 曾打出 301 位数字），其余项照常显示
+        （$/h 是助手算好的另一项，不随费用隐藏），限额写法的金额不可信时退回百分比，不拼出「今日 /$5.00」。"""
+        relay = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+        year_ms = 31536000 * 1000
+        with Sandbox() as sb:
+            for ms, shown in ((year_ms, 'api 365d0h'), (year_ms + 1000, ''), (10 ** 19, ''), (1e300, '')):
+                r = sb.render(sb.stdin(api_ms=ms), 400, raw=True)
+                o = strip(r.stdout)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), f'api_ms={ms!r}')
+                self.assertIn('ctx 42%', o)
+                if shown:
+                    self.assertIn(shown, o)
+                else:
+                    self.assertNotIn('api', o, f'api_ms={ms!r} 显示了离谱的 api 时长')
+                    self.assertIn('$17.54', o, 'api 隐藏不能带走别的项')
+
+            def only_sane(o, what):
+                self.assertNotRegex(o, r'\d{8,}|e\+', f'{what}：输出里有离谱的数字｜{o}')
+
+            sb.write_tok('mo1', rate='$24/h')
+            for cost, shown in ((999999.994, '$999999.99'), (999999.996, ''), (10 ** 6, ''), (1e300, '')):
+                for cols in (400, 80):
+                    r = sb.render(sb.stdin('mo1', cost=cost), cols, raw=True)
+                    o = strip(r.stdout)
+                    self.assertEqual((r.returncode, r.stderr), (0, ''), f'cost={cost!r}')
+                    only_sane(o, f'cost={cost!r}')
+                    self.assertIn('ctx 42%', o)
+                    if shown:
+                        self.assertIn(f'{shown} $24/h', o)
+                    else:
+                        self.assertNotIn('$', o.replace('$24/h', ''), f'cost={cost!r}：费用没有隐藏｜{o}')
+                        self.assertIn('$24/h', o, '费用隐藏不能带走别的项')
+                        if cols == 400:
+                            self.assertIn('api 52m', o, '费用隐藏不能带走别的项')
+                # 中转站里没有缓存的费用时回落到 stdin 的费用、写法带「*」：金额隐藏时不能剩下孤零零的「*」
+                o = strip(sb.render(sb.stdin('mo9', cost=cost), 400, env=relay))
+                self.assertEqual('*' in o, bool(shown), f'cost={cost!r}｜{o}')
+            # 中转站：会话费用 / 今日 / 日限额各自不可信时隐藏该项，其余照常
+            for rc, rt, rl, want, gone in (
+                    ('1e300', '23.40', '5000', ('$23.40/$5000.00', '$1.8/h'), '$1e'),   # 费用没了，其余照常
+                    ('5', '1e300', '5000', ('$5.00 $1.8/h',), '/$'),
+                    ('5', '23.40', '1e300', ('$5.00 $1.8/h', '$23.40'), '/$'),     # 限额不可信：退回只显示今日
+                    ('999999.99', '23.40', '5000', ('$999999.99 $1.8/h', '$23.40/$5000.00'), None)):
+                sb.write_tok('mo2', rcost=rc, rtoday=rt, rlimit=rl, rate='$1.8/h')
+                o = strip(sb.render(sb.stdin('mo2'), 400, env=relay))
+                only_sane(o, f'relay {rc} {rt} {rl}')
+                for w in want:
+                    self.assertIn(w, o, f'relay {rc} {rt} {rl}')
+                if gone:
+                    self.assertNotIn(gone, o, f'relay {rc} {rt} {rl}')
+            # 网关花费限额：已用 / 限额任一不可信，退回百分比
+            for used, limit, want in ((5, 5000, '本周 $5.00/$5000.00'), (1e300, 5000, '本周 40%'),
+                                      (5, 1e300, '本周 40%'), (10 ** 6, 5000, '本周 40%')):
+                sp = {'used_percentage': 40, 'used_usd': used, 'limit_usd': limit, 'period': 'weekly'}
+                o = strip(sb.render(sb.stdin('mo3', spend=sp), 400, env=relay))
+                only_sane(o, f'spend {used} {limit}')
+                self.assertIn(want, o)
+
+    def plant_branch(self, sb, branch):
+        """直接改写 git 缓存里的分支名（渲染只读缓存）：不必为每个名字跑一遍 git 与后台刷新。"""
+        gc = next(os.path.join(sb.tmp, f) for f in os.listdir(sb.tmp) if f.startswith('claude-sl-git-'))
+        with open(gc, 'w') as f:
+            f.write(f'{sb.repo}\t{branch}\t-\t{sb.now}\n')
+
+    def test_c_locale_truncation_keeps_whole_utf8_characters(self):
+        """LC_ALL=C 下 ${branch:0:20}、${m1:0:1} 按字节截，会切在多字节字符中间，输出里出现非法
+        UTF-8（12-10 用户裁定）：截断后去掉末尾不完整的序列，模型首字取完整的第一个字符。
+        UTF-8 locale 下截断本来就落在字符边界，结果不变。"""
+        def render(sb, d, loc):
+            r = subprocess.run(['bash', SCRIPT], input=json.dumps(d).encode(), capture_output=True,
+                               env=dict(sb.env, COLUMNS='50', LC_ALL=loc, LANG=loc), timeout=60)
+            self.assertEqual((r.returncode, r.stderr), (0, b''))
+            try:
+                return strip(r.stdout.decode('utf-8'))
+            except UnicodeDecodeError as e:
+                self.fail(f'LC_ALL={loc}：输出不是合法 UTF-8（{e}）：{r.stdout!r}')
+
+        with Sandbox() as sb:
+            self.plant_branch(sb, '功能分支测试用的很长的名字啊啊啊啊')
+            d = sb.stdin(model='智谱 GLM-5')
+            o = render(sb, d, 'C')
+            self.assertIn(' 功能分支测试…', o, '前 20 字节 = 6 个整字 + 半个字，半个要去掉')
+            self.assertIn('智GLM-5', o, '模型首字要是完整的一个字符')
+            u = render(sb, d, LOCALE)
+            self.assertIn(' 功能分支测试用的很长…', u, 'UTF-8 locale 的截断结果变了')
+            self.assertIn('智GLM-5', u)
+            # 截断点落在二 / 三 / 四字节字符的每一个中间位置；首字是二 / 四字节字符
+            for pad, ch in ((19, 'é'), (19, '中'), (18, '中'), (19, '😀'), (18, '😀'), (17, '😀')):
+                with self.subTest(pad=pad, ch=ch):
+                    self.plant_branch(sb, 'a' * pad + ch * 10)
+                    self.assertIn(' ' + 'a' * pad + '…', render(sb, sb.stdin(), 'C'))
+            self.plant_branch(sb, 'a' * 16 + '😀' * 10)
+            self.assertIn(' ' + 'a' * 16 + '😀…', render(sb, sb.stdin(), 'C'), '完整的字符不该被去掉')
+            for first in ('é', '😀'):
+                with self.subTest(first=first):
+                    self.assertIn(f'{first}GLM-5', render(sb, sb.stdin(model=f'{first}x GLM-5'), 'C'))
+
     def test_empty_home_does_not_turn_absolute_paths_into_home_paths(self):
         """HOME 为空时 "$HOME"/* 就是 /*：/usr/lib 会被显示成 ~/usr/lib。"""
         with Sandbox() as sb:
@@ -936,6 +1262,39 @@ class Semantics(unittest.TestCase):
             d['prompt_cache']['warm'] = False
             self.assertNotIn('cold', strip(sb.render(d)))
             self.assertIn('cache cold', strip(sb.render(sb.stdin(cache='cold'))))
+
+    def test_cache_is_not_cold_unless_caching_was_observed(self):
+        """caching_observed 不是 true（没观察到缓存、字段缺失或类型不对）时 expires_at 没有意义：
+        已过期也不判 cold——否则从没用过缓存的会话一上来就是一个红色告警。"""
+        with Sandbox() as sb:
+            for observed in (False, None, 'true', 1):
+                d = sb.stdin(cache='cold')
+                if observed is None:
+                    del d['prompt_cache']['caching_observed']
+                else:
+                    d['prompt_cache']['caching_observed'] = observed
+                self.assertNotIn('cache', strip(sb.render(d)), f'caching_observed={observed!r} 仍判了 cold')
+
+    def test_spend_limit_of_zero_dollars_falls_back_to_percentage(self):
+        """网关给的 limit_usd ≤ 0 不是限额：退回百分比写法，不显示「$5.00/$0.00」。"""
+        with Sandbox() as sb:
+            for limit in (0, -50):
+                d = sb.stdin(spend={'used_percentage': 40, 'used_usd': 5, 'limit_usd': limit, 'period': 'daily'})
+                o = strip(sb.render(d, env={'ANTHROPIC_BASE_URL': 'https://gw.example'}))
+                self.assertIn('今日 40%', o, f'limit_usd={limit}')
+                self.assertNotIn('/$', o, f'limit_usd={limit} 被当成了限额')
+
+    def test_risky_five_hour_survives_a_configured_drop_step(self):
+        """默认序列不丢 5h，配置里写了 step = drop q5 才看得出：风险态（会提前用完 / 已用 ≥ BAD_AT）
+        时这一步失效，百分比随 out 一起留下；不在风险态时照配置丢掉。"""
+        with Sandbox(conf_extra='step = drop q5') as sb:
+            sb.write_tok('nd5', q5lv='warn', q5out='36m')
+            o = strip(sb.render(sb.stdin('nd5', q5=40), 30))
+            self.assertIn('5h 40%', o, '风险态的 5h 被配置的 drop 步骤丢掉了，只剩 out')
+            self.assertIn('out 36m', o)
+            self.assertIn('5h 85%', strip(sb.render(sb.stdin('nd5b', q5=85), 30)))
+            self.assertNotIn('5h', strip(sb.render(sb.stdin('nd5c', q5=40), 30)),
+                             '不在风险态时 drop q5 本应生效（对照失效）')
 
     def test_message_count_item(self):
         with Sandbox() as sb:
@@ -1207,14 +1566,75 @@ class Semantics(unittest.TestCase):
             self.assertIn('$0.00', strip(sb.render(d, cols=240)))
 
 
+class SyncPathProcesses(unittest.TestCase):
+    """约束 17：同步路径只允许 jq 一个外部进程，其余全用内建——多一次 fork（$(date)、$(pwd)、管道）
+    每帧都要多付几毫秒。
+
+    数法：BASH_ENV 给被测 bash 挂一个 CHLD trap，每回收一个子进程记一笔——命令替换、外部命令、
+    管道都算，写成绝对路径的 /bin/date 也算（只在 PATH 里放垫片拦不到它）。PATH 最前面另垫一个
+    记账的 jq，确认那唯一的子进程就是 jq。"""
+
+    def counting_env(self, sb):
+        self.children = os.path.join(sb.dir, 'children')
+        self.jq_calls = os.path.join(sb.dir, 'jq-calls')
+        hook = os.path.join(sb.dir, 'count-children.sh')
+        with open(hook, 'w') as f:
+            # 只在真正渲染的 bash（≥ 4.2）里记：3.2 的版本守卫换壳前自己要起子进程探测版本
+            f.write('[ "$((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))" -ge 402 ] &&\n'
+                    f"  trap 'printf x >> \"{self.children}\"' CHLD\n")
+        b = os.path.join(sb.dir, 'jqbin')
+        os.makedirs(b)
+        with open(os.path.join(b, 'jq'), 'w') as f:
+            f.write(f'#!/bin/sh\necho x >> "{self.jq_calls}"\nexec "{shutil.which("jq")}" "$@"\n')
+        os.chmod(os.path.join(b, 'jq'), 0o755)
+        return {'BASH_ENV': hook, 'PATH': b + os.pathsep + sb.env['PATH']}
+
+    def counted(self):
+        n = []
+        for p in (self.children, self.jq_calls):
+            n.append(os.path.getsize(p) if os.path.exists(p) else 0)
+            if os.path.exists(p):
+                os.remove(p)
+        return n[0], n[1] // 2          # 垫片每次写 "x\n"
+
+    def test_sync_render_forks_only_jq(self):
+        with Sandbox() as sb:
+            env = self.counting_env(sb)
+            probe = os.path.join(sb.dir, 'probe.sh')
+            with open(probe, 'w') as f:
+                f.write('a=$(:)\n/usr/bin/env true\nb=$(jq -n 1)\n')
+            subprocess.run(['bash', probe], env=dict(sb.env, **env), capture_output=True, timeout=60)
+            if self.counted() != (3, 1):
+                self.skipTest('这个 bash 的 CHLD trap 数不出子进程')
+            relay = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+            for name, d, tok, extra, status in scenarios(sb):
+                sb.write_tok(d['session_id'], **tok)
+                sb.set_status(status)
+                sb.refresh(d['cwd'])        # 约束 17 的唯一例外是目录还没有 git 缓存：先让后台写好
+                for c in (220, 80, 40):
+                    r = sb.render(d, c, env=dict(extra, **env), raw=True)
+                    self.assertEqual((r.returncode, r.stderr), (0, ''))
+                    self.assertIn('ctx', strip(r.stdout))
+                    self.assertEqual(self.counted(), (1, 1),
+                                     f'{name} C={c}：（子进程数, jq 次数）应当是 (1, 1)')
+            # 长分支名截断、无色、256 色、中转站空缓存这几条分支也不许 fork
+            subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/功能/超长中文分支名称测试显示宽度截断'],
+                           cwd=sb.repo, check=True, timeout=60, env=sb.env)
+            sb.refresh(sb.repo)
+            for extra in ({}, {'COLORTERM': ''}, {'COLORTERM': '', 'TERM': 'dumb'}, {'LC_ALL': 'C'}, relay):
+                r = sb.render(sb.stdin('none', q5=60, q7=82, cache=360), 60, env=dict(extra, **env), raw=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''))
+                self.assertEqual(self.counted(), (1, 1), f'{extra}：（子进程数, jq 次数）应当是 (1, 1)')
+
+
 class OldBash(unittest.TestCase):
     """bash < 4.2（macOS 自带 3.2）走开头的版本守卫：换用新版 bash 重跑，找不到才出最简行。"""
 
     def setUp(self):
         v = subprocess.run(['/bin/bash', '-c', 'echo ${BASH_VERSINFO[0]}'], capture_output=True,
-                           text=True, timeout=60).stdout.strip()
+                           text=True, timeout=60).stdout.strip() if os.path.exists('/bin/bash') else ''
         if v != '3':
-            self.skipTest(f'/bin/bash 不是 3.x（{v or "不存在"}）')
+            need_system_bash(self, f'/bin/bash 不是 3.x（{v or "不存在"}）')
 
     def test_reexecs_into_newer_bash(self):
         with Sandbox() as sb:
@@ -1223,7 +1643,7 @@ class OldBash(unittest.TestCase):
             r = subprocess.run(['/bin/bash', SCRIPT], input=json.dumps(d), capture_output=True, text=True,
                                env=dict(sb.env, COLUMNS='220'), timeout=60)
         if not any(os.access(b, os.X_OK) for b in ('/opt/homebrew/bin/bash', '/usr/local/bin/bash')):
-            self.skipTest('守卫的候选位置没有新版 bash')
+            need_system_bash(self, '守卫的候选位置没有新版 bash')
         self.assertEqual(r.stdout, new, '3.2 换壳后的渲染与直接用新版 bash 不同')
 
     def test_minimal_line_when_no_newer_bash(self):
@@ -1367,9 +1787,10 @@ class Facts(unittest.TestCase):
 
     def test_runs_on_system_bash_3_2(self):
         """诊断要在只有 bash 3.2 的机器上也能回答问题，所以自述模式不走版本守卫。"""
-        v = subprocess.run(['/bin/bash', '-c', 'echo ${BASH_VERSINFO[0]}'], capture_output=True, text=True, timeout=60).stdout.strip()
+        v = subprocess.run(['/bin/bash', '-c', 'echo ${BASH_VERSINFO[0]}'], capture_output=True, text=True,
+                           timeout=60).stdout.strip() if os.path.exists('/bin/bash') else ''
         if v != '3':
-            self.skipTest(f'/bin/bash 不是 3.x（{v or "不存在"}）')
+            need_system_bash(self, f'/bin/bash 不是 3.x（{v or "不存在"}）')
         with Sandbox() as sb:
             old, r = facts(sb, bash='/bin/bash')
             self.assertEqual(r.stderr, '')

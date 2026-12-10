@@ -11,12 +11,33 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 from _util import SCRIPT, TOKENS, Sandbox, color_of, run_facts, strip, tok_line
 from _util import THEME as theme
+
+
+_PALETTE = []
+
+
+def palette(*lines, first='THEME=dracula/12/tint/v5'):
+    """一份完整的色板（真实助手按 dracula / tint 算出的全部颜色键）后接要测的那几行；后写的同名键
+    覆盖前面的。缺键的色板整份不可用（12-10），只写两三个键的色板到不了被测的那段代码。
+    不带 W_* / X_*：字重与 256 色备用色号由用例自己给，才看得出「没有时的回落」。"""
+    if not _PALETTE:
+        d = tempfile.mkdtemp(prefix='ccpills-palette-')
+        try:
+            out = os.path.join(d, 'p')
+            subprocess.run([sys.executable, theme.__file__, 'dracula', out, '12', 'tint', '5'],
+                           check=True, timeout=60)
+            with open(out) as f:
+                _PALETTE.extend(l for l in f.read().splitlines() if l[:2] in ('P_', 'T_', 'L_'))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+    return '\n'.join([first] + _PALETTE + list(lines)) + '\n'
 
 
 class CacheBase(unittest.TestCase):
@@ -90,6 +111,16 @@ class DefaultDir(CacheBase):
         st = os.stat(p)
         self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
         self.assertEqual(st.st_uid, os.getuid())
+
+    def test_explicit_cache_dir_is_not_created(self):
+        """显式 CLAUDE_SL_TMP 的生命周期归调用方：目录不存在时渲染与后台刷新都不代为创建
+        （doctor 据此报 FAIL 并给出 mkdir 命令；代建会把写错的路径悄悄变成一个新缓存根）。"""
+        slt = os.path.join(self.d, 'missing-slt')
+        r = self.refresh(dict(self.env, CLAUDE_SL_TMP=slt))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b'', b''))
+        self.assertFalse(os.path.exists(slt), '后台刷新代建了显式 CLAUDE_SL_TMP')
+        self.assertIn('ctx 42%', self.render(env={'CLAUDE_SL_TMP': slt}))
+        self.assertFalse(os.path.exists(slt), '渲染代建了显式 CLAUDE_SL_TMP')
 
     def test_new_private_dir_is_0700_under_permissive_umask(self):
         """权限不能指望调用方的 umask：umask 000 时 mkdir 默认给 0777，同机其他用户就能读。"""
@@ -208,6 +239,24 @@ class ContentSafety(CacheBase):
         for good in ('↑30M', '↓290k', '$4.9/h', 'hit 97.4%', '5h 40%'):
             self.assertIn(good, out, '形状正确的值不应受牵连')
 
+    def test_token_cache_values_have_a_length_cap(self):
+        """缓存里的值另有长度上限 64（12-10 用户裁定）：生产者写得出的最长值约 31 个字符
+        （窗口标识「1.7976931348623157e+308,monthly」），超长的只能是坏数据，按没有处理——
+        否则一个字符集合法的超长值会原样上屏。恰好 64 个字符的照收。"""
+        with Sandbox() as sb:
+            for n, shown in ((64, True), (65, False)):
+                sb.write_tok('len', **{'in': '9' * n, 'out': '290k', 'hit': '97.4'})
+                out = strip(sb.render(sb.stdin('len'), cols=400))
+                self.assertEqual('↑' + '9' * n in out, shown, f'{n} 个字符的值：{out}')
+                self.assertIn('hit 97.4%', out, '一个值超长，别的项不应受牵连')
+            # 窗口标识走另一条字符集分支，同样受限：超长的标识按没有处理，预测按旧缓存（无标识）显示
+            d = sb.stdin('lenw', q5=60)
+            reset = str(d['rate_limits']['five_hour']['resets_at'])
+            for value, shown in (('1' * 64, False), ('1' * 65, True), (reset, True)):
+                sb.write_tok('lenw', q5lv='warn', q5out='36m', q5reset=value)
+                out = strip(sb.render(d, cols=400))
+                self.assertEqual('out 36m' in out, shown, f'q5reset 长 {len(value)}：{out}')
+
     def test_comp_must_be_a_short_decimal(self):
         """comp 要进 [ -gt ]：非数字 / 超过 9 位会让 [ ] 报「需要整数」写 stderr；前导零按十进制规范化。"""
         with Sandbox() as sb:
@@ -274,8 +323,7 @@ class ContentSafety(CacheBase):
         slt = os.path.join(self.d, 'slt')
         os.makedirs(slt)
         with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-            f.write('THEME=dracula/12/tint/v5\nP_CTX=40;40;40\n'
-                    'L_CTX=18446744073709551616;000000000000000000008;31\n')
+            f.write(palette('L_CTX=18446744073709551616;000000000000000000008;31'))
         out = self.render('rgb', {'CLAUDE_SL_TMP': slt})
         self.assertIn('38;2;255;8;31mctx', out)
 
@@ -285,13 +333,12 @@ class ContentSafety(CacheBase):
         slt = os.path.join(self.d, 'slt')
         os.makedirs(slt, mode=0o700)
         with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-            f.write('THEME=dracula/12/tint/v5\n'
-                    'P_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\n'
-                    'W_ACC=1m\x1b]0;PWNED\x07\x1b[1\n')
+            f.write(palette('W_ACC=1m\x1b]0;PWNED\x07\x1b[1'))
         out = self.render('thw', {'CLAUDE_SL_TMP': slt})
         self.assertNotIn('PWNED', out, '色板缓存里的 W_* 非数值被拼进了 SGR')
         self.assertNotIn('\x1b]', out, 'W_* 里的 OSC 序列进入了状态栏')
         self.assertIn('42%', strip(out), '合法内容不应被整段丢弃')
+        self.assertRegex(out, r'\x1b\[1;38;2;[0-9;]+m\$17\.54', '费用没有回落到默认字重 1')
 
     def test_theme_cache_x_override_validated_as_16_to_255(self):
         """X_<键> 是 256 色备用色号，会原样进 "38;5;<n>"：只接受纯十进制 16–255。
@@ -300,12 +347,9 @@ class ContentSafety(CacheBase):
         slt = os.path.join(self.d, 'slt')
         os.makedirs(slt, mode=0o700)
         cache = os.path.join(slt, 'claude-sl-theme-term-other.cache')
-        body = ('THEME=dracula/12/tint/v5\n'
-                'P_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\nL_CTX=200;200;100\n')
-
         def run(value):
             with open(cache, 'w') as f:
-                f.write(body + f'X_L_CTX={value}\n')
+                f.write(palette('L_CTX=200;200;100', f'X_L_CTX={value}'))
             return self.render('thx', {'CLAUDE_SL_TMP': slt, 'COLORTERM': ''}, raw=True)
 
         # 16 与 255 是合法边界（检查改成 -ge 17 / -le 254 时要失败）
@@ -329,9 +373,7 @@ class ContentSafety(CacheBase):
         slt = os.path.join(self.d, 'slt')
         os.makedirs(slt, mode=0o700)
         with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-            f.write('THEME=dracula/12/tint/v5\n'
-                    'P_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\nT_MODEL=120;30;40\n'
-                    'X_T_NEU=123\n')
+            f.write(palette('T_MODEL=120;30;40', 'X_T_NEU=123'))
         r = self.render('thx', {'CLAUDE_SL_TMP': slt, 'COLORTERM': ''}, raw=True)
         self.assertEqual((r.returncode, r.stderr), (0, ''))
         self.assertNotIn('38;5;123mOpus', r.stdout,
@@ -357,11 +399,10 @@ class ContentSafety(CacheBase):
         无色，等后台按首行不符重算）；相符时才有 24 位色。"""
         slt = os.path.join(self.d, 'slt')
         os.makedirs(slt, mode=0o700)
-        body = 'P_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\n'
         color = re.compile(r'\x1b\[[0-9;]*[34]8;2;')
         for theme, colored in (('nord', False), ('dracula', True)):
             with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-                f.write(f'THEME={theme}/12/tint/v5\n{body}')
+                f.write(palette(first=f'THEME={theme}/12/tint/v5'))
             out = self.render('thm', {'CLAUDE_SL_TMP': slt})
             self.assertIn('42%', strip(out))
             self.assertEqual(bool(color.search(out)), colored,
@@ -1492,6 +1533,101 @@ class RefreshState(unittest.TestCase):
             f.write(row + '\n')
         env, marker = self.fake_python(f'exec "{sys.executable}" "$@"')
         return tp, env, marker
+
+    def test_token_helper_output_must_end_with_tp_line(self):
+        """token 助手总是最后打印 tp=…：输出不以 tp= 行结尾就是半截（非 UTF-8 locale 下打印
+        「用尽」抛异常时出现过），拿它覆盖会把完整的旧缓存换成缺项的——旧缓存、.ts、跳过标记都不动。"""
+        tp, _, _ = self._gap_fixture()
+        files = {name: os.path.join(self.sb.tmp, name) for name in
+                 ('claude-sl-tok-half.cache', 'claude-sl-tok-half.cache.ts', 'claude-sl-skip-half')}
+        old = {'claude-sl-tok-half.cache': tok_line(**{'in': '111'}, q5out='用尽') + 'tp=/old\n',
+               'claude-sl-tok-half.cache.ts': f'{self.now - 100}\n',
+               'claude-sl-skip-half': f'oldsig\t{self.now - 100}\n'}
+
+        def run(body):
+            for name, text in old.items():
+                with open(files[name], 'w') as f:
+                    f.write(text)
+            env, marker = self.fake_python(
+                f'case "$1" in *statusline-tokens.py) printf \'{body}\' ;; *) exit 1 ;; esac')
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'half', 'sub', '1.5'],
+                           env=env, capture_output=True, timeout=60)
+            self.assertGreaterEqual(self.calls(marker), 1, '假 token 助手没被调用，用例没测到目标')
+            got = {}
+            for name in files:
+                with open(files[name]) as f:
+                    got[name] = f.read()
+            return got
+
+        head = tok_line(**{'in': '999'}).replace('\n', '\\n')
+        for body in (head, head + 'q5out=', head + 'xtp=/x\\n', 'tp=/x\\n' + head):
+            with self.subTest(body=body):
+                self.assertEqual(run(body), old, '缺 tp= 末行的半截输出覆盖了旧缓存')
+        got = run(head + 'tp=/new\\n')
+        self.assertEqual(got['claude-sl-tok-half.cache'], tok_line(**{'in': '999'}) + 'tp=/new\n',
+                         '完整输出（以 tp= 行结尾）没有写进缓存')
+        self.assertNotEqual(got['claude-sl-tok-half.cache.ts'], old['claude-sl-tok-half.cache.ts'])
+        self.assertNotEqual(got['claude-sl-skip-half'], old['claude-sl-skip-half'])
+        # tp= 的值为空也是完整输出（主路径含换行时助手就这么写）
+        self.assertIn('tp=\n', run(head + 'tp=\\n')['claude-sl-tok-half.cache'])
+
+    def test_every_git_call_passes_no_optional_locks(self):
+        """约束 1：所有 git 调用带 --no-optional-locks——status 默认会顺手刷新 index 并为此抢 index.lock，
+        每两秒一次的后台刷新会和用户自己的 git 命令撞锁。垫一个记参数的 git，逐条核对。"""
+        b = os.path.join(self.sb.dir, 'loggit')
+        os.makedirs(b)
+        log = os.path.join(self.sb.dir, 'git-args')
+        with open(os.path.join(b, 'git'), 'w') as f:
+            f.write(f'#!/bin/sh\nprintf \'%s\\n\' "$*" >> "{log}"\nexec {shutil.which("git")} "$@"\n')
+        os.chmod(os.path.join(b, 'git'), 0o755)
+        env = dict(self.sb.env, PATH=b + os.pathsep + self.sb.env['PATH'])
+        self.plant_git_cache('stale', age=60)
+        self.sb.refresh(self.sb.repo, env=env)                 # 后台：rev-parse / symbolic-ref / status
+        fresh = os.path.join(self.sb.dir, 'fresh')
+        os.makedirs(fresh)
+        self.sb.render(self.sb.stdin(cwd=fresh), env={'PATH': env['PATH']})   # 同步回退：没有 git 缓存的目录
+        with open(log) as f:
+            calls = f.read().splitlines()
+        self.assertTrue(any(' status ' in c for c in calls), f'没跑到 git status，用例没测到目标：{calls}')
+        self.assertGreaterEqual(len(calls), 4)
+        for c in calls:
+            self.assertIn('--no-optional-locks', c.split(), f'git 调用没带 --no-optional-locks：{c}')
+
+    def test_fresh_palette_missing_a_key_is_recomputed(self):
+        """首行相符、P_CTX 也在，但缺别的键的色板（写了一半 / 手工改过）渲染不会用：后台也要当它
+        不可用、当轮重算，不能等 THEME_TTL 过期——期间整行无色。"""
+        facts, _ = run_facts(SCRIPT, self.sb.env)
+        tc = facts['theme_cache']
+        with open(tc) as f:
+            lines = f.read().splitlines()
+        self.assertTrue(any(l.startswith('T_SEC=') for l in lines))
+        with open(tc, 'w') as f:
+            f.write('\n'.join(l for l in lines if not l.startswith('T_SEC=')) + '\n')
+        self.assertEqual(run_facts(SCRIPT, self.sb.env)[0]['palette_usable'], '0')
+        env, marker = self.fake_python('exit 0')     # 助手退出成功，文件仍然缺键
+        self.sb.refresh(self.sb.repo, env=env)
+        self.assertEqual(self.calls(marker), 1, '缺键的色板被当成可用，没有重算')
+        self.assertTrue(os.path.isfile(tc + '.fail'), '重算后色板仍缺键，却没有记失败退避')
+        os.unlink(tc + '.fail')
+        self.sb.refresh(self.sb.repo)
+        self.assertEqual(run_facts(SCRIPT, self.sb.env)[0]['palette_usable'], '1')
+
+    def test_palette_keys_do_not_carry_over_between_reads(self):
+        """后台一轮会读两次色板（助手运行前后各判一次「可用吗」）：第一次读到的键不能算进第二次。
+        第一份缺 T_DIM、第二份（助手写出的）缺 T_SEC——两份各自都不可用，混在一起却凑齐了。"""
+        facts, _ = run_facts(SCRIPT, self.sb.env)
+        tc = facts['theme_cache']
+        with open(tc) as f:
+            lines = f.read().splitlines()
+        first = os.path.join(self.sb.dir, 'palette-second')
+        with open(first, 'w') as f:
+            f.write('\n'.join(l for l in lines if not l.startswith('T_SEC=')) + '\n')
+        with open(tc, 'w') as f:
+            f.write('\n'.join(l for l in lines if not l.startswith('T_DIM=')) + '\n')
+        env, marker = self.fake_python(f'cp "{first}" "$3"')
+        self.sb.refresh(self.sb.repo, env=env)
+        self.assertEqual(self.calls(marker), 1, '缺键的色板被当成可用，没有重算')
+        self.assertTrue(os.path.isfile(tc + '.fail'), '助手写出的色板缺键，却被第一次读到的键补齐、判成可用')
 
     def test_future_skip_timestamp_does_not_freeze_helper(self):
         """跳过标记的时间戳落在未来（时钟回拨）：按 0 处理，否则输入没变时 token 助手
