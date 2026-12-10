@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import unittest
 
+from _util import need_system_bash
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALL = os.path.join(REPO, 'install.sh')
 VERSION_LIB = os.path.join(REPO, 'tools', 'lib', 'version.sh')
@@ -24,7 +26,11 @@ class Install(unittest.TestCase):
         os.makedirs(self.dest)
         os.makedirs(self.cfg)
         self.env = dict(os.environ, HOME=self.d, CLAUDE_CONFIG_DIR=self.dest,
-                        XDG_CONFIG_HOME=self.cfg)
+                        XDG_CONFIG_HOME=self.cfg, TMPDIR=os.path.join(self.d, 'T'))
+        os.makedirs(self.env['TMPDIR'])
+        # 继承来的缓存根 / 面板状态目录会让跑 --doctor 的用例读到真实数据（12-10）
+        for k in ('CLAUDE_SL_TMP', 'CLAUDE_SUBAGENT_SL_STATE'):
+            self.env.pop(k, None)
 
     def tearDown(self):
         shutil.rmtree(self.d, ignore_errors=True)
@@ -164,8 +170,8 @@ class Install(unittest.TestCase):
         self.assertEqual(self.points_to('bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"',
                                         home_dest, env=env), 0)
 
-    def points_to(self, cmd, dest, env=None):
-        r = subprocess.run(['bash', '-c', '. "$1"; points_to "$2" statusline-command.sh "$3"; echo $?',
+    def points_to(self, cmd, dest, env=None, shell='bash'):
+        r = subprocess.run([shell, '-c', '. "$1"; points_to "$2" statusline-command.sh "$3"; echo $?',
                             '_', os.path.join(REPO, 'tools', 'lib', 'points_to.sh'), cmd, dest],
                            capture_output=True, text=True, env=env or self.env, timeout=30)
         return int(r.stdout)
@@ -308,12 +314,241 @@ class Install(unittest.TestCase):
         self.assertEqual(self.points_to(f"bash -c --norc '{inner}'", home_dest, env=env), 2)
         self.assertEqual(self.points_to(f"bash -c -o pipefail '{inner}'", home_dest, env=env), 2)
 
+    def run_real(self, cmd, env):
+        """用真实的 sh -c 跑一遍命令：已安装的脚本换成只打印 RAN 的假脚本，返回是否真的跑到了它。
+        points_to 认不认一种写法，以 shell 实际执不执行为准（12-10 用户裁定逐种用它实跑确认）。"""
+        fake = os.path.join(self.d, '.claude', 'statusline-command.sh')
+        with open(fake, 'w') as f:
+            f.write('#!/bin/sh\necho RAN\n')
+        os.chmod(fake, 0o755)
+        with open(os.path.join(self.d, 'rc.sh'), 'w') as f:
+            f.write('echo RCFILE\n')
+        r = subprocess.run(['/bin/sh', '-c', cmd], capture_output=True, text=True, env=env,
+                           cwd=self.d, timeout=20)
+        return r.stdout.split() == ['RAN']
+
+    def forms_12_10(self):
+        """12-10 裁定的写法清单：(home_dest, env, yes, no_real, no_guess)。"""
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        sc = '$HOME/.claude/statusline-command.sh'
+        tl = '~/.claude/statusline-command.sh'
+        rc = os.path.join(self.d, 'rc.sh')
+        yes = (f"bash -eo pipefail -c '{sc}'",
+               f"bash -euo pipefail -c '{sc}'",
+               f"bash -co pipefail '{sc}'",
+               f"bash -c -- '{sc}'",
+               f'bash -c "{sc}"',
+               'bash -c "~/.claude/statusline-command.sh"',
+               f"bash --rcfile {rc} -c '{sc}'",
+               f"bash --init-file {rc} -c '{sc}'",
+               f'bash --rcfile {rc} -c "{sc}"',
+               # 双引号配 ~：旧实现（只认单引号）一律判成路径不明，只有新路径才会走到这里
+               f'bash --rcfile {rc} -c "{tl}"',
+               f'bash --init-file {rc} -c "{tl}"',
+               f'bash -eo pipefail -c "{tl}"',
+               f'bash -euo pipefail -c "{tl}"',
+               f'bash -co pipefail "{tl}"',
+               f'bash -c -- "{tl}"')
+        # 相近但不该算为「明确指向」的写法，shell 实跑也确实执行不到安装副本
+        no_real = (f"bash -e --rcfile {rc} -c '{sc}'",    # 长选项必须在短选项前：bash 报 invalid option
+                   f"bash --rcfile={rc} -c '{sc}'",       # bash 不认 --rcfile=文件
+                   f"bash -- -c '{sc}'",                  # -- 之后是脚本路径，-c 只是个文件名
+                   'bash -c "\\"~/.claude/statusline-command.sh\\""',   # 内层双引号里 ~ 不展开
+                   'bash -c "~/other/statusline-command.sh"')
+        # 不明确，保守按「路径不明」报（含反斜杠 / 反引号的双引号参数不猜；zsh 的 --rcfile 不认；
+        # 不是 shell 的程序；-c 的下一个词是命令串本身）
+        no_guess = (f"zsh --rcfile {rc} -c '{sc}'",
+                    f"bash -c -o pipefail '{sc}'",
+                    'bash -c "`~/.claude/statusline-command.sh`"',
+                    f"echo -c '{sc}'",
+                    f"echo -c '~/.claude/statusline-command.sh'",
+                    # 双引号参数里含反斜杠 / 反引号 / $(：外层 shell 怎么展开说不准，不猜（实跑其实会执行）
+                    'bash -c "~/.claude/statusline-command.sh; echo \\$HOME"',
+                    'bash -c "~/.claude/statusline-command.sh; echo `true`"',
+                    'bash -c "~/.claude/statusline-command.sh; echo $(true)"')
+        return home_dest, env, yes, no_real, no_guess
+
+    def test_points_to_dash_c_12_10_forms(self):
+        """12-10 用户裁定（改写 12-01「-c 只认单引号」）：下列写法 shell 实际会执行到安装副本，
+        points_to 必须认；每一条在「相近但不该算」的写法旁成对给出，两边都用真实 sh -c 实跑对照。"""
+        home_dest, env, yes, no_real, no_guess = self.forms_12_10()
+        for cmd in yes:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 0, cmd)
+                self.assertTrue(self.run_real(cmd, env), f'shell 实际没有执行到安装副本：{cmd}')
+        for cmd in no_real + no_guess:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 2, cmd)
+        for cmd in no_real:
+            with self.subTest(cmd=cmd, real=True):
+                self.assertFalse(self.run_real(cmd, env), f'shell 居然执行到了：{cmd}')
+
+    def test_points_to_dash_c_12_10_forms_under_system_bash(self):
+        """同一批写法在 macOS 自带的 /bin/bash 3.2 下结论相同（PATH 上的 bash 通常是 5.x，
+        两边行为要一致）。没有 /bin/bash 或不是 3.x 时走 need_system_bash。"""
+        self.need_bash_3()
+        home_dest, env, yes, no_real, no_guess = self.forms_12_10()
+        for cmd in yes:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env, shell='/bin/bash'), 0, cmd)
+        for cmd in no_real + no_guess:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env, shell='/bin/bash'), 2, cmd)
+
+    def need_bash_3(self):
+        if not os.path.exists('/bin/bash'):
+            need_system_bash(self, '没有 /bin/bash')
+        ver = subprocess.run(['/bin/bash', '-c', 'echo ${BASH_VERSINFO[0]}'],
+                             capture_output=True, text=True, timeout=60).stdout.strip()
+        if ver != '3':
+            need_system_bash(self, f'/bin/bash 主版本是 {ver}，不是 3.x')
+
+    def test_points_to_config_dir_default_value_forms(self):
+        """${CLAUDE_CONFIG_DIR:-"$HOME/.claude"}（默认值带双引号）与 ${CLAUDE_CONFIG_DIR-$HOME/.claude}
+        （无冒号：变量已设为空时展开成空串，跑的是 /<脚本名>）。变量未设 / 已设非空 / 已设为空三种环境
+        逐一对照，期望值取自真实 shell 的执行结果。"""
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        base = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
+        self.assertEqual(self.run_sh(env=base).returncode, 0)
+        sc = 'statusline-command.sh'
+        # (命令, {环境: 是否指向})
+        cases = (('bash "${CLAUDE_CONFIG_DIR:-"$HOME/.claude"}/' + sc + '"', (1, 1, 1)),
+                 ('bash ${CLAUDE_CONFIG_DIR:-"$HOME/.claude"}/' + sc, (1, 1, 1)),
+                 ('bash ${CLAUDE_CONFIG_DIR-$HOME/.claude}/' + sc, (1, 1, 0)),
+                 ('bash "${CLAUDE_CONFIG_DIR-$HOME/.claude}/' + sc + '"', (1, 1, 0)),
+                 ('bash ${CLAUDE_CONFIG_DIR-"$HOME/.claude"}/' + sc, (1, 1, 0)),
+                 ('bash ${CLAUDE_CONFIG_DIR-${HOME}/.claude}/' + sc, (1, 1, 0)),
+                 # 默认值指向别处：变量未设时跑的是别处的脚本
+                 ('bash ${CLAUDE_CONFIG_DIR-$HOME/other}/' + sc, (0, 0, 0)),
+                 ('bash ${CLAUDE_CONFIG_DIR:-"$HOME/other"}/' + sc, (0, 0, 0)))
+        for cmd, wants in cases:
+            for name, want in zip(('未设', '非空', '为空'), wants):
+                env = dict(base)
+                if name == '未设':
+                    del env['CLAUDE_CONFIG_DIR']
+                elif name == '为空':
+                    env['CLAUDE_CONFIG_DIR'] = ''
+                with self.subTest(cmd=cmd, var=name):
+                    got = self.points_to(cmd, home_dest, env=env)
+                    self.assertEqual(got == 0, bool(want), f'{cmd} / 变量{name} → rc={got}')
+                    if want and 'other' not in cmd:
+                        self.assertTrue(self.run_real(cmd, env), f'shell 没执行到：{cmd}')
+                    if not want and 'other' not in cmd:
+                        self.assertFalse(self.run_real(cmd, env), f'shell 居然执行到了：{cmd}')
+
+    def test_points_to_cpu_time_is_flat_when_name_is_at_the_tail(self):
+        """长命令的耗时不能随脚本名的位置、也不能随词数平方增长（12-10）。/bin/bash 3.2 上这些写法
+        原先是平方 / 立方级：strip_dirty 与 has_path_tok 的 ${rest%%"$2"*}（尾部 20000 字符 1.4 s CPU，
+        头部 0.09 s）、case 里的 *-*c*[引号]*（`/a/<脚本名> ` 重复 800 次 11 s）、norm_path_cmd 的
+        ${c//'/…}（4000 个 'a b' 词后接 -c：十几秒）。三种形态各自与「脚本名在头部」的对照比：
+        用子进程 CPU 时间（getrusage 差值）的相对比值断言，不看墙钟绝对值，慢机器也不误报。"""
+        if not os.path.exists('/bin/bash'):
+            need_system_bash(self, '没有 /bin/bash')
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        sc = 'statusline-command.sh'
+        lib = os.path.join(REPO, 'tools', 'lib', 'points_to.sh')
+        import resource
+
+        def cpu(cmd):
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
+            r = subprocess.run(['/bin/bash', '-c', '. "$1"; points_to "$2" statusline-command.sh "$3"; echo $?',
+                                '_', lib, cmd, home_dest], capture_output=True, text=True, env=env, timeout=120)
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            return (after.ru_utime + after.ru_stime) - (before.ru_utime + before.ru_stime), int(r.stdout)
+
+        cpu('bash x')                                     # 预热
+        # 基准：20000 字符、脚本名在头部（线性，≈ bash 启动 + 一趟扫描）。取三次里最小的一次，
+        # 单次采样碰上调度抖动会让上限忽松忽紧
+        samples = [cpu(f'bash ~/.claude/{sc} FOO=' + 'x' * 20000) for _ in range(3)]
+        self.assertEqual({rc for _, rc in samples}, {0})
+        base = max(min(t for t, _ in samples), 0.04)
+        shapes = (('长词在后、脚本名在尾部', 'FOO=' + 'x' * 20000 + f' bash ~/.claude/{sc}', 0, 5),
+                  ('带空格的路径词 ×800', f'/a/{sc} ' * 800, 2, 25),
+                  ('4000 个引号词后接 -c', "'a b' " * 4000 + f"-c '~/.claude/{sc}'", 2, 40),
+                  # 引号后紧跟 /：norm_path_cmd 里 ${c//'/…} 有命中时，引号越多越慢
+                  ('4000 个引号词后接 -c \'/…\'', "'a b' " * 4000 + f"-c '/x/{sc}'", 2, 40),
+                  # 左边界不成立的长串：has_path_tok 逐处截取要反复量剩余串。旧上限 3 倍只比实测的
+                  # 1.9–2.2 倍宽一点；平方级退化是十几倍，放到 6 倍既不误报也抓得住
+                  ('脚本路径前黏着 20000 个字符', 'x' * 20000 + f'{home_dest}/{sc} yyyyyyyyyy', 2, 6),
+                  ('脚本名后缀不干净 ×800', f'/a/{sc}.bak ' * 800, 1, 25),
+                  # -c 触发条件：`[[ $1 == *[引号]*"脚本名"* ]]` 在 3.2 上随引号数平方增长
+                  # （'a b' ×2000 / 4000 / 8000：0.12 / 0.48 / 1.93 s）
+                  ('-c 参数是无引号的路径，后接 8000 个引号词', f"bash -c /x/{sc} " + "'a b' " * 8000, 2, 30),
+                  ('-c 参数是无引号的路径，后接 20000 个单引号', f"bash -c /x/{sc} " + "'" * 20000, 2, 30),
+                  # 第一个引号在 40000 字符之后：${1#*[引号]} 在 3.2 上要 7 分钟，${1%%[引号]*} 不受影响
+                  ('第一个引号在 20000 个字符之后', 'x' * 20000 + f" '/x/{sc}' " + 'y' * 20000, 2, 6))
+        for name, cmd, want_rc, factor in shapes:
+            with self.subTest(shape=name):
+                t, rc = cpu(cmd)
+                self.assertEqual(rc, want_rc, name)
+                # 线性实现下约是基准的 1–16 倍；平方 / 立方级的旧实现是几十到几百倍
+                self.assertLess(t, base * factor, f'{name}：{t:.2f}s CPU，基准 {base:.2f}s，上限 {factor} 倍')
+
+    def test_points_to_cpu_is_linear_on_backslash_escapes_in_double_quotes(self):
+        """双引号段里大量 \\" 转义（12-11 复审）：dash_c_inner 每个转义都往越来越长的词上追加四次，
+        耗时随段长平方增长（/bin/bash 3.2 上 20000 个约 3 s）。现在段内容先攒在一窗大小的缓冲里。
+        转义数放大 8 倍，线性实现的 CPU 约 8 倍，旧实现 18 倍以上；上限给 13 倍。ef_word_match 同类但
+        轻得多（20000 个时约 12 倍），这里分不开，没有改。"""
+        if not os.path.exists('/bin/bash'):
+            need_system_bash(self, '没有 /bin/bash')
+        import resource
+        lib = os.path.join(REPO, 'tools', 'lib', 'points_to.sh')
+
+        def cpu(call, k):
+            cmd = 'bash -c "' + '\\"' * k + '" /x/statusline-command.sh'
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
+            r = subprocess.run(['/bin/bash', '-c', '. "$1"; LC_ALL=C; ' + call + '; echo $?',
+                                '_', lib, cmd, os.path.join(self.d, '.claude')],
+                               capture_output=True, text=True, env=self.env, timeout=120)
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            self.assertEqual(r.stdout.strip(), '1', r.stderr)
+            return (after.ru_utime + after.ru_stime) - (before.ru_utime + before.ru_stime)
+
+        for call in ('dash_c_inner "$2"',):
+            with self.subTest(call=call):
+                small = max(min(cpu(call, 2500) for _ in range(2)), 0.05)
+                big = min(cpu(call, 20000) for _ in range(2))
+                self.assertLess(big, small * 13, f'20000 个转义 {big:.2f}s CPU，2500 个 {small:.2f}s')
+
+    def test_norm_path_cmd_cpu_is_flat_on_quote_and_dot_runs(self):
+        """norm_path_cmd 的跨窗 carry 不能无限增长（13 条终审发现的第 7 条）：窗尾连续的引号 / 点斜杠
+        原先整串留给下一窗，20000 个 \' 在 3.2 下 CPU 101 s，\'/.\' ×5000 在 bash 5 下 6 s
+        （整串替换只要 0.02 s）。只有窗边界两个字符会参与匹配，carry 截到 2 个字符。"""
+        import resource
+        lib = os.path.join(REPO, 'tools', 'lib', 'points_to.sh')
+
+        def cpu(shell, cmd):
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
+            r = subprocess.run([shell, '-c', '. "$1"; norm_path_cmd "$2"; printf %s "${#NORM}"', '_', lib, cmd],
+                               capture_output=True, text=True, env=self.env, timeout=60)
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            return (after.ru_utime + after.ru_stime) - (before.ru_utime + before.ru_stime), r.stdout
+        for sh in self.shells_for_window_tests():
+            cpu(sh, 'x')
+            base = max(min(cpu(sh, 'a' * 20000)[0] for _ in range(3)), 0.03)
+            for name, cmd in (('20000 个单引号', "'" * 20000),
+                              ("'/.' ×5000", "'/.'" * 5000),
+                              ('"/. ×5000', '"/.' * 5000),
+                              ('/. ×10000', '/.' * 10000),
+                              ('// ×10000', '//' * 10000)):
+                with self.subTest(shell=sh, shape=name):
+                    t, out = cpu(sh, cmd)
+                    self.assertEqual(out, str(len(self.ref_norm(cmd))), name)
+                    self.assertLess(t, base * 30, f'{name}：{t:.2f}s CPU，基准 {base:.2f}s')
+
     def test_points_to_is_fast_on_long_commands(self):
         """20000 字符、大量空白 / 引号混合的命令：逐字符扫描在 /bin/bash 3.2 + UTF-8 下要十几秒
         （命令里没有脚本名时 doctor 也被拖到一分钟）。现在按片段跳读；timeout 给 10 s，
         避免慢机器误报，同时旧实现（>10 s）会被这条用例抓住。"""
         if not os.path.exists('/bin/bash'):
-            self.skipTest('没有 /bin/bash')
+            need_system_bash(self, '没有 /bin/bash')
         home_dest = os.path.join(self.d, '.claude')
         os.makedirs(home_dest, exist_ok=True)
         env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
@@ -350,6 +585,222 @@ class Install(unittest.TestCase):
         path_prefix = 'bash "' + alternate + '/'
         cmd = ' ' * (512 - len(path_prefix)) + path_prefix + script + '" ' + 'x' * 800
         self.assertEqual(self.points_to(cmd, dest), 0)
+
+    def real_shells(self, *names):
+        return [n for n in names if shutil.which(n)]
+
+    def test_points_to_option_clusters_and_long_options_follow_real_shells(self):
+        """合并短选项、长选项、单独的 - 怎么解析，逐条用真实 shell 实测（13 条终审发现的第 2/3/4/12 条）：
+        - 单横线的长选项（bash -norc / -restricted）、含 n / r 的簇（-nc 不执行，-rc 受限）不是「含 c 的簇」；
+        - 以 O 结尾吃掉下一个词只有 bash 成立（zsh 的 -O 不带参数，dash 没有 -O）；
+        - 单独的 - 与 -- 一样结束选项；
+        - 长选项必须排在所有短选项之前（bash -e --norc -c 报 invalid option）。
+        期望值 0 的写法实跑必须执行到安装副本，期望值 2 的写法实跑必须执行不到。"""
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        P = '~/.claude/statusline-command.sh'
+        bad = []      # 实跑执行不到
+        good = []     # 实跑执行得到
+        for q in ("'", '"'):
+            a = f'{q}{P}{q}'
+            bad += [f'bash -norc {a}', f'bash -restricted {a}', f'bash -nc {a}', f'bash -rc {a}',
+                    f'bash - -c {a}', f'bash -e --norc -c {a}', f'bash -e --posix -c {a}',
+                    f'bash -l --login -c {a}', f'bash -e -login -c {a}']
+            good += [f'bash -norc -c {a}', f'bash -login -c {a}',   # bash 的单横线长选项（后面跟 -c）照常执行
+                     f'bash -cO extglob {a}', f'bash -eO extglob -c {a}', f'bash -ecO extglob {a}',
+                     f'bash --norc -c {a}', f'bash --noprofile --norc -e -c {a}']
+            if self.real_shells('zsh'):
+                bad += [f'zsh - -c {a}', f'zsh -cO extglob {a}', f'zsh -eO extglob -c {a}',
+                        f'zsh --norc -c {a}', f'zsh -norc {a}']
+                good += [f'zsh -ceo pipefail {a}', f'zsh -eo pipefail -c {a}', f'zsh -l --login -c {a}']
+            bad += [f'dash -cO extglob {a}', f'dash - -c {a}']
+            # 12-11 复审：放行集按 shell 种类分。zsh 的 -b 结束选项（后面的 -c 成了脚本名），dash 没有 -t；
+            # -o 的选项名也要认得（dash 不认 pipefail，noexec 不执行）
+            bad += [f'dash -t -c {a}', f'dash -tc {a}', f'dash +t -c {a}', f'dash -et -c {a}',
+                    f'dash -eo pipefail -c {a}', f'dash -o pipefail -c {a}',
+                    f'bash -o noexec -c {a}', f'bash -eo noexec -c {a}']
+            good += [f'bash -o posix -c {a}', f'bash +o errexit -c {a}']
+            if self.real_shells('zsh'):
+                bad += [f'zsh -b -c {a}', f'zsh -eb -c {a}', f'zsh -bc -- {a}']
+                good += [f'zsh -d -f -c {a}', f'zsh -df -c {a}', f'zsh -y -c {a}', f'zsh -O -c {a}', f'zsh -1 -c {a}']
+            if self.real_shells('dash'):
+                good += [f'dash -I -c {a}', f'dash -V -c {a}', f'dash -eo errexit -c {a}']
+        # 引号没闭合：命令本身是语法错误（12-11 用户裁定，单引号也一样）
+        bad += [f"bash -c '{P}", f'bash -c "{P}']
+        for cmd in bad:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 2, cmd)
+                self.assertFalse(self.run_real(cmd, env), f'shell 居然执行到了：{cmd}')
+        for cmd in good:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 0, cmd)
+                self.assertTrue(self.run_real(cmd, env), f'shell 实际没有执行到安装副本：{cmd}')
+        # /bin/bash 3.2 下同样
+        if os.path.exists('/bin/bash'):
+            for cmd in bad + good:
+                with self.subTest(cmd=cmd, shell='/bin/bash'):
+                    want = 0 if cmd in good else 2
+                    self.assertEqual(self.points_to(cmd, home_dest, env=env, shell='/bin/bash'), want, cmd)
+        # sh 可能是 bash 也可能是 dash：只放行两者都执行的字母和选项名。本机 sh 若是 bash，这两条
+        # 实跑执行得到，判 2 是有意的保守（Linux 上 sh 是 dash 时执行不到），所以不实跑
+        for cmd in (f"sh -t -c '{P}'", f"sh -o pipefail -c '{P}'"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 2, cmd)
+
+    def test_points_to_double_quote_backslash_does_not_resync_the_word_scanner(self):
+        """双引号里的 \\" 不结束引号（13 条终审发现的第 5 条）：按下一个 " 截断会让后面的内容被当成
+        另一条命令的词，捡到 `bash -c "…"`。两条的真实执行结果都不是跑安装副本。"""
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        P = '~/.claude/statusline-command.sh'
+        cmds = ('bash -c "x\\" bash -c "' + P + '" y"',
+                'bash -c "echo \\" bash -c \'' + P + '\' \\""',
+                'echo "a\\" bash -c \'' + P + '\'"')
+        for cmd in cmds:
+            for shell in ('bash', '/bin/bash'):
+                if shell == '/bin/bash' and not os.path.exists(shell):
+                    continue
+                with self.subTest(cmd=cmd, shell=shell):
+                    self.assertEqual(self.points_to(cmd, home_dest, env=env, shell=shell), 2, cmd)
+            self.assertFalse(self.run_real(cmd, env), f'shell 居然执行到了：{cmd}')
+
+    def available_locales(self):
+        r = subprocess.run(['locale', '-a'], capture_output=True, text=True, timeout=30)
+        return set(r.stdout.split())
+
+    def test_points_to_dash_c_survives_non_utf8_multibyte_locales(self):
+        """LC_ALL 是 Big5 / eucJP / GB2312 / SJIS 时，含非 ASCII 字符的命令照样能展开 -c（13 条终审
+        发现的第 1 条）：[[ =~ ]] 遇到非法字节序列会匹配失败，整个 -c 内层就丢了。SJIS 下 `文\\` 是一个
+        字符（第二字节是 0x5c），逐字符扫描没有兜底分支时 /bin/bash 3.2 会不返回（第 13 条）。"""
+        have = self.available_locales()
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        base = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
+        self.assertEqual(self.run_sh(env=base).returncode, 0)
+        P = '~/.claude/statusline-command.sh'
+        want = {f"FOO=中文目录é bash -c '{P}'": 0,
+                f'FOO=中文目录é bash -c "{P}"': 0,
+                f"echo 文\\x -c '{P}'": 2,                      # SJIS 下会死循环的写法
+                f"echo 中文\\ bash -c '{P}'": 2,
+                f"bash -c '{P}' 文\\ x": 0}
+        ran = False
+        for loc in ('zh_TW.Big5', 'ja_JP.eucJP', 'zh_CN.GB2312', 'ja_JP.SJIS'):
+            if loc not in have:
+                continue
+            ran = True
+            env = dict(base, LC_ALL=loc)
+            for shell in ('bash', '/bin/bash'):
+                if shell == '/bin/bash' and not os.path.exists(shell):
+                    continue
+                for cmd, rc in want.items():
+                    with self.subTest(locale=loc, shell=shell, cmd=cmd):
+                        try:
+                            self.assertEqual(self.points_to(cmd, home_dest, env=env, shell=shell), rc, cmd)
+                        except subprocess.TimeoutExpired:
+                            self.fail(f'{shell} 在 {loc} 下不返回：{cmd}')
+        if not ran:
+            self.skipTest('这台机器没有 Big5 / eucJP / GB2312 / SJIS 的 locale')
+
+    def test_dash_c_inner_terminates_on_multibyte_char_ending_in_backslash(self):
+        """直接调 dash_c_inner（不经过 points_to 里的按字节处理）：SJIS 下 `文\\` 是单个字符，
+        case $ch 没有兜底分支时 pre 为空又不进任何分支，循环不返回。必须在限时内返回。"""
+        if 'ja_JP.SJIS' not in self.available_locales():
+            self.skipTest('没有 ja_JP.SJIS')
+        self.need_bash_3()
+        lib = os.path.join(REPO, 'tools', 'lib', 'points_to.sh')
+        try:
+            r = subprocess.run(['/bin/bash', '-c', '. "$1"; dash_c_inner "$2"; echo rc=$?',
+                                '_', lib, "echo 文\\x -c '~/.claude/statusline-command.sh'"],
+                               capture_output=True, text=True, timeout=20,
+                               env=dict(self.env, LC_ALL='ja_JP.SJIS'))
+        except subprocess.TimeoutExpired:
+            self.fail('dash_c_inner 在 SJIS 下不返回')
+        self.assertEqual(r.stdout.strip(), 'rc=1', r.stderr)
+
+    def lines_through(self, shell, fn, lines, *extra):
+        """在同一个 shell 进程里把每行输入喂给 points_to.sh 里的函数，返回每行的结果（NORM / CLEAN）。"""
+        var = {'norm_path_cmd': 'NORM', 'strip_dirty': 'CLEAN'}[fn]
+        r = subprocess.run([shell, '-c',
+                            '. "$1"; shift; while IFS= read -r l; do ' + fn + ' "$l" "$@"; '
+                            'printf "%s\\n" "$' + var + '"; done',
+                            '_', os.path.join(REPO, 'tools', 'lib', 'points_to.sh'), *extra],
+                           input='\n'.join(lines) + '\n', capture_output=True, text=True,
+                           env=self.env, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.split('\n')
+        self.assertEqual(out.pop(), '')
+        return out
+
+    @staticmethod
+    def ref_norm(c):
+        c = c.replace('"/', '/').replace("'/", '/')
+        prev = None
+        while c != prev:
+            prev = c
+            c = c.replace('//', '/').replace('/./', '/')
+        return c
+
+    @staticmethod
+    def ref_strip(s, name):
+        out, i = [], 0
+        while True:
+            j = s.find(name, i)
+            if j < 0:
+                out.append(s[i:])
+                return ''.join(out)
+            out.append(s[i:j])
+            k = j + len(name)
+            if not (s[k:k + 1] and (s[k].isascii() and s[k].isalnum() or s[k] in '_./-')):
+                out.append(name)
+            i = k
+
+    def shells_for_window_tests(self):
+        shells = ['bash']
+        if os.path.exists('/bin/bash'):
+            shells.append('/bin/bash')
+        return shells
+
+    def test_norm_path_cmd_windows_match_whole_string_replacement(self):
+        """norm_path_cmd 按 512 字符的窗做替换，跨窗的 "/ 、'/ 、// 、/./ 以及它们连成的串都要和整串替换
+        的结果一致（窗边界的 carry 没有用例守护时，删掉任何一行 carry 测试照样全过）。"""
+        cmds = []
+        pats = ['"/', "'/", '//', '/./', '/././', '"//', "'\"/", '"\'/', '/.//./', '//./', '"/./"/']
+        for pat in pats:
+            for w in (512, 1024):
+                for off in range(w - len(pat) - 3, w + 3):
+                    cmds.append('a' * off + pat + 'b' * 20)
+        # 窗边界上的长引号 / 点斜杠串
+        for run in ("'", '"', '/', '/.', "'/", '"/.'):
+            for off in (500, 508, 510, 511, 512):
+                cmds.append('a' * off + run * 40 + '/z')
+        for sh in self.shells_for_window_tests():
+            got = self.lines_through(sh, 'norm_path_cmd', cmds)
+            for c, g in zip(cmds, got):
+                if g != self.ref_norm(c):
+                    self.fail(f'{sh}: norm_path_cmd 与整串替换不一致：{c[-60:]!r} → {g[-60:]!r}'
+                              f' 应为 {self.ref_norm(c)[-60:]!r}')
+
+    def test_strip_dirty_windows_match_sequential_scan(self):
+        """strip_dirty 的两处窗口边界处理各有直接用例：(1) 文件名贴着窗尾、判后缀的那个字符在下一窗
+        （.bak 之类的后缀不能漏判）；(2) 文件名横跨窗边界（窗尾留下文件名那么长的一段接到下一窗）。"""
+        name = 'statusline-command.sh'
+        cmds = []
+        for suffix in ('.bak', ' x', '', '/y', '-z', '"'):
+            for w in (512, 1024):
+                for off in range(w - len(name) - 3, w + 3):
+                    cmds.append('a ' * (off // 2) + 'b' * (off % 2) + name + suffix + ' tail')
+        # 同一条里既有脏的又有干净的、紧挨着的两处
+        for off in (480, 500, 505, 510, 511, 512, 513):
+            cmds.append('x' * off + name + name + ' ' + name + '.bak ' + name)
+        for sh in self.shells_for_window_tests():
+            got = self.lines_through(sh, 'strip_dirty', cmds, name)
+            for c, g in zip(cmds, got):
+                if g != self.ref_strip(c, name):
+                    self.fail(f'{sh}: strip_dirty 与顺序扫描不一致：…{c[480:560]!r} → …{g[480:560]!r}')
 
     def test_home_shortcuts_must_name_the_installed_file(self):
         """$HOME/.claude/ 与 ~/.claude/ 后面必须紧跟脚本名：子目录里的同名脚本、前缀黏住的
@@ -424,11 +875,11 @@ class Install(unittest.TestCase):
         """安装器自己要在 bash ≥ 4.2 下跑（渲染脚本用到关联数组等）：macOS 自带的 /bin/bash 是 3.2，
         直接拒绝、提示换新版 bash，且一个副本都不装。/bin/bash 不是 3.x 的机器上无从构造，跳过。"""
         if not os.path.exists('/bin/bash'):
-            self.skipTest('没有 /bin/bash')
+            need_system_bash(self, '没有 /bin/bash')
         ver = subprocess.run(['/bin/bash', '-c', 'echo ${BASH_VERSINFO[0]}'],
                              capture_output=True, text=True, timeout=60).stdout.strip()
         if ver != '3':
-            self.skipTest(f'/bin/bash 主版本是 {ver}，不是 3.x')
+            need_system_bash(self, f'/bin/bash 主版本是 {ver}，不是 3.x')
         r = subprocess.run(['/bin/bash', INSTALL, '--with-subagent'], capture_output=True,
                            text=True, env=self.env, timeout=60)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -663,6 +1114,63 @@ class Install(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn(secret, r.stdout + r.stderr)
         self.assertIn('ANTHROPIC_API_KEY=***', r.stderr)
+
+    def test_doctor_must_be_the_first_argument(self):
+        """--doctor 只在第一个参数时是别名（其余参数原样交给 tools/doctor.sh）；排在别的参数后面
+        要明说原因，而不是报「未知参数」，退出码 2（12-10）。"""
+        for args in (('--with-conf', '--doctor'), ('--check', '--doctor')):
+            with self.subTest(args=args):
+                r = self.run_sh(*args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn('--doctor 必须是第一个参数', r.stderr)
+                self.assertNotIn('未知参数', r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.dest, 'statusline-command.sh')), '报错前不能装任何东西')
+        self.assertIn('--doctor 必须是第一个参数', self.run_sh('--help').stdout, '--help 要同步这句')
+
+    def test_unknown_argument_exits_2(self):
+        r = self.run_sh('--no-such-option')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('未知参数', r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.dest, 'statusline-command.sh')))
+
+    def test_check_reports_dangling_settings_symlink_as_broken(self):
+        """settings.json 是断开的符号链接：-e 为假，只判 -e 会当成「没有 settings」报尚未配置，
+        把一个坏掉的配置说成没配置（引导用户再粘贴一遍）。要像对待解析失败那样如实说它坏了。"""
+        self.assertEqual(self.run_sh().returncode, 0)
+        os.symlink(os.path.join(self.d, 'gone.json'), os.path.join(self.dest, 'settings.json'))
+        r = self.run_sh('--check')
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('不是合法 JSON', r.stdout + r.stderr)
+        self.assertNotIn('尚未配置', r.stdout + r.stderr)
+
+    def test_uninstall_does_not_block_on_fifo_target(self):
+        """已安装的「副本」是 FIFO：cmp -s 会阻塞在读它上（没有写端就永远不返回）。卸载必须先判
+        不是普通文件就当「与仓库不同」处理：不加 --force 保留并报告，加了才删。subprocess 带 timeout，
+        超时后杀整个进程组，不留下卡住的 cmp。"""
+        import signal
+        self.assertEqual(self.run_sh().returncode, 0)
+        fifo = os.path.join(self.dest, 'statusline-tokens.py')
+        os.unlink(fifo)
+        os.mkfifo(fifo)
+
+        def run(*args):
+            p = subprocess.Popen(['bash', INSTALL, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, env=self.env, start_new_session=True)
+            try:
+                out, err = p.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.communicate()
+                self.fail(f'卸载 {args} 阻塞在 FIFO 上（cmp 读它）')
+            return p.returncode, out, err
+
+        rc, out, err = run('--uninstall')
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn('statusline-tokens.py', err)
+        self.assertTrue(os.path.exists(fifo), '没加 --force 不能删')
+        rc, out, err = run('--uninstall', '--force')
+        self.assertEqual(rc, 0, out + err)
+        self.assertFalse(os.path.lexists(fifo))
 
     def test_check_and_uninstall_are_mutually_exclusive(self):
         """--check 承诺不改任何文件；与 --uninstall 同时给出时必须拒绝（退出 2），

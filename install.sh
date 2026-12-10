@@ -5,7 +5,8 @@
 #   bash install.sh --with-subagent  同时安装 subagent 状态行
 #   bash install.sh --with-conf      用户配置不存在时写入示例配置（${XDG_CONFIG_HOME:-~/.config}/claude-statusline.conf）
 #   bash install.sh --check          核对线上副本与 settings 两个键（不改任何文件）
-#   bash install.sh --doctor [参数]  运行诊断（别名：tools/doctor.sh，纯只读，见其文件头）
+#   bash install.sh --doctor [参数]  运行诊断（别名：tools/doctor.sh，纯只读，见其文件头）；
+#                                    --doctor 必须是第一个参数，其余参数原样交给诊断脚本
 #   bash install.sh --uninstall      删除已安装的副本（线上有改动时拒绝，需 --force），
 #                                    并提示仍指向已删除脚本的 settings 键
 #
@@ -36,6 +37,7 @@ for a in "$@"; do
         echo "--check 与 --uninstall 互斥，不能同时给出（--help 看用法）" >&2; exit 2; }
       MODE=${a#--} ;;
     --force) FORCE=1 ;;
+    --doctor) echo "--doctor 必须是第一个参数（它之后的参数原样交给诊断脚本，不能与安装选项混用；--help 看用法）" >&2; exit 2 ;;
     -h|--help) sed -n '2,/^set -u$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数：${a}（--help 看用法）" >&2; exit 2 ;;
   esac
