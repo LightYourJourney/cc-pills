@@ -31,6 +31,8 @@ measured against)
   relay shows ledger + not-yet-settled tail, with `+` when some messages are unpriced.
 - **Never invents numbers.** A missing field hides its item. `warm=false` alone is not "cold".
   Used ≥ 100 % reads "用尽" (exhausted) rather than a negative remainder.
+  Implausible values hide their item too: a reset countdown or API duration over a year, a token count
+  ≥ 1000B, an amount ≥ $1,000,000.
 
 Chinese README: [README.zh.md](README.zh.md). Design rationale and past rulings:
 [docs/DECISIONS.md](docs/DECISIONS.md).
@@ -196,11 +198,19 @@ requests, never dumps the environment, and scrubs credentials out of the `settin
 before printing it (so does `install.sh`): token prefixes (`sk-…` / `ghp_…` / `AKIA…` / `AIza…` /
 `hf_…` and similar), variables, flags and JSON / YAML / Python keys named like a key, token,
 password / pass / pwd or secret (`PWD` / `OLDPWD` are kept: they hold paths), URL credentials and
-query parameters, `curl -u user:pass`, API-key and `Authorization` headers, and `Bearer` / `Basic`
-values. The full list is in `docs/DECISIONS.md` (Chinese).
+query parameters, `curl -u user:pass` (also bundled as `-su` / `-fsSLu`), API-key, `Authorization`
+and `Cookie` headers, `Bearer` / `Basic` values, `+=` assignments, single-dash `-token` / `-password` /
+`-secret` / `-key` values, and array values under such keys (replaced by `[***]`). `KEY= bash x` (empty
+value) leaves the next word alone; `{"Cookie": "…"}`, `curl --cookie` / `-b`, other single-dash flags such
+as `-apikey` / `-pass` / `-auth`, and nested arrays are not covered. The full list is in
+`docs/DECISIONS.md` (Chinese).
 Its only write is a throwaway temp dir;
 a WAL-mode SQLite database may get `-wal`/`-shm` sidecars on read-only open, exactly as the
-renderer's own read does.
+renderer's own read does. On macOS the system `python3` links Apple's SQLite, which cannot open a
+WAL-mode ledger that has no `-wal` file next to it in read-only mode (this happens if the sidecars are
+removed while CC Switch is closed; whether CC Switch does that is not verified), so relay costs silently
+fall back to `$x*`; the diagnostic detects this and says so (open CC Switch, or put a non-system Python
+first in PATH).
 
 ```bash
 bash tools/doctor.sh                                      # alias: bash install.sh --doctor
@@ -293,7 +303,7 @@ install.sh  run_tests.sh
 
 ```bash
 bash run_tests.sh              # parallel shards; ~1 min on an 8-core machine, fully isolated (no live caches, no network)
-bash run_tests.sh tokens       # one module: render / tokens / theme / cache / subagent / freshness / install / doctor
+bash run_tests.sh tokens       # one module: render / tokens / theme / cache / subagent / freshness / install / doctor / parallel / infra
 claude plugin test mods/agent-row          # also run by run_tests.sh when the CLI supports plugin test
 UPDATE_GOLDEN=1 bash run_tests.sh render   # after an intentional rendering change
 ```

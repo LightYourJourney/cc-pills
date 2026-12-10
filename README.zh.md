@@ -26,6 +26,7 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
   尾部，有未计价消息时以 `+` 表示下限。
 - **绝不编数字。** 字段缺失就隐藏该项；`warm=false` 不等于「冷」；已用 ≥ 100% 显示
   「用尽」而不是负数剩余。
+  数值离谱同样隐藏该项：重置倒计时或 api 时长超过一年、token 数 ≥ 1000B、金额 ≥ 100 万美元。
 
 英文说明见 [README.md](README.md)；设计原因与历次裁定见 [docs/DECISIONS.md](docs/DECISIONS.md)。
 
@@ -174,10 +175,16 @@ bash tools/preview.sh tint tokyo-glass
 内容，不联网，不打印环境变量全集；`settings.json` 里的命令行会先抹掉凭据再显示（`install.sh`
 同样）：令牌前缀（`sk-…` / `ghp_…` / `AKIA…` / `AIza…` / `hf_…` 等）、名字像 key / token /
 password / pass / pwd / secret 的变量、参数与 JSON / YAML / Python 键（`PWD` / `OLDPWD` 是路径，保留）、
-URL 凭据与 query 参数、`curl -u 用户:密码`、API key 与 `Authorization` 请求头、`Bearer` / `Basic` 值。
+URL 凭据与 query 参数、`curl -u 用户:密码`（含 `-su` / `-fsSLu` 这类合并写法）、API key、`Authorization` 与
+`Cookie` 请求头、`Bearer` / `Basic` 值、`+=` 赋值、单横线 `-token` / `-password` / `-secret` / `-key` 后的值、
+这类键下的数组值（抹成 `[***]`）。`KEY= bash x`（空值）不抹后面的词；JSON 里的 `{"Cookie": "…"}`、
+`curl --cookie` / `-b`、`-apikey` / `-pass` / `-auth` 等其他单横线参数、嵌套数组不在覆盖范围内。
 完整名单见 `docs/DECISIONS.md`。
 唯一的写是冒烟用的临时目录（跑完即删）；WAL 模式的 SQLite 只读打开时
 可能生成 `-wal`/`-shm` 旁文件，与渲染脚本自己的读取方式相同。
+macOS 自带的 `python3` 链接苹果的 SQLite，以只读方式打不开「WAL 模式、旁边没有 `-wal` 文件」的账本
+（例如 CC Switch 关闭后旁文件被清掉；是否真会出现未经验证），中转站费用会悄悄回落成 `$x*`；诊断会识别这种情况并说明原因（打开 CC Switch，
+或让非系统自带的 python 排在 PATH 前面）。
 
 ```bash
 bash tools/doctor.sh                                      # 或 bash install.sh --doctor
@@ -269,7 +276,7 @@ install.sh  run_tests.sh
 
 ```bash
 bash run_tests.sh              # 并行分片，8 核机器约 1 分钟；全隔离（不读线上缓存、不联网）
-bash run_tests.sh tokens       # 单模块：render / tokens / theme / cache / subagent / freshness / install / doctor
+bash run_tests.sh tokens       # 单模块：render / tokens / theme / cache / subagent / freshness / install / doctor / parallel / infra
 claude plugin test mods/agent-row          # 本机 CLI 支持 plugin test 时，run_tests.sh 也会运行
 UPDATE_GOLDEN=1 bash run_tests.sh render   # 有意改变渲染结果后更新金样
 ```
