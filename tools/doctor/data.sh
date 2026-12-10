@@ -28,6 +28,8 @@ if [ "$COPY_OLD" = 1 ]; then
   res SKIP 数据/stdin "已安装副本答不出 --facts（多半是旧版），不执行它；先重装再诊断" "bash $REPO/install.sh"
 elif [ ! -f "$smoke" ]; then
   res SKIP 数据/stdin "找不到可执行的 statusline-command.sh"
+elif [ ! -r "$smoke" ]; then
+  res SKIP 数据/stdin "已安装副本不可读，执行不了（见 安装/副本-statusline-command.sh）"
 elif [ -z "$scratch" ]; then
   res SKIP 数据/stdin "无法创建临时目录，跳过冒烟"
 else
@@ -117,6 +119,50 @@ elif [ "$SJ_OK" = 1 ]; then
 else
   note="未设置自定义 ANTHROPIC_BASE_URL（shell 环境变量已查；settings.json 无法读取）"
 fi
+# 苹果 SQLite 的只读限制（12-10 用户裁定：不改读法，诊断给提示）：macOS 自带的 python3 链接苹果的
+# SQLite，以 mode=ro 打不开「WAL 模式、旁边没有 -wal 文件」的库（标准 SQLite 会自己建旁文件）。
+# CC Switch 没开着时账本多半就是这个状态，渲染拿不到账本，费用回落成 $x* 而没有任何提示。
+# 两个条件都成立才算：① 账本文件头第 18–19 字节是 02 02（WAL）且旁边没有 -wal——只读文件头，
+# 不用 SQLite 打开它，不在账本旁边留任何文件；② 用 PATH 里的 python3（渲染用的那个）在冒烟的
+# 临时目录里建一个小 WAL 库、关闭并删掉旁文件，再以 mode=ro 打开——打不开说明这个 python 有此限制。
+# -I：不把当前目录放进 sys.path（项目里的同名模块不能干扰探测）。
+wal_ro_blocked() {  # wal_ro_blocked <库>：0 = 这个库此刻用 python3 只读打不开，原因就是上面这一条
+  [ -n "${scratch:-}" ] && [ -d "$scratch" ] || return 1
+  [ "$(python3 -I -c '
+import os, sqlite3, sys
+db, probe = sys.argv[1], sys.argv[2]
+def is_wal(p):
+    with open(p, "rb") as f:
+        h = f.read(20)
+    return h[:16] == b"SQLite format 3\x00" and h[18:20] == b"\x02\x02"
+try:
+    if not is_wal(db) or os.path.lexists(db + "-wal"):
+        sys.exit(0)
+    c = sqlite3.connect(probe)
+    try:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("CREATE TABLE t (x)")
+        c.commit()
+    finally:
+        c.close()
+    for s in ("-wal", "-shm"):
+        if os.path.lexists(probe + s):
+            os.unlink(probe + s)
+    if not is_wal(probe):
+        sys.exit(0)
+    enc = probe.replace("%", "%25").replace("#", "%23").replace("?", "%3F")
+    try:
+        r = sqlite3.connect(("file://" if enc.startswith("/") else "file:") + enc + "?mode=ro", uri=True)
+        try:
+            r.execute("SELECT COUNT(*) FROM t").fetchone()
+        finally:
+            r.close()
+    except sqlite3.Error:
+        print("blocked")
+except Exception:
+    pass
+' "$1" "$scratch/walprobe.db" 2>/dev/null)" = blocked ]
+}
 if [ "$relay" = 0 ]; then
   # 订阅模式下渲染侧从不打开 CC Switch 库（statusline-tokens.py 约束 7），诊断也不打开
   res SKIP 数据/CCSwitch库 "未使用中转站（${note}），不会打开数据库"
@@ -131,10 +177,13 @@ elif [ -z "$py" ] || ! ver_ge "$pver" "$PY_MIN"; then
   res SKIP 数据/CCSwitch库 "python3 缺失或低于 ${PY_MIN}，无法只读校验（见 环境/python3）"
 elif [ ! -r "$CCSWITCH_DB" ]; then
   res WARN 数据/CCSwitch库 "${CCSWITCH_DB} 不可读：中转站费用会回落为 \$x*" "chmod 644 \"$CCSWITCH_DB\"（只读访问需要读权限）"
+elif wal_ro_blocked "$CCSWITCH_DB"; then
+  res WARN 数据/CCSwitch库 "${CCSWITCH_DB} 是 WAL 模式、旁边没有 -wal 文件（通常是 CC Switch 没在运行），而 ${py} 链接的 SQLite 以只读方式打不开这样的库（macOS 自带的 python3 链接苹果的 SQLite，有这个限制）：中转站费用会回落为 \$x*（标价估算），日限额不显示" \
+    "打开 CC Switch（它运行时旁文件就在）；或让 python3 指向非系统自带的 python（如 brew install python，并让它排在 PATH 前面）"
 else
   # 限额口径由 statusline-tokens.py 自己答（与渲染用的是同一段代码），取与事实来源同目录的那一份
   tokpy=${FACTS_SRC%/*}/statusline-tokens.py
-  [ -f "$tokpy" ] || tokpy=$REPO/src/statusline-tokens.py
+  { [ -f "$tokpy" ] && [ -r "$tokpy" ]; } || tokpy=$REPO/src/statusline-tokens.py
   probe=$(python3 "$tokpy" --provider-state "$CCSWITCH_DB" 2>/dev/null)
   case "$probe" in
     '') res WARN 数据/CCSwitch库 "无法只读打开 ${CCSWITCH_DB}：中转站费用会回落为 \$x*（标价估算）" \

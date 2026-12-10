@@ -5,23 +5,26 @@
 # - 令牌前缀：sk-… / sk_live_… / ghp_… 等 GitHub 前缀 / github_pat_… / xoxb-… / glpat-… /
 #   npm_… / AKIA… / AIza…（Google）/ hf_…（HuggingFace）（都要求左边界）；
 # - 变量：名字以 KEY / TOKEN / PASSWORD / PASSWD / PASSPHRASE / PASS / SECRET / PWD 结尾（可再跟
-#   数字或 _数字）；PAT / AUTH / BEARER 只认整名或前面是 _ / -（等号两边可以有空格）；shell 的工作
+#   数字或 _数字）；PAT / AUTH / BEARER 只认整名或前面是 _ / -（等号两边可以有空格）；+= 与 = 同样
+#   处理；等号后面紧跟空白而前面没有时值为空，后面的词不动（KEY= bash x）；shell 的工作
 #   目录变量 PWD / OLDPWD（整名）的值是路径不是密钥，原样保留；
 # - 参数：--token / --api-key / --client-secret / --apikey / --passphrase 这类，=值 与空格分隔两种
-#   形式；curl 的 -u / --user 只抹 user:pass 里冒号后的密码（没有冒号就不动）；带引号时按开头那个
+#   形式；单横线只认 -token / -password / -secret / -key（含 -api-key 这类复合名）；
+#   curl 的 -u / --user（-u 可以并在别的短选项后面：-su / -fsSLu）只抹 user:pass 里冒号后的密码
+#   （没有冒号就不动）；带引号时按开头那个
 #   引号配对抹到同一种引号为止，用户名部分允许 $NAME 与完整的 ${NAME}，但不认未闭合的 ${NAME:-…
 #   （免得把 bash -u "${X:-…}/x" 的路径抹掉）；
 #   sshpass 后的 -p 值（-p 值 与 -p值）；mysql / mariadb / mysqldump / mysqladmin 后的 -p值（不含
 #   空格的才是密码，单独的 -p 是交互式提示）与 --password=值；
 # - JSON / Python 片段里键名含 key / token / secret / password / passphrase / pass / pwd / auth 的
 #   值：键与值各自的引号可以是单引号或双引号（可混用；键名的引号可带 \" 转义），键名里的关键词
-#   前后可以有空格（"db pass"），裸数字值同样抹掉；
+#   前后可以有空格（"db pass"），裸数字值同样抹掉，值是数组时整个抹成 [***]；
 # - YAML / 配置键值：键名含同一组关键词、冒号后空白，值是裸词或单 / 双引号串，只抹值；
 # - URL 里的 user:pass@ 与 query 参数值 / 请求头 x-api-key / api-key / X-Auth-Token /
-#   Authorization（scheme 可有可无）/ Basic … / Bearer …（分隔空白不限一个空格）；Telegram 的
-#   bot<数字>:<令牌>。
+#   Authorization（scheme 可有可无）/ Basic … / Bearer …（分隔空白不限一个空格）/ Cookie: a=1; b=2
+#   （整段）；Telegram 的 bot<数字>:<令牌>。
 #
-# 值的边界：到空白、; " ' & 为止（& 在 shell 里结束这个词、在 URL 里是下一个参数，要留下结构）；
+# 值的边界：到空白（空格、制表符等）、; " ' & 为止（& 在 shell 里结束这个词、在 URL 里是下一个参数，要留下结构）；
 # # 在词中间是字面字符，不截断。值可以是双引号段（可含 \" 转义）/ 单引号段 / $(…) / 反引号 /
 # 转义字符的任意拼接，可以跨行；引号没闭合就抹到输入末尾——宁可多抹，不能把半截凭据留在屏幕上。
 # 路径与其余结构原样保留（否则用户没法照着修）。
@@ -32,7 +35,7 @@
 #
 # 名单的取舍见 docs/DECISIONS.md「凭据过滤在显示层」。
 scrub() {
-  local nl=$'\001' dq sq cs jv jvq evc v1 v2 uusr k kw yscheme exprs exprs2 pwdeq
+  local nl=$'\001' dq sq cs jv jvq evc v1 v2 uusr k kw yscheme exprs exprs2 pwdeq ck ckv arr
   dq='"([^"\\]|\\.)*("|$)'
   sq="'[^']*('|\$)"
   cs='\$\([^)]*\)|`[^`]*`'
@@ -43,8 +46,9 @@ scrub() {
   jv='"([^"\\]|\\.)*("|$)'
   jvq='\\?"'                       # 一个引号，前面可带一个反斜杠（shell 双引号里的 \"）
   evc='([^"\\]|\\[^"])*'           # 转义 JSON 的值内容：不吞掉作为结束符的 \"（否则会吃掉后面的结构）
-  v1="(${dq}|${sq}|${cs}|[^ ${nl};\"&'\\\\]|\\\\.)+"    # 变量：& 也结束这个词
-  v2="(${dq}|${sq}|${cs}|[^ ${nl};\"'\\\\]|\\\\.)+"      # --flag：与旧规则一致，& 不终止
+  # 值到空白为止：制表符与空格一样是分隔符（12-10：此前只认空格，A_KEY=v<TAB>bash x 的命令名被并进值里）
+  v1="(${dq}|${sq}|${cs}|[^[:space:]${nl};\"&'\\\\]|\\\\.)+"    # 变量：& 也结束这个词
+  v2="(${dq}|${sq}|${cs}|[^[:space:]${nl};\"'\\\\]|\\\\.)+"      # --flag：与旧规则一致，& 不终止
   exprs=()
 
   # shell 的工作目录变量 PWD / OLDPWD（整名）的值是路径不是密钥：先把等号换成占位符，让下面
@@ -52,18 +56,24 @@ scrub() {
   # 所以 MYSQL_PWD= / DB_PWD= 照常抹（\002 正常配置里不会出现）。左边界是空白、; | & ( " ' 与
   # 换行占位符（第一段把换行换成了 \001，第二行起也得算边界）。
   pwdeq=$'\002'
-  exprs=(-e "s/(^|[[:space:];|&(\"'${nl}])(OLDPWD|PWD)([[:space:]]*)=/\\1\\2\\3${pwdeq}/g")
+  exprs=(-e "s/(^|[[:space:];|&(\"'${nl}])(OLDPWD|PWD)([[:space:]]*[+]?)=/\\1\\2\\3${pwdeq}/g")
 
-  # 变量名：等号两边可以有空格（aws_secret_access_key = abc）
+  # 变量名：等号两边可以有空格（aws_secret_access_key = abc），+= 与 = 同样处理。等号后面紧跟
+  # 空白而前面没有时值为空，不吞下一个词（12-10 用户裁定：ANTHROPIC_API_KEY= bash x 里 bash 是
+  # 命令不是口令；代价是 key= 值 这种写法的口令会漏）。所以每个关键词两条：等号后直接是值；
+  # 等号两边都有空白。
   for k in '[Kk][Ee][Yy]' '[Tt][Oo][Kk][Ee][Nn]' '[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]' \
            '[Pp][Aa][Ss][Ss][Ww][Dd]' '[Pp][Aa][Ss][Ss][Pp][Hh][Rr][Aa][Ss][Ee]' \
            '[Pp][Aa][Ss][Ss]' '[Ss][Ee][Cc][Rr][Ee][Tt]' \
            '[Pp][Ww][Dd]'; do
     # 名字以关键词结尾，可再跟数字或 _数字（OPENAI_KEY2= / API_TOKEN_1=）
-    exprs+=(-e "s/(${k}(_?[0-9]+)?[[:space:]]*=)[[:space:]]*${v1}/\\1***/g")
+    exprs+=(-e "s/(${k}(_?[0-9]+)?[[:space:]]*[+]?=)${v1}/\\1***/g")
+    exprs+=(-e "s/(${k}(_?[0-9]+)?[[:space:]]+[+]?=)[[:space:]]+${v1}/\\1***/g")
   done
   for k in '[Pp][Aa][Tt]' '[Aa][Uu][Tt][Hh]' '[Bb][Ee][Aa][Rr][Ee][Rr]'; do
-    exprs+=(-e "s/((^|[^A-Za-z0-9])${k}[[:space:]]*=)[[:space:]]*${v1}/\\1***/g")   # 整名，或前面是 _ / - 等非字母数字
+    # 整名，或前面是 _ / - 等非字母数字
+    exprs+=(-e "s/((^|[^A-Za-z0-9])${k}[[:space:]]*[+]?=)${v1}/\\1***/g")
+    exprs+=(-e "s/((^|[^A-Za-z0-9])${k}[[:space:]]+[+]?=)[[:space:]]+${v1}/\\1***/g")
   done
   # --flag：=值 与空格分隔两种形式
   for k in '[Kk][Ee][Yy]' '[Tt][Oo][Kk][Ee][Nn]' \
@@ -74,6 +84,14 @@ scrub() {
            '[Aa][Uu][Tt][Hh]' '[Bb][Ee][Aa][Rr][Ee][Rr]'; do
     exprs+=(-e "s/((--${k}|--[A-Za-z0-9_-]*[_-]${k})[[:space:]]*=[[:space:]]*)${v2}/\\1***/g")
     exprs+=(-e "s/((--${k}|--[A-Za-z0-9_-]*[_-]${k})[[:space:]]+)${v2}/\\1***/g")
+  done
+  # 单横线的 Go 风格参数（12-10 用户裁定）：只认 -token / -password / -secret / -key 四个关键词
+  # （整名，或前面以 - / _ 接上：-api-key），空格分隔的值；-key=值 已由上面的变量规则处理。
+  # 左边界必须是行首、空白或引号——ssh-key path 里的 -key 不是参数。openssl -key <路径> 的路径
+  # 也会被抹，已接受。
+  for k in '[Kk][Ee][Yy]' '[Tt][Oo][Kk][Ee][Nn]' '[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]' \
+           '[Ss][Ee][Cc][Rr][Ee][Tt]'; do
+    exprs+=(-e "s/((^|[[:space:]${nl}\"'])(-${k}|-[A-Za-z0-9_-]*[_-]${k})[[:space:]]+)${v2}/\\1***/g")
   done
   exprs+=(-e "s/(--[A-Za-z0-9_-]*[Aa][Pp][Ii][Kk][Ee][Yy][[:space:]]*=[[:space:]]*)${v2}/\\1***/g")
   exprs+=(-e "s/(--[A-Za-z0-9_-]*[Aa][Pp][Ii][Kk][Ee][Yy][[:space:]]+)${v2}/\\1***/g")
@@ -90,12 +108,16 @@ scrub() {
   # 键名里的关键词前后允许空格（"db pass" / "api key"），裸数字值（{"token": 123456789012345}）
   # 同样抹掉。普通写法与原规则一致；shell 双引号里的 \" 转义写法另用一条规则，值的内容不吞掉
   # 结束的 \"。引号没闭合时 jv / sq 会一直匹配到输入末尾（宁可多抹）。
+  # 值是数组时（12-10 用户裁定）整个数组抹成 [***]：元素是引号串（里面可以有 ]）、\" 这类转义
+  # 或别的字符，到第一个 ] 为止；没闭合就抹到输入末尾。嵌套数组只抹到内层的 ]。
+  arr="\\[([^]\"'\\\\]|\\\\.|${jv}|${sq})*(\\]|\$)"
   for k in "${kw[@]}"; do
     exprs+=(-e "s/([\"'][A-Za-z0-9_. -]*${k}[A-Za-z0-9_. -]*[\"'][[:space:]]*:[[:space:]]*)${jv}/\\1\"***\"/g")
     exprs+=(-e "s/([\"'][A-Za-z0-9_. -]*${k}[A-Za-z0-9_. -]*[\"'][[:space:]]*:[[:space:]]*)${sq}/\\1'***'/g")
     exprs+=(-e "s/([\"'][A-Za-z0-9_. -]*${k}[A-Za-z0-9_. -]*[\"'][[:space:]]*:[[:space:]]*)[0-9]+/\\1***/g")
     exprs+=(-e "s/((${jvq})[A-Za-z0-9_. -]*${k}[A-Za-z0-9_. -]*(${jvq})[[:space:]]*:[[:space:]]*)[0-9]+/\\1***/g")
     exprs+=(-e "s/((${jvq})[A-Za-z0-9_. -]*${k}[A-Za-z0-9_. -]*(${jvq})[[:space:]]*:[[:space:]]*)(\\\\\")${evc}(\\\\\"|$)/\\1\\4***\\6/g")
+    exprs+=(-e "s/((${jvq}|')[A-Za-z0-9_. -]*${k}[A-Za-z0-9_. -]*(${jvq}|')[[:space:]]*:[[:space:]]*)${arr}/\\1[***]/g")
   done
   exprs+=(-e "s/${pwdeq}/=/g")              # 还原 PWD / OLDPWD 的等号
 
@@ -103,6 +125,8 @@ scrub() {
   # 只抹值、保留键名与冒号。请求头的 scheme（Basic / Bearer …）原样保留——否则第二段的 Bearer
   # 规则就找不到关键字，后面的令牌会漏出来。
   exprs2=()
+  ck="[^[:space:];\"'=]+"                                  # Cookie 的名字
+  ckv="=(\"[^\"[:space:]]*\"|[^[:space:];\"']*)"           # =值：值可以是不含空白的双引号串
   yscheme='(([Bb][Aa][Ss][Ii][Cc]|[Bb][Ee][Aa][Rr][Ee][Rr]|[Dd][Ii][Gg][Ee][Ss][Tt]|[Nn][Ee][Gg][Oo][Tt][Ii][Aa][Tt][Ee])[[:space:]]+)?'
   for k in "${kw[@]}"; do
     exprs2+=(-e "s/(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*${k}[A-Za-z0-9_.-]*[[:space:]]*:[[:space:]]+)${yscheme}(\"[^\"]*\"|'[^']*'|[^ ${nl},};\"']+)/\\1\\2\\3***/g")
@@ -111,11 +135,14 @@ scrub() {
   sed -E -e ':a' -e '$!{N;ba' -e '}' -e "s/\\n/${nl}/g" "${exprs[@]}" -e "s/${nl}/\\
 /g" |
   # 第二段：令牌前缀、请求头、YAML 键值、curl -u 与 sshpass / mysql 的密码参数。
-  #   - curl -u / --user：冒号前的用户名允许 $NAME 与完整的 ${NAME}，但不认未闭合的 ${NAME:-…
+  #   - curl -u / --user：-u 可以并在别的短选项后面（-su / -fsSLu，12-10 用户裁定）；
+  #     冒号前的用户名允许 $NAME 与完整的 ${NAME}，但不认未闭合的 ${NAME:-…
   #     ——bash -u "${CLAUDE_CONFIG_DIR:-…}/x" 里的 -u 是 nounset，不是 curl，路径不能被当成
   #     user:pass 抹掉；带引号的 user:pass 按开头那个引号配对、抹到同一种引号为止（密码里可以有
   #     另一种引号）。
   #   - Bearer / Basic 与 scheme、请求头的冒号两侧都允许一个或多个空白（制表符也算）。
+  #   - Cookie 请求头（12-10 用户裁定；Set-Cookie 同样命中）：值整段抹成 ***——第一个词，加上
+  #     后面用「; 」接着的 名字=值（a=1; b=2）。「; bash …」这种不是 名字=值 的不算，命令留下。
   #   - sshpass 的 -p 值（-p 值 / -p值）；mysql 系的 -p值（不带空格才是密码）与 --password=值
   #     （后者由第一段的 --flag 规则处理）。-p 在别的命令里常是端口，不在这里抹。
   sed -E \
@@ -134,11 +161,12 @@ scrub() {
     -e "s/([Xx]-[Aa][Pp][Ii]-[Kk][Ee][Yy][[:space:]]*:?[[:space:]]*)([\"'][^\"']*[\"']|[^ \";']+)/\\1***/g" \
     -e "s/(([Aa][Pp][Ii]-[Kk][Ee][Yy]|[Xx]-[Aa][Uu][Tt][Hh]-[Tt][Oo][Kk][Ee][Nn])[[:space:]]*:[[:space:]]*)([\"'][^\"']*[\"']|[^ \";']+)/\\1***/g" \
     -e "s/([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][[:space:]]*:[[:space:]]*([A-Za-z]+[[:space:]]+)?)([\"'][^\"']*[\"']|[^ \";']+)/\\1***/g" \
+    -e "s/([Cc][Oo][Oo][Kk][Ii][Ee][[:space:]]*:[[:space:]]*)${ck}(${ckv})?([[:space:]]*;[[:space:]]*${ck}${ckv})*/\\1***/g" \
     -e "s/([Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)([\"'][^\"']*[\"']|[^ \"';]+)/\\1***/g" \
     -e "s/([Bb][Aa][Ss][Ii][Cc][[:space:]]+)([\"'][^\"']*[\"']|[^ \"';]+)/\\1***/g" \
-    -e "s/(^|[[:space:]])(-u|--user)([[:space:]]*=?[[:space:]]*)(${uusr}:)(\"[^\"]*\"|'[^']*'|[^ ${nl};\"']+)/\\1\\2\\3\\4***/g" \
-    -e "s/(^|[[:space:]])(-u|--user)([[:space:]]*=?[[:space:]]*)(\")(${uusr}:)[^\"]*(\")/\\1\\2\\3\\4\\5***\\7/g" \
-    -e "s/(^|[[:space:]])(-u|--user)([[:space:]]*=?[[:space:]]*)(')(${uusr}:)[^']*(')/\\1\\2\\3\\4\\5***\\7/g" \
+    -e "s/(^|[[:space:]])(-[A-Za-z0-9]*u|--user)([[:space:]]*=?[[:space:]]*)(${uusr}:)(\"[^\"]*\"|'[^']*'|[^ ${nl};\"']+)/\\1\\2\\3\\4***/g" \
+    -e "s/(^|[[:space:]])(-[A-Za-z0-9]*u|--user)([[:space:]]*=?[[:space:]]*)(\")(${uusr}:)[^\"]*(\")/\\1\\2\\3\\4\\5***\\7/g" \
+    -e "s/(^|[[:space:]])(-[A-Za-z0-9]*u|--user)([[:space:]]*=?[[:space:]]*)(')(${uusr}:)[^']*(')/\\1\\2\\3\\4\\5***\\7/g" \
     -e 's/((^|[[:space:];|&(/])sshpass([[:space:]]+-[A-Za-z][^[:space:];"]*)*[[:space:]]+-p[[:space:]]*)([^[:space:];"]+)/\1***/g' \
     -e 's/((^|[[:space:];|&(/])(mysql|mariadb|mysqldump|mysqladmin)([[:space:]]+[^[:space:];"]*)*[[:space:]]+-p)([^[:space:];"]+)/\1***/g' \
     -e "s/([?&#])([A-Za-z0-9_.-]+)=[^ ;\"&#']+/\\1\\2=***/g" \

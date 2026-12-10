@@ -4,6 +4,7 @@ sec 缓存与后台任务
 SLT=$F_slt; src_note=""                 # 缓存根由渲染脚本自述；显式 CLAUDE_SL_TMP 时注明来源
 [ "$F_slt_explicit" = 1 ] && src_note="（CLAUDE_SL_TMP）"
 SLT_OK=$F_slt_ok                        # 可不可用由渲染脚本说了算；下面只负责解释为什么不可用
+SLT_WHY=缓存根不可用                    # 后面各项 SKIP 的理由；默认根还没创建时不算「不可用」
 if [ "$SLT_OK" = 1 ]; then
   res PASS 缓存/根 "$SLT$src_note"
 elif [ -L "$SLT" ]; then
@@ -14,6 +15,7 @@ elif [ ! -e "$SLT" ]; then
       "mkdir -m 700 \"$SLT\"，或取消 CLAUDE_SL_TMP"
   else
     res SKIP 缓存/根 "$SLT 不存在；首次后台刷新会以 0700 创建"
+    SLT_WHY=缓存根还没创建
   fi
 elif [ ! -d "$SLT" ]; then
   res FAIL 缓存/根 "$SLT$src_note 存在但不是目录" "删掉它：rm -f \"$SLT\"（下次刷新重建）"
@@ -30,7 +32,7 @@ if [ "$SLT_OK" = 1 ]; then
       "chmod 700 \"$SLT\""
   fi
 else
-  res SKIP 缓存/权限 "缓存根不可用"
+  res SKIP 缓存/权限 "$SLT_WHY"
 fi
 
 # 色板：路径、期望首行、此刻能不能上色都由渲染脚本自述（终端键只为显示从文件名里取）
@@ -40,7 +42,7 @@ PKEY=${tc##*/claude-sl-theme-}; PKEY=${PKEY%.cache}
 PKEY=${PKEY//_c/}; PKEY=${PKEY//_s/ }; PKEY=${PKEY//_d//}; PKEY=${PKEY//_u/_}
 COLOUR_OK=0     # 渲染侧此刻能不能上色（不看终端色深；色深见 环境/终端）
 if [ "$SLT_OK" != 1 ]; then
-  res SKIP 缓存/色板 "缓存根不可用"
+  res SKIP 缓存/色板 "$SLT_WHY"
 elif [ ! -e "$tc" ]; then
   res WARN 缓存/色板 "本终端（${PKEY}）没有色板缓存：整行会无色，等下一轮后台刷新（约 2 秒）" \
     "若持续无色，检查 环境/python3 与 缓存/退避"
@@ -195,7 +197,7 @@ while [ "$i" -le "$n_stale" ]; do
   i=$((i + 1))
 done
 if [ "$SLT_OK" != 1 ]; then
-  res SKIP 缓存/token "缓存根不可用"
+  res SKIP 缓存/token "$SLT_WHY"
 elif [ "$tok_link" -gt 0 ]; then
   res WARN 缓存/token "有 $tok_link 个 token 缓存是符号链接，渲染会拒绝读取" "rm -f \"$SLT\"/claude-sl-tok-*"
 elif [ "$tok_n" = 0 ]; then
@@ -258,7 +260,7 @@ fi
 # 状态页缓存：只报年龄，不主动拉取（默认不联网）。缺失 / status_page=off 都是 SKIP。
 stf="${SLT}/claude-sl-status.cache"
 if [ "$SLT_OK" != 1 ]; then
-  res SKIP 缓存/状态页 "缓存根不可用"
+  res SKIP 缓存/状态页 "$SLT_WHY"
 elif [ "$C_PAGE" = off ]; then
   res SKIP 缓存/状态页 "配置 status_page = off，不使用状态页"
 elif [ ! -e "$stf" ] && [ ! -L "$stf" ]; then
@@ -331,7 +333,7 @@ EOF
 done
 fi
 if [ "$SLT_OK" != 1 ]; then
-  res SKIP 缓存/锁 "缓存根不可用"
+  res SKIP 缓存/锁 "$SLT_WHY"
 elif [ -n "$lock_full" ]; then
   res FAIL 缓存/锁 "锁目录非空（含异常文件）${lock_full}：渲染侧只清 owner 后 rmdir，永远删不掉，后台刷新会一直退出（不会自愈）" \
     "rm -rf \"$SLT\"/claude-sl-lock-*"
@@ -356,7 +358,7 @@ sstate=$P_state                         # 面板脚本自述的状态文件路�
 if [ "$P_state_explicit" = 1 ]; then
   res SKIP 缓存/面板状态 "CLAUDE_SUBAGENT_SL_STATE 指定了文件，归属与生命周期由调用方负责"
 elif [ "$SLT_OK" != 1 ]; then
-  res SKIP 缓存/面板状态 "缓存根不可用"
+  res SKIP 缓存/面板状态 "$SLT_WHY"
 elif [ ! -e "$sstate" ] && [ ! -L "$sstate" ]; then
   res SKIP 缓存/面板状态 "暂无面板状态（还没渲染过 subagent 行）"
 elif [ -L "$sstate" ] || [ ! -f "$sstate" ]; then
@@ -381,7 +383,7 @@ plock="$sstate.lock"; pmark="$sstate.fail"
 if [ "$P_state_explicit" = 1 ]; then
   res SKIP 缓存/面板锁 "CLAUDE_SUBAGENT_SL_STATE 指定了状态文件，锁由调用方负责"
 elif [ "$SLT_OK" != 1 ]; then
-  res SKIP 缓存/面板锁 "缓存根不可用"
+  res SKIP 缓存/面板锁 "$SLT_WHY"
 elif [ -L "$plock" ] || { [ -e "$plock" ] && [ ! -d "$plock" ]; }; then
   res WARN 缓存/面板锁 "面板锁路径被普通文件或符号链接占住（面板每轮会先清掉再抢锁）" \
     "反复出现时检查缓存目录；手工处理：rm -f \"$plock\""
@@ -439,7 +441,10 @@ if [ "$SLT_OK" = 1 ]; then
   fi
 fi
 
-if [ "$SLT_OK" != 1 ]; then
+if [ "$SLT_OK" != 1 ] && [ "$SLT_WHY" != 缓存根不可用 ]; then
+  # 默认根还没创建：与 缓存/根 的说法一致（此前这里说「整轮放弃写缓存」，与「首次刷新会创建」矛盾）
+  res SKIP 缓存/后台刷新 "${SLT_WHY}，首次后台刷新会创建它再写缓存"
+elif [ "$SLT_OK" != 1 ]; then
   res SKIP 缓存/后台刷新 "缓存根不可用，后台刷新会整轮放弃写缓存"
 elif [ -z "$py" ]; then
   res SKIP 缓存/后台刷新 "python3 缺失：后台刷新算不了 token 与色板（见 环境/python3）"

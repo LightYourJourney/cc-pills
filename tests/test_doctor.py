@@ -51,6 +51,50 @@ def run_scrub(text, bash=BASE_BASH, sed=None):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+def blocks_wal_ro(py):
+    """py 链接的 SQLite 以 mode=ro 打不打得开「WAL 模式、没有旁文件」的库：macOS 自带的 python3
+    链接苹果的 SQLite，打不开；标准 SQLite 会自己建旁文件。只在自己的临时目录里试。"""
+    if not (py and os.access(py, os.X_OK)):
+        return False
+    d = tempfile.mkdtemp(prefix='ccpills-walq-')
+    try:
+        db = make_wal_db(os.path.join(d, 'p.db'))
+        code = ('import sqlite3, sys\n'
+                'try:\n'
+                '    c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)\n'
+                '    c.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()\n'
+                '    print("ok")\n'
+                'except sqlite3.Error:\n'
+                '    print("blocked")\n')
+        r = subprocess.run([py, '-I', '-c', code, db], capture_output=True, text=True, timeout=60)
+        return r.stdout.strip() == 'blocked'
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def make_wal_db(db, setup=None):
+    """建一个 WAL 模式、旁边没有 -wal / -shm 的库（CC Switch 退出后的样子）。苹果的 SQLite 关闭
+    连接后会把旁文件留下，所以统一再删一遍。"""
+    con = sqlite3.connect(db)
+    con.execute('PRAGMA journal_mode=WAL')
+    con.execute('CREATE TABLE IF NOT EXISTS proxy_request_logs (x)')
+    if setup:
+        setup(con)
+    con.commit()
+    con.close()
+    for suffix in ('-wal', '-shm'):
+        if os.path.exists(db + suffix):
+            os.unlink(db + suffix)
+    with open(db, 'rb') as f:
+        assert f.read(20)[18:20] == b'\x02\x02', '前提：库是 WAL 模式'
+    return db
+
+
+APPLE_PY = '/usr/bin/python3'       # macOS 自带（Xcode 命令行工具）的 python3，链接苹果的 SQLite
+
+
 def read_const(name, path=os.path.join(SRC, 'statusline-command.sh')):
     """从渲染脚本读常量：doctor 里的同一数值由契约测试守护，不在测试里重复硬编码。"""
     with open(path) as f:
@@ -168,8 +212,9 @@ class DoctorSandbox:
                 os.chmod(q, 0o600)
         return self.cache
 
-    def make_ccswitch(self, rows=(), columns='full'):
+    def make_ccswitch(self, rows=(), columns='full', wal=False):
         """建 CC Switch 库；rows=(id, app_type, is_current, [limit, [meta]])。
+        wal=True：WAL 模式且旁边没有 -wal / -shm（CC Switch 退出后的样子）。
 
         columns: full（含 meta）/ no_meta（旧库缺 meta 列）/ minimal（只到 is_current）/
         None（不建 providers 表）。代理日志表只被 COUNT(*)，不需要具体列。
@@ -178,8 +223,10 @@ class DoctorSandbox:
         os.makedirs(os.path.dirname(db), exist_ok=True)
         if os.path.exists(db):
             os.unlink(db)
+        if wal:
+            make_wal_db(db)
         con = sqlite3.connect(db)
-        con.execute('CREATE TABLE proxy_request_logs (x)')
+        con.execute('CREATE TABLE IF NOT EXISTS proxy_request_logs (x)')
         if columns:
             cols = {
                 'full': 'id TEXT, app_type TEXT, is_current INTEGER, limit_daily_usd REAL, meta TEXT',
@@ -191,6 +238,10 @@ class DoctorSandbox:
                 con.execute('INSERT INTO providers VALUES (' + ','.join('?' * len(row)) + ')', row)
         con.commit()
         con.close()
+        if wal:
+            for suffix in ('-wal', '-shm'):
+                if os.path.exists(db + suffix):
+                    os.unlink(db + suffix)
         return db
 
     def healthy(self, relay=False, tok_age=0):
@@ -1576,6 +1627,170 @@ class Doctor(unittest.TestCase):
                 self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'WARN')
                 self.assertIn('可归属', self.sb.detail(r, '数据/CCSwitch库'))
 
+    # ── 已安装副本不可读（chmod 000）────────────────────────────────────
+    @unittest.skipIf(os.geteuid() == 0, 'root 不受文件权限限制')
+    def test_unreadable_installed_copy_fails_with_chmod_advice(self):
+        """副本在但读不了：bash 读不进来，状态栏是空的。不能把 Permission denied 漏到 stderr，
+        不能说成「旧版，先重装」或「与仓库不一致」，结论不能是「可以工作」；修法是 chmod。"""
+        env = self.sb.healthy()
+        p = os.path.join(self.sb.dest, 'statusline-command.sh')
+        os.chmod(p, 0)
+        self.addCleanup(os.chmod, p, 0o755)
+        r = self.sb.run(env=env)
+        self.assertEqual(r.stderr, '', f'泄漏了 stderr：{r.stderr!r}')
+        first = r.stdout.splitlines()[0]
+        self.assertIn('不可读', first)
+        self.assertNotIn('旧版', r.stdout)
+        self.assertNotIn('重装', r.stdout)
+        for name in ('安装/副本-statusline-command.sh', '安装/statusLine'):
+            self.assertEqual(self.sb.status(r, name), 'FAIL', r.stdout)
+            self.assertIn('存在但不可读', self.sb.detail(r, name))
+        self.assertEqual(r.stdout.count(f'修：chmod u+r "{p}"'), 2, r.stdout)
+        self.assertEqual(self.sb.status(r, '数据/stdin'), 'SKIP', r.stdout)
+        self.assertIn('不可读', self.sb.detail(r, '数据/stdin'))
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn('可以工作', r.stdout)
+        self.assertIn('很可能不工作', r.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root 不受文件权限限制')
+    def test_unreadable_helper_copies_fail(self):
+        """tokens / theme 助手与面板脚本同理：读不了等于没装，报 FAIL 与 chmod，不说「与仓库不一致」。
+        中转站的限额探针此时改用仓库里的 tokens 助手，不把「助手读不了」说成「库打不开」。"""
+        env = self.sb.healthy(relay=True)
+        self.sb.make_ccswitch([('p1', 'claude', 1, 50, '{"limitDailyUsd": 50}')])
+        for name in ('statusline-tokens.py', 'statusline-theme.py', 'subagent-statusline.sh'):
+            with self.subTest(name=name):
+                p = os.path.join(self.sb.dest, name)
+                mode = os.stat(p).st_mode & 0o777
+                os.chmod(p, 0)
+                try:
+                    r = self.sb.run(env=env)
+                finally:
+                    os.chmod(p, mode)
+                self.assertEqual(r.stderr, '', f'泄漏了 stderr：{r.stderr!r}')
+                self.assertEqual(self.sb.status(r, f'安装/副本-{name}'), 'FAIL', r.stdout)
+                self.assertIn('存在但不可读', self.sb.detail(r, f'安装/副本-{name}'))
+                self.assertIn(f'修：chmod u+r "{p}"', r.stdout)
+                self.assertNotIn('不一致', r.stdout)
+                self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'PASS', r.stdout)
+                self.assertEqual(self.sb.status(r, '安装/subagentStatusLine'),
+                                 'FAIL' if name == 'subagent-statusline.sh' else 'PASS', r.stdout)
+                self.assertEqual(r.returncode, 1)
+
+    # ── 默认缓存根还没创建：各项说法要一致 ──────────────────────────────
+    def test_uncreated_default_root_is_not_called_unusable(self):
+        """默认根还没创建时 缓存/根 说「首次后台刷新会创建」，后面各项就不能再说「缓存根不可用」
+        「后台刷新会整轮放弃写缓存」。显式 CLAUDE_SL_TMP 不存在才是不可用（不会代建），文案照旧。"""
+        self.sb.install()
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '缓存/根'), 'SKIP')
+        self.assertIn('首次后台刷新会以 0700 创建', self.sb.detail(r, '缓存/根'))
+        cache = {k: v for k, v in self.sb.checks(r).items() if k.startswith('缓存/')}
+        for name in ('缓存/权限', '缓存/色板', '缓存/token', '缓存/状态页', '缓存/锁', '缓存/面板状态',
+                     '缓存/面板锁', '缓存/后台刷新'):
+            self.assertEqual(cache[name][0], 'SKIP', r.stdout)
+            self.assertIn('缓存根还没创建', cache[name][1])
+        for name, (_, detail) in cache.items():
+            self.assertNotIn('不可用', detail, name)
+            self.assertNotIn('放弃', detail, name)
+        self.assertIn('首次后台刷新会创建', cache['缓存/后台刷新'][1])
+        r = self.sb.run(env={'CLAUDE_SL_TMP': os.path.join(self.sb.d, 'missing-slt')})
+        self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL')
+        self.assertIn('后台刷新不会创建', self.sb.detail(r, '缓存/根'))
+        self.assertEqual(self.sb.detail(r, '缓存/后台刷新'), '缓存根不可用，后台刷新会整轮放弃写缓存')
+        for name in ('缓存/权限', '缓存/色板', '缓存/token', '缓存/状态页', '缓存/锁', '缓存/面板状态',
+                     '缓存/面板锁'):
+            self.assertEqual(self.sb.detail(r, name), '缓存根不可用')
+
+    # ── 苹果 SQLite：只读打不开没有旁文件的 WAL 库 ───────────────────────
+    def apple_python_env(self, env):
+        """PATH 里的 python3 换成 macOS 自带的那个（链接苹果的 SQLite）；本机没有这个限制就跳过。"""
+        if not blocks_wal_ro(APPLE_PY):
+            self.skipTest(f'{APPLE_PY} 没有苹果 SQLite 的只读限制（不是 macOS，或没装命令行工具）')
+        b = os.path.join(self.sb.d, 'applebin')
+        os.makedirs(b, exist_ok=True)
+        self.sb.fake(b, 'python3', f'#!/bin/sh\nexec {APPLE_PY} "$@"\n')
+        return dict(env, PATH=b + os.pathsep + BASE_PATH)
+
+    def test_apple_sqlite_cannot_read_wal_ledger_without_side_files(self):
+        """12-10 用户裁定：账本是 WAL 模式、旁边没有 -wal，而 python3 链接的是苹果的 SQLite 时，
+        只读打不开，费用悄悄回落成 $x*。诊断要说出原因和两条出路；判断过程不能在账本旁边留下
+        任何文件，也不改账本。"""
+        env = self.apple_python_env(self.sb.healthy(relay=True))
+        db = self.sb.make_ccswitch([('p1', 'claude', 1, 50, '{"limitDailyUsd": 50}')], wal=True)
+        with open(db, 'rb') as f:
+            before = f.read()
+        r = self.sb.run(env=env)
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'WARN', r.stdout)
+        d = self.sb.detail(r, '数据/CCSwitch库')
+        for s in ('WAL', '-wal', '只读', '苹果', '$x*'):
+            self.assertIn(s, d)
+        self.assertRegex(r.stdout, r'修：打开 CC Switch.*python3 指向非系统自带的 python')
+        self.assertNotIn('无法只读打开', r.stdout)
+        self.assertEqual(os.listdir(os.path.dirname(db)), ['cc-switch.db'], '账本旁边多了文件')
+        with open(db, 'rb') as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(r.stderr, '')
+        self.assertEqual(r.returncode, 0, r.stdout)
+        # 探测用的 python 不能被当前目录里的同名模块带偏（诊断通常就在用户的项目目录里跑）
+        proj = os.path.join(self.sb.d, 'proj')
+        os.makedirs(proj)
+        with open(os.path.join(proj, 'sqlite3.py'), 'w') as f:
+            f.write('raise ImportError("项目里的同名模块")\n')
+        r = subprocess.run([BASE_BASH, DOCTOR], capture_output=True, text=True, cwd=proj,
+                           env=dict(self.sb.env, **env), timeout=120)
+        self.assertIn('WAL', self.sb.detail(r, '数据/CCSwitch库'), r.stdout)
+
+    def test_apple_sqlite_hint_needs_a_wal_ledger_without_wal_file(self):
+        """同一个 python3，账本不是 WAL、或 -wal 在（CC Switch 开着）时读得了：不出提示，照常判限额。
+        账本不存在 / 订阅模式也不出提示。"""
+        env = self.apple_python_env(self.sb.healthy(relay=True))
+        row = ('p1', 'claude', 1, 50, '{"limitDailyUsd": 50}')
+        db = self.sb.make_ccswitch([row])                       # 不是 WAL
+        r = self.sb.run(env=env)
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'PASS', r.stdout)
+        db = self.sb.make_ccswitch([row], wal=True)             # WAL，写连接开着：-wal 在
+        writer = sqlite3.connect(db)
+        try:
+            writer.execute('INSERT INTO proxy_request_logs VALUES (1)')
+            writer.commit()
+            self.assertTrue(os.path.exists(db + '-wal'), '前提：写连接开着时 -wal 在')
+            r = self.sb.run(env=env)
+        finally:
+            writer.close()
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'PASS', r.stdout)
+        self.assertNotIn('WAL', r.stdout)
+        for suffix in ('', '-wal', '-shm'):
+            if os.path.exists(db + suffix):
+                os.unlink(db + suffix)
+        with open(db, 'wb') as f:                               # 第 18–19 字节凑巧是 02 02 的非 SQLite 文件
+            f.write(b'\x02' * 4096)
+        r = self.sb.run(env=env)
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'WARN', r.stdout)
+        self.assertIn('无法只读打开', self.sb.detail(r, '数据/CCSwitch库'))
+        self.assertNotIn('WAL', r.stdout)
+        os.unlink(db)
+        r = self.sb.run(env=env)                                # 账本不存在
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'WARN', r.stdout)
+        self.assertIn('未找到', self.sb.detail(r, '数据/CCSwitch库'))
+        self.assertNotIn('WAL', r.stdout)
+        db = self.sb.make_ccswitch([row], wal=True)             # 订阅模式：根本不看账本
+        r = self.sb.run(env={k: v for k, v in env.items() if k != 'ANTHROPIC_BASE_URL'})
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'SKIP', r.stdout)
+        self.assertNotIn('WAL', r.stdout)
+        self.assertEqual(os.listdir(os.path.dirname(db)), ['cc-switch.db'])
+
+    def test_standard_sqlite_reads_wal_ledger_without_hint(self):
+        """python3 链接标准 SQLite 时，没有旁文件的 WAL 账本只读打得开（与渲染同一种访问）：
+        不出苹果 SQLite 的提示，照常判限额。"""
+        if blocks_wal_ro(shutil.which('python3')):
+            self.skipTest('PATH 里的 python3 就是带苹果 SQLite 限制的那个')
+        env = self.sb.healthy(relay=True)
+        self.sb.make_ccswitch([('p1', 'claude', 1, 50, '{"limitDailyUsd": 50}')], wal=True)
+        r = self.sb.run(env=env)
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'PASS', r.stdout)
+        self.assertNotIn('WAL', r.stdout)
+
     def test_billing_mode_is_unknown_without_stdin(self):
         self.sb.healthy()
         r = self.sb.run()
@@ -2056,6 +2271,142 @@ class Doctor(unittest.TestCase):
         plain = 'https://x/bot123:short robot123:AAH-abc_DEFghiJKLmnoPQR'
         self.assertEqual(self.assert_scrub(plain), plain)
 
+    def test_scrub_curl_user_in_combined_short_options(self):
+        """12-10 用户裁定：-u 并在其他短选项后面（curl -su / -fsSLu）同样只抹冒号后的密码，
+        带引号、$USER 用户名的写法与独立的 -u 一致。"""
+        cases = (
+            ('curl -su user:hunter2 https://x', 'curl -su user:*** https://x'),
+            ('curl -fsSLu user:hunter2 https://x', 'curl -fsSLu user:*** https://x'),
+            ("curl -sSu 'user:hun ter2' https://x", "curl -sSu 'user:***' https://x"),
+            ('curl -4su "$USER:hunter2" https://x', 'curl -4su "$USER:***" https://x'),
+        )
+        for text, want in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.assert_scrub(text, absent=('hunter2', 'ter2')), want)
+        # 反例：短选项里没有 u、没有冒号、双横线长选项、词中间的 -su 都不动；bash -eu 后面
+        # ${CLAUDE_CONFIG_DIR:-…} 的路径与 bash -u 一样必须原样留下
+        for plain in ('curl -sS user:hunter2', 'curl -su user https://x', 'tool --menu a:b',
+                      'foo-su user:hunter2',
+                      'bash -eu "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"'):
+            with self.subTest(plain=plain):
+                self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_cookie_header(self):
+        """12-10 用户裁定：Cookie 请求头的值整段抹掉（多值 a=1; b=2 一起），引号与后面的命令保留。"""
+        cases = (
+            ('Cookie: session=abc123', 'Cookie: ***'),
+            ("curl -H 'Cookie: a=v1x; b=v2y' https://x/p", "curl -H 'Cookie: ***' https://x/p"),
+            ('curl -H "COOKIE:sid=s3cr3t" https://x/p', 'curl -H "COOKIE:***" https://x/p'),
+            ('cookie: sid=s3cr3t; bash /wrong/statusline-command.sh',
+             'cookie: ***; bash /wrong/statusline-command.sh'),
+            ('Set-Cookie: sid=abc123; Path=/; HttpOnly', 'Set-Cookie: ***; HttpOnly'),
+            ('Cookie: opaque123 next', 'Cookie: *** next'),
+            ('Cookie: a=v1x ;b=v2y x', 'Cookie: *** x'),
+        )
+        for text, want in cases:
+            with self.subTest(text=text):
+                self.assertEqual(
+                    self.assert_scrub(text, absent=('abc123', 'v1x', 'v2y', 's3cr3t', 'opaque123')), want)
+        # 反例：不是请求头（后面没有冒号）的 cookie 字样不动
+        plain = 'curl --cookie-jar /tmp/jar.txt cookie-file.txt Cookies: none; eat a cookie now'
+        self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_append_assignment(self):
+        """12-10 用户裁定：KEY+=值 与 KEY=值 同样抹；整名 PWD / OLDPWD 的 += 仍是路径。"""
+        self.assert_scrub(
+            'API_KEY+=abc123 export DB_PASSWORD+=pw456; GITHUB_PAT+=pat789 AUTH+=au000',
+            present=('API_KEY+=***', 'DB_PASSWORD+=***', 'GITHUB_PAT+=***', 'AUTH+=***'),
+            absent=('abc123', 'pw456', 'pat789', 'au000'))
+        # 反例：名字不在名单里的 += 不动
+        plain = 'COUNT+=1 PATH+=:/keep/bin PWD+=/sub OLDPWD+=/x COMPAT+=keep'
+        self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_single_dash_flags(self):
+        """12-10 用户裁定：单横线的 Go 风格参数 -token / -password / -secret / -key（含 -api-key
+        这类以 - / _ 接关键词的复合名）后面空格分隔的值要抹；openssl -key <路径> 的路径也被抹
+        是已接受的代价。"""
+        self.assertEqual(
+            self.assert_scrub('tool -token abc123 -password hunter2 -secret s3cr3t -key k3yv run',
+                              absent=('abc123', 'hunter2', 's3cr3t', 'k3yv')),
+            'tool -token *** -password *** -secret *** -key *** run')
+        self.assertEqual(
+            self.assert_scrub('tool -api-key ak111 -auth_token at222 -TOKEN "a b" next\n-key k333 x',
+                              absent=('ak111', 'at222', 'a b', 'k333')),
+            'tool -api-key *** -auth_token *** -TOKEN *** next\n-key *** x')
+        self.assertEqual(self.assert_scrub('openssl rsa -key /etc/ssl/server.pem -out x',
+                                           absent=('server.pem',)),
+                         'openssl rsa -key *** -out x')
+        self.assertEqual(self.assert_scrub('OPTS="-token abc123 -x" y', absent=('abc123',)),
+                         'OPTS="-token *** -x" y')
+        # 反例：词中间的 -key / -token（不是参数）、只是以关键词开头的参数名、后面没有值
+        plain = 'ssh-key path my-token abc -keyboard us -tokenizer x -keys list -k v -monkey 1 -token'
+        self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_json_array_values(self):
+        """12-10 用户裁定：名单内的键跟数组值时整个数组抹成 [***]（元素个数不限，字符串里可以
+        有 ]，没闭合就抹到末尾），数组后面的结构保留。"""
+        cases = (
+            ('{"api_key":["abc123"]}', '{"api_key":[***]}'),
+            ('{"tokens": ["t1x", "t2y"], "path": "/keep/me"}', '{"tokens": [***], "path": "/keep/me"}'),
+            ("{'api_key': ['abc123']}", "{'api_key': [***]}"),
+            ('{"secret":[12345678, "ab]cd"],"n":1}', '{"secret":[***],"n":1}'),
+            ('echo "{\\"api_key\\": [\\"abc123\\"]}" rest', 'echo "{\\"api_key\\": [***]}" rest'),
+            ('{"api_key":["abc123', '{"api_key":[***]'),
+        )
+        for text, want in cases:
+            with self.subTest(text=text):
+                self.assertEqual(
+                    self.assert_scrub(text, absent=('abc123', 't1x', 't2y', '12345678', 'cd"')), want)
+        # 反例：键名不在名单里的数组不动
+        plain = '{"paths":["/keep/me"],"args":["--x","y"]}'
+        self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_empty_assignment_keeps_the_next_word(self):
+        """12-10 用户裁定：等号后面紧跟空白时值为空，后面的词是命令不是口令（此前
+        ANTHROPIC_API_KEY= bash x 被抹成 ANTHROPIC_API_KEY=*** x）；制表符与空格一样是分隔符。
+        代价是 key= 值（等号前没有空格、后面有）的口令会漏，已接受。"""
+        for plain in ('ANTHROPIC_API_KEY= bash x', 'TOKEN=\tbash x', 'GITHUB_PAT= gh x',
+                      'DB_PASSWORD=  ', 'API_KEY=\nbash x'):
+            with self.subTest(plain=plain):
+                self.assertEqual(self.assert_scrub(plain), plain)
+        self.assertEqual(self.assert_scrub('A_KEY=v1x\tbash x', absent=('v1x',)), 'A_KEY=***\tbash x')
+        self.assertEqual(self.assert_scrub('--token v1x\tbash x', absent=('v1x',)),
+                         '--token ***\tbash x')
+        # 两边都有空格、两边都没有、只有前面有：仍然抹
+        self.assertEqual(
+            self.assert_scrub('key = v1x K_KEY=v2y privatekey =v3z GH_PAT = v4w AUTH=v5u pwd\t=\tv6t',
+                              absent=('v1x', 'v2y', 'v3z', 'v4w', 'v5u', 'v6t')),
+            'key =*** K_KEY=*** privatekey =*** GH_PAT =*** AUTH=*** pwd\t=***')
+
+    def test_scrub_every_github_prefix(self):
+        """gho_ / ghu_ / ghs_ / ghr_ 与 ghp_ 一样抹（此前只有 ghp_ 有用例，名单收窄成 gh[p] 测不出来）。"""
+        tail = 'abcdefghijklmnop1234'
+        for p in 'opusr':
+            with self.subTest(prefix=p):
+                self.assertEqual(self.assert_scrub(f'x gh{p}_{tail} y', absent=(tail,)), f'x gh{p}_*** y')
+        # 反例：名单外的前缀、太短的不动
+        plain = f'ghx_{tail} gho_short'
+        self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_yaml_value_keeps_digest_and_negotiate_scheme(self):
+        """键值写法里 Digest / Negotiate 与 Basic / Bearer 一样只是 scheme：保留它、抹后面的凭据
+        （不认的话 scheme 被当成值抹掉，真正的凭据原样留下）。"""
+        for scheme, cred in (('Digest', 'dGVzdDEyMw'), ('NEGOTIATE', 'YIIabc123'), ('negotiate', 'YIIabc123')):
+            with self.subTest(scheme=scheme):
+                self.assertEqual(self.assert_scrub(f'auth_header: {scheme} {cred}', absent=(cred,)),
+                                 f'auth_header: {scheme} ***')
+        self.assertEqual(self.assert_scrub('Authorization: Digest dGVzdDEyMw', absent=('dGVzdDEyMw',)),
+                         'Authorization: Digest ***')
+
+    def test_scrub_url_fragment_parameters(self):
+        """# 后面的参数（OAuth 回调把令牌放在 fragment 里）与 ? / & 后面的一样只抹值。"""
+        self.assertEqual(
+            self.assert_scrub('https://x/cb#code=abc123&state=xyz789 next', absent=('abc123', 'xyz789')),
+            'https://x/cb#code=***&state=*** next')
+        # 反例：# 后面不是「名字=值」的不动
+        plain = 'https://x/page#section-2 # comment'
+        self.assertEqual(self.assert_scrub(plain), plain)
+
     def test_no_network(self):
         self.sb.install()
         marker = os.path.join(self.sb.d, 'curl-was-called')
@@ -2424,6 +2775,100 @@ class Doctor(unittest.TestCase):
         r = self.sb.run(env={'ANTHROPIC_BASE_URL': 'https://user:pass@relay.example/v1'})
         self.assertNotIn('user:pass', r.stdout)
         self.assertIn('relay.example', r.stdout)
+
+    # ── 变异审查补的缺口（12-10）：这些分支此前没有任何断言 ─────────────
+    def test_missing_curl_warns_unless_status_page_is_off(self):
+        """curl 只有状态页用：没有 curl 而 status_page = on 是 WARN；配了 off 就不需要它（SKIP）；
+        有 curl 是 PASS。"""
+        self.sb.healthy()
+        nocurl = self.sb.minimal_path()
+        self.assertFalse(os.path.exists(os.path.join(nocurl, 'curl')), '前提：临时 bin 里没有 curl')
+        r = self.sb.run(env={'PATH': nocurl})
+        self.assertEqual(self.sb.status(r, '环境/curl'), 'WARN', r.stdout)
+        self.assertIn('status_page = on', self.sb.detail(r, '环境/curl'))
+        self.assertEqual(self.sb.status(self.sb.run(), '环境/curl'), 'PASS')
+        with open(os.path.join(self.sb.cfg, 'claude-statusline.conf'), 'w') as f:
+            f.write('status_page = off\n')
+        for path in (nocurl, BASE_PATH):
+            self.assertEqual(self.sb.status(self.sb.run(env={'PATH': path}), '环境/curl'), 'SKIP')
+
+    def test_missing_git_warns_and_skips_git_cache(self):
+        """没有 git 只是少分支 / 目录状态项：环境/git 报 WARN（不是 FAIL），缓存/git 跟着 SKIP。"""
+        self.sb.healthy()
+        b = self.sb.minimal_path()
+        os.unlink(os.path.join(b, 'git'))
+        r = self.sb.run(env={'PATH': b})
+        self.assertEqual(self.sb.status(r, '环境/git'), 'WARN', r.stdout)
+        self.assertEqual(self.sb.status(r, '缓存/git'), 'SKIP', r.stdout)
+        self.assertIn('git 不可用', self.sb.detail(r, '缓存/git'))
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '环境/git'), 'PASS', r.stdout)
+
+    def test_terminal_colour_depth_is_reported(self):
+        """色深由渲染脚本按 COLORTERM / TERM 判：真彩与 256 色是 PASS，判成无色（状态栏退化成
+        纯文本）是 WARN。"""
+        self.sb.healthy()
+        for env, status, word in (({'COLORTERM': 'truecolor', 'TERM': 'xterm'}, 'PASS', '真彩'),
+                                  ({'COLORTERM': '', 'TERM': 'xterm-256color'}, 'PASS', '256 色'),
+                                  ({'COLORTERM': '', 'TERM': 'dumb'}, 'WARN', '无色')):
+            with self.subTest(env=env):
+                r = self.sb.run(env=env)
+                self.assertEqual(self.sb.status(r, '环境/终端'), status, r.stdout)
+                self.assertIn(word, self.sb.detail(r, '环境/终端'))
+
+    def test_transcript_that_is_not_a_readable_file_fails(self):
+        """--transcript 指到目录（或读不了的文件）时存在性检查会通过，仍要报 FAIL。"""
+        self.sb.install()
+        r = self.sb.run('--transcript', self.sb.d)
+        self.assertEqual(self.sb.status(r, '数据/transcript'), 'FAIL', r.stdout)
+        self.assertIn('不是可读的普通文件', self.sb.detail(r, '数据/transcript'))
+        if os.geteuid() != 0:                       # root 不受文件权限限制
+            p = os.path.join(self.sb.d, 's.jsonl')
+            with open(p, 'w') as f:
+                f.write('{"x":1}\n')
+            os.chmod(p, 0)
+            self.addCleanup(os.chmod, p, 0o600)
+            r = self.sb.run('--transcript', p)
+            self.assertEqual(self.sb.status(r, '数据/transcript'), 'FAIL', r.stdout)
+            self.assertEqual(r.stderr, '')
+
+    def test_password_with_at_sign_is_not_shown_as_host(self):
+        """密码里有未编码的 @：要去掉最后一个 @ 之前的全部，只去到第一个 @ 会把密码后半截当 host。"""
+        self.sb.healthy()
+        r = self.sb.run(env={'ANTHROPIC_BASE_URL': 'https://usr:p@ss@relay.example/v1'})
+        self.assertIn('ANTHROPIC_BASE_URL=relay.example（', self.sb.detail(r, '数据/CCSwitch库'))
+        self.assertNotIn('ss@', r.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root 不受文件权限限制')
+    def test_ledger_without_read_permission_says_so(self):
+        """账本是好的、只是没有读权限：要说「不可读」并给 chmod，不能笼统说「无法只读打开、确认
+        是不是 SQLite 库」。"""
+        env = self.sb.healthy(relay=True)
+        db = self.sb.make_ccswitch([('p1', 'claude', 1, 50, '{"limitDailyUsd": 50}')])
+        os.chmod(db, 0)
+        self.addCleanup(os.chmod, db, 0o600)
+        r = self.sb.run(env=env)
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'WARN', r.stdout)
+        self.assertIn('不可读', self.sb.detail(r, '数据/CCSwitch库'))
+        self.assertIn(f'修：chmod 644 "{db}"', r.stdout)
+        self.assertEqual(r.stderr, '')
+
+    def test_symlinked_or_directory_colour_cache_warns(self):
+        """色板缓存是符号链接 / 目录时渲染拒绝读取（整行无色），要报出来并给删除命令。"""
+        self.sb.healthy()
+        tc = os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache')
+        real = os.path.join(self.sb.d, 'real-theme')
+        shutil.move(tc, real)
+        os.symlink(real, tc)
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '缓存/色板'), 'WARN', r.stdout)
+        self.assertIn('不是属于本人的普通文件', self.sb.detail(r, '缓存/色板'))
+        self.assertIn(f'修：删掉它：rm -f "{tc}"', r.stdout)
+        os.unlink(tc)
+        os.makedirs(tc)
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '缓存/色板'), 'WARN', r.stdout)
+        self.assertIn('不是属于本人的普通文件', self.sb.detail(r, '缓存/色板'))
 
     def test_flags_have_behaviour(self):
         """--transcript / --dir 不能只出现在 help 里。"""

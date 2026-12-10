@@ -48,7 +48,10 @@ keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> [文件
   fi
   points_to "$cmd" "$f" "$DEST"; st=$?
   case $st in
-    0) if [ -f "$DEST/$f" ]; then
+    0) if [ -f "$DEST/$f" ] && [ ! -r "$DEST/$f" ]; then
+         # 只判 -f 不够：chmod 000 的副本 bash 读不进来，状态栏是空的
+         res FAIL "安装/$key" "命令指向 $DEST/${f}，该文件存在但不可读（权限）" "chmod u+r \"$DEST/$f\""
+       elif [ -f "$DEST/$f" ]; then
          res PASS "安装/$key" "指向 $DEST/$f"
        else
          # 与下面「安装/副本-…」同口径：占着路径的目录 / FIFO 说「不是普通文件」，不说「不存在」
@@ -105,6 +108,9 @@ for f in statusline-command.sh statusline-tokens.py statusline-theme.py subagent
     fi
   elif [ ! -f "$dst" ]; then
     res FAIL "安装/副本-$f" "$dst 不是普通文件" "检查安装路径后重装"
+  elif [ ! -r "$dst" ]; then
+    # 放在 cmp 之前：cmp -s 读不了也只是「不一致」，会被说成「手工改过」并建议重装
+    res FAIL "安装/副本-$f" "$dst 存在但不可读（权限）：bash / python3 读不进来，等于没装" "chmod u+r \"$dst\""
   elif [ ! -f "$src" ]; then
     res SKIP "安装/副本-$f" "仓库里没有对应源文件（从已安装副本运行？）"
   elif cmp -s "$src" "$dst"; then

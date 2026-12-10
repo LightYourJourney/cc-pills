@@ -17,7 +17,8 @@
 # - 不联网：不调用 curl，不访问 status.claude.com。
 # - CC Switch 数据库只用 `file:<path>?mode=ro` 打开（与 statusline-tokens.py 约束 7 同口径），
 #   且只在中转站模式下打开。WAL 模式的库即使只读打开，SQLite 也可能在库旁建 -wal / -shm
-#   旁文件——生产脚本是同样的访问方式，诊断不额外写库内容。
+#   旁文件——生产脚本是同样的访问方式，诊断不额外写库内容。判断「这个 python3 只读打不打得开
+#   没有旁文件的 WAL 库」（见 data.sh）只读库文件头的 20 个字节，探测用的小库建在冒烟的临时目录里。
 # - 不打印环境变量全集；中转站备注里的 ANTHROPIC_BASE_URL 只给 host（连 user:pass@ 一并去掉）；
 #   settings 里的命令行经 scrub()（tools/lib/scrub.sh，与安装器共用）抹掉凭据后显示，认的形态与
 #   值的边界见该文件头部。
@@ -122,7 +123,8 @@ done
 # 万一自述分支失灵、落进普通渲染，也不读终端、不派生刷新。
 load_facts() {  # load_facts <脚本> <变量前缀>
   local k v line facts required
-  [ -f "$1" ] || return 1
+  # 不可读的副本（chmod 000）按答不出处理：下面的 $(<…) 会把 Permission denied 打到 stderr
+  [ -f "$1" ] && [ -r "$1" ] || return 1
   # 只读承诺：不认识 --facts 的旧副本会把它当普通参数照常跑一遍（建缓存目录、写面板状态），
   # 所以源码里没有自述标记就不执行它。
   case "$(<"$1")" in *cc-pills-facts=*) ;; *) return 1 ;; esac
@@ -160,11 +162,14 @@ fi
 # 时都给出来——「装的是哪一版」是排查的第一个问题。
 # COPY_OLD：装着一份答不出这一版 --facts 的副本（多半是旧版）。此时判据取自仓库源文件，
 # 而磁盘上的缓存是那份副本写的——与格式版本有关的检查不适用（见 cache.sh）。
+# 副本在但不可读（权限）不是旧版：不置 COPY_OLD，首行照实说，修法见 安装/副本-…（chmod）。
 COPY_OLD=0
 if [ "$FACTS_SRC" != "$REPO/src/statusline-command.sh" ]; then
   ver_note=已安装副本
   R_version=""; load_facts "$REPO/src/statusline-command.sh" R_ || true
   [ -n "$R_version" ] && [ "$R_version" != "$F_version" ] && ver_note="${ver_note}；仓库 ${R_version}"
+elif [ -f "$DEST/statusline-command.sh" ] && [ ! -r "$DEST/statusline-command.sh" ]; then
+  ver_note="取自仓库源文件：已安装副本存在但不可读，见 安装/副本-statusline-command.sh"
 elif [ -f "$DEST/statusline-command.sh" ]; then
   COPY_OLD=1
   ver_note="取自仓库源文件：已安装副本答不出 --facts，多半是旧版——先重装再诊断：bash $REPO/install.sh"
