@@ -602,8 +602,10 @@ def write(out, lines):
     try:
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(out) or '.',
                                    prefix='.' + os.path.basename(out) + '.', text=True)
-        with os.fdopen(fd, 'w') as f:
-            f.write('\n'.join(lines) + '\n')
+        # 按字节写，不随 locale 变（12-10）：内容除首行回显的 argv[1] 外都是 ASCII；os.fsencode 是
+        # argv 解码的逆运算，首行就是调用方传进来、之后拿去比对的那几个字节
+        with os.fdopen(fd, 'wb') as f:
+            f.write(os.fsencode('\n'.join(lines) + '\n'))
         os.replace(tmp, out)
         tmp = None
     finally:

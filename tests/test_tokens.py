@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from _util import FIELDS, IDX, RENDERER_FACTS, REPO, SRC, iso_utc
 
@@ -1914,6 +1915,22 @@ class DailyLimit(Base):
                 self.t.provider_today(conn, 'B', midnight, tomorrow,
                                       time.strftime('%Y-%m-%d', time.localtime(now)))
 
+    def test_legacy_providers_table_without_meta_column(self):
+        """旧版 CC Switch 库的 providers 表没有 meta 列：回落读 limit_daily_usd 列，日限额照常
+        生效。回落分支直接放弃时，限额与当前供应商一起丢，today 退回全局口径。"""
+        now = int(time.time())
+        db = self.provider_db(now, b_col='40')
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            # 重建成没有 meta 列的表（不用 DROP COLUMN：SQLite 3.35 才有）
+            conn.execute('create table legacy as select id, app_type, is_current, limit_daily_usd from providers')
+            conn.execute('drop table providers')
+            conn.execute('alter table legacy rename to providers')
+        tp = self.write('legacy.jsonl', [])
+        out = self.fields(self.run_tok(tp, 'legacy', f'relay={db}').stdout)
+        self.assertEqual([out[IDX['rtoday']], out[IDX['rlimit']]], ['5.0000', '40.0000'],
+                         '没有 meta 列的旧库没有回落读 limit_daily_usd 列')
+        self.assertTrue(self.probe(db).endswith('\t1\tok\n'), self.probe(db))
+
     def probe(self, db):
         return subprocess.run([sys.executable, PATH, '--provider-state', db],
                               capture_output=True, text=True, env=self.env, timeout=60).stdout
@@ -1934,6 +1951,98 @@ class DailyLimit(Base):
             self.assertTrue(n.isdigit() and int(n) > 0, out)
             self.assertEqual(rest, want, kw)
         self.assertEqual(self.probe(os.path.join(self.d, 'nope.db')), '', '打不开的库应当无输出')
+
+
+class RawOut:
+    """记下每一次写入的假 stdout；buffer 指向自己，文本层与字节层的写入都落在 chunks 里。"""
+
+    def __init__(self):
+        self.buffer = self
+        self.chunks = []
+
+    def write(self, data):
+        self.chunks.append(data)
+        return len(data)
+
+    def flush(self):
+        pass
+
+
+class OutputEncoding(Base):
+    """输出固定 UTF-8、一次写出（12-10）。stdout 的编码随 locale / PYTHONIOENCODING 变时，「用尽」
+    或非 ASCII 的 sid / 路径曾让 print 中途抛 UnicodeEncodeError（被约束 3 吞掉），已缓冲的前几行
+    照常刷出，渲染脚本拿半截输出覆盖了完整的旧缓存。这里用 PYTHONIOENCODING 模拟非 UTF-8 的
+    stdout：不依赖机器上装了哪些 locale，UTF-8 模式下的 python 也同样生效。"""
+
+    def run_raw(self, enc, tp, sid, *args):
+        r = subprocess.run([sys.executable, PATH, tp, sid, *args], capture_output=True,
+                           env=dict(self.env, PYTHONIOENCODING=enc), timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (0, b''))
+        return r.stdout.split(b'\n')
+
+    def test_exhausted_marker_does_not_truncate_output(self):
+        tp = self.write('enc.jsonl', [line('m1', 10, 20, 'end_turn')])
+        future = int(time.time()) + 3600
+        for enc in ('latin-1', 'ascii', 'gbk'):     # 前两个编不出「用尽」；GBK 编得出，但不是 UTF-8 字节
+            with self.subTest(enc=enc):
+                lines = self.run_raw(enc, tp, 'enc-' + enc, 'fmt=3', f'q5=100,{future}', f'q7=30,{future}')
+                self.assertEqual(lines[0], b'TOK=3')
+                self.assertIn('q5out=用尽'.encode('utf-8'), lines)
+                self.assertIn(b'msgs=1', lines, '「用尽」之后的字段丢了')
+                self.assertEqual(lines[-2:], [b'tp=' + os.fsencode(tp), b''], '输出不是以 tp= 行结尾')
+
+    def test_non_ascii_transcript_path_keeps_the_tp_line(self):
+        tp = self.write('项目/log.jsonl', [line('m1', 10, 20, 'end_turn')])
+        for enc in ('latin-1', 'ascii'):
+            with self.subTest(enc=enc):
+                lines = self.run_raw(enc, tp, 'path-' + enc)
+                self.assertIn(b'in=10', lines)
+                self.assertEqual(lines[-2:], [b'tp=' + os.fsencode(tp), b''], '非 ASCII 路径丢了 tp= 末行')
+
+    def test_non_ascii_session_id_keeps_the_owner_line(self):
+        tp = self.write('sid.jsonl', [line('m1', 10, 20, 'end_turn')])
+        sid = '会话' * 20                             # 120 字节：超过 89 字节走摘要键，第二行是 sid=
+        for enc in ('latin-1', 'ascii'):
+            with self.subTest(enc=enc):
+                lines = self.run_raw(enc, tp, sid)
+                self.assertEqual(lines[:2], [b'TOK=0', b'sid=' + sid.encode('utf-8')])
+                self.assertIn(b'in=10', lines, 'sid= 行之后的字段丢了')
+                self.assertEqual(lines[-2:], [b'tp=' + os.fsencode(tp), b''])
+
+    def test_output_is_written_in_one_piece(self):
+        """要么完整输出、要么不输出：全部行拼好、编码完，再一次写到 stdout 的字节层。逐行写时
+        中途任何异常都会留下半截。"""
+        tp = self.write('one.jsonl', [line('m1', 10, 20, 'end_turn')])
+        out = RawOut()
+        with mock.patch.object(sys, 'argv', ['x', tp, 'one', 'fmt=3']), contextlib.redirect_stdout(out):
+            self.t.main()
+        self.assertEqual(len(out.chunks), 1, out.chunks)
+        self.assertIsInstance(out.chunks[0], bytes)
+        lines = out.chunks[0].split(b'\n')
+        self.assertEqual((lines[0], lines[-2:]), (b'TOK=3', [b'tp=' + os.fsencode(tp), b'']))
+
+    def test_undecodable_argv_bytes_are_written_back_verbatim(self):
+        """Linux 的文件名可以是任意字节：argv 里不合法的 UTF-8 字节被解码成代理字符，写出时还原成
+        原字节。严格编码会抛错，整份不出，这个会话的缓存就永远写不出来。"""
+        out = RawOut()
+        with contextlib.redirect_stdout(out):
+            self.t.emit(['q5out=用尽', 'tp=/a/\udcff.jsonl'])
+        self.assertEqual(out.chunks, ['q5out=用尽\n'.encode('utf-8') + b'tp=/a/\xff.jsonl\n'])
+
+    def test_echoed_arguments_keep_their_original_bytes(self):
+        """sid= 与 tp= 是 argv 的回显，bash 侧按字节比对。Linux 的非 UTF-8 locale 下 argv 按 locale
+        解码（UTF-8 的「é」读成「Ã©」），直接按 UTF-8 写出就成了另外四个字节：要先按 argv 的解码
+        方式（os.fsencode）逆回原字节。macOS 的文件系统编码恒为 UTF-8，这里把 os.fsencode 换成
+        Latin-1 来模拟那种环境。"""
+        sid = 'Ã©' * 50                              # argv 字节是「é」×50（100 字节，走摘要键）
+        tp = self.write('Ã©/log.jsonl', [line('m1', 10, 20, 'end_turn')])
+        out = RawOut()
+        with mock.patch.object(sys, 'argv', ['x', tp, sid]), contextlib.redirect_stdout(out), \
+                mock.patch.object(os, 'fsencode', lambda s: s.encode('latin-1')):
+            self.t.main()
+        lines = b''.join(out.chunks).split(b'\n')
+        self.assertEqual(lines[1], b'sid=' + 'é'.encode('utf-8') * 50)
+        self.assertEqual(lines[-2], b'tp=' + tp.encode('latin-1'))
 
 
 class TokenProtocol(unittest.TestCase):

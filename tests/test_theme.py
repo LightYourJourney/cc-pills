@@ -601,6 +601,22 @@ class AutoDetect(unittest.TestCase):
         # 才能区分「读了默认 profile」与「回落」）。不用「不设」：外层终端的 ITERM_PROFILE 会漏进来
         self.assertIn('NAME=nord', run_theme(home, profile='NoSuchProfile'), '名字对不上时应当取默认 profile')
 
+    def test_lc_terminal_marks_iterm_inside_tmux(self):
+        """tmux 里 TERM_PROGRAM 是 tmux，iTerm 只留下 LC_TERMINAL=iTerm2：仍要读 iTerm 的 profile。
+        profile 用 dracula 色（回落主题是 tokyonight），才能区分「识别出 iTerm」与「回落」。"""
+        home = iterm_home(self.ansi_profile('dracula'), guid='G-P')
+        out = os.path.join(home, 'auto-tint.cache')
+        for lc_terminal, want_theme in (('iTerm2', 'dracula'), (None, 'tokyonight')):
+            env = dict(os.environ, HOME=home, TERM_PROGRAM='tmux', ITERM_PROFILE='P')
+            env.pop('LC_TERMINAL', None)              # 外层终端的 LC_TERMINAL 会漏进来
+            if lc_terminal:
+                env['LC_TERMINAL'] = lc_terminal
+            subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '5'],
+                           env=env, capture_output=True, check=False, timeout=60)
+            with open(out) as f:
+                lines = f.read().split('\n')
+            self.assertIn(f'NAME={want_theme}', lines, f'LC_TERMINAL={lc_terminal}')
+
     def test_separate_light_and_dark_colors(self):
         """profile 分深浅色时按 macOS 当前外观取带 suffix 的那套：suffix 写成空串就永远读
         共用的那套，浅色模式上会拿到深色（或反之）的 ANSI，识别出错误的主题。"""
@@ -644,6 +660,27 @@ class AutoDetect(unittest.TestCase):
                 self.assertRegex(v, r'^\d+;\d+;\d+$', f'{k}={v} 含越界或非法分量')
                 for ch in map(int, v.split(';')):
                     self.assertTrue(0 <= ch <= 255, f'{k}={v} 分量越界')
+
+
+class Encoding(unittest.TestCase):
+    def test_palette_bytes_do_not_depend_on_locale(self):
+        """色板文件按字节写出（12-10）：内容除首行回显的 argv[1] 外都是 ASCII，首行要与调用方传进来
+        的字节一致。原先按 locale 的编码写：ASCII / Latin-1 的 locale 下遇到非 ASCII 的主题名（渲染
+        脚本只放行已知主题名，手工运行才有）直接写失败、退出码 1，UTF-8 下却能写出。
+        LC_ALL=C 并关掉 UTF-8 模式与 locale 强制转换：不依赖机器上装了哪些 locale。"""
+        home = tempfile.mkdtemp(prefix='ccpills-theme-')
+        _TMPDIRS.append(home)
+        out = os.path.join(home, 'enc.cache')
+        env = dict(os.environ, HOME=home, LC_ALL='C', PYTHONCOERCECLOCALE='0', PYTHONUTF8='0')
+        for k in ('TERM_PROGRAM', 'LC_TERMINAL', 'PYTHONIOENCODING'):
+            env.pop(k, None)
+        r = subprocess.run([sys.executable, PATH, '主题', out, '12', 'tint', '5'],
+                           env=env, capture_output=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b'', b''))
+        with open(out, 'rb') as f:
+            lines = f.read().split(b'\n')
+        self.assertEqual(lines[:2], [b'THEME=' + os.fsencode('主题') + b'/12/tint/v5', b'NAME=tokyonight'])
+        self.assertTrue(all(l.isascii() for l in lines[1:]), '首行之外出现了非 ASCII 内容')
 
 
 if __name__ == '__main__':

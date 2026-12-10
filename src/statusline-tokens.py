@@ -98,6 +98,9 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
      否则照常累计 usage（tool_use 的 input 里出现这个词很常见）。
   9. 状态文件按不可信磁盘数据对待：用 O_NOFOLLOW 打开并校验 st_uid 属于本人，不符就当
      没有旧状态从头算——对应 bash 侧 cache_ok 的 ! -L / -O 两项；只读取普通文件，非阻塞打开以免 FIFO 卡住刷新进程。
+ 10. 输出固定 UTF-8、全部行拼好后一次写出（emit），不随 locale / PYTHONIOENCODING 变：逐行 print 时
+     「用尽」或非 ASCII 的 sid / 路径在 Latin-1 的 stdout 上中途抛 UnicodeEncodeError（被约束 3 吞掉），
+     已缓冲的前几行照常刷出，bash 侧就拿半截输出覆盖了完整的旧缓存（12-10）。
 """
 import calendar
 from collections import OrderedDict
@@ -185,6 +188,24 @@ def ledger_amount(value):
     """缓存保留账本金额的有效小数，显示到分时才舍入。兼容旧缓存的四位小数写法。"""
     whole, _, fraction = format(Decimal(str(value)), 'f').partition('.')
     return whole + '.' + fraction.ljust(4, '0')
+
+
+def argv_text(s):
+    """argv 的回显（sid / transcript 路径）：按 argv 的解码方式逆回原字节，再当 UTF-8 读回，emit 写出的
+    就是调用方传进来的那几个字节——bash 侧按字节比对 sid。Linux 的非 UTF-8 locale 下 argv 按 locale
+    解码，直接按 UTF-8 写出会是另一串字节。"""
+    return os.fsencode(s).decode('utf-8', 'surrogateescape')
+
+
+def emit(lines):
+    """约束 10：先拼好、编码完，再一次写到 stdout 的字节层——中途任何异常都不会留下半截。
+    surrogateescape 把 argv 里不合法的 UTF-8 字节原样写回。"""
+    text = ''.join(l + '\n' for l in lines)
+    raw = getattr(sys.stdout, 'buffer', None)
+    if raw is None:                            # stdout 被换成纯文本对象（没有字节层）
+        sys.stdout.write(text)
+    else:
+        raw.write(text.encode('utf-8', 'surrogateescape'))
 
 
 def session_key(sid):
@@ -1035,15 +1056,14 @@ def main():
     else:
         d['splv'] = d['spout'] = d['spwindow'] = '-'
     d['msgs'] = str(sum(fs.get('msgs', 0) for fs in st['files'].values()))   # 消息数（见 1 的计数）
-    print(f"TOK={kv.get('fmt', '0')}")
+    lines = [f"TOK={kv.get('fmt', '0')}"]
     if hashed:
-        print(f'sid={sid}')  # 摘要只用于定位，读数仍按完整 ID 核对归属。
-    for f in FIELDS:
-        if d[f] != '-':
-            print(f'{f}={d[f]}')
+        lines.append(f'sid={argv_text(sid)}')  # 摘要只用于定位，读数仍按完整 ID 核对归属。
+    lines += [f'{f}={d[f]}' for f in FIELDS if d[f] != '-']
     # 缓存每行一个字段。多行路径只从会话状态的 JSON 键读取。
     cache_path = '' if '\n' in path or '\r' in path else path
-    print(f'tp={cache_path}')
+    lines.append(f'tp={argv_text(cache_path)}')
+    emit(lines)
 
 
 if __name__ == '__main__':
