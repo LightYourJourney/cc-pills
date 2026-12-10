@@ -2382,6 +2382,23 @@ class Doctor(unittest.TestCase):
         plain = '{"paths":["/keep/me"],"args":["--x","y"]}'
         self.assertEqual(self.assert_scrub(plain), plain)
 
+    def test_scrub_yaml_array_values(self):
+        """12-11 用户裁定：YAML / 配置写法（键不带引号）的值是数组时同样整个抹成 [***]——此前只抹到
+        开头的 [，api_key: ["v"] 被抹成 api_key: ***"v"]，口令留在屏幕上。"""
+        cases = (
+            ('api_key: ["abc123"]', 'api_key: [***]'),
+            ("tokens:  ['t1x', 't2y'] # 注释", "tokens:  [***] # 注释"),
+            ('db_password: [abc123, "x]y"]', 'db_password: [***]'),
+            ('secret: ["abc123', 'secret: [***]'),
+        )
+        for text, want in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.assert_scrub(text, absent=('abc123', 't1x', 't2y', 'y"')), want)
+        # 反例：键名不在名单里的数组不动；裸值写法维持原规则
+        for plain in ('paths: ["/keep/me"]', 'args: [--x, y]'):
+            self.assertEqual(self.assert_scrub(plain), plain)
+        self.assertEqual(self.assert_scrub('api_key: abc123'), 'api_key: ***')
+
     def test_scrub_empty_assignment_keeps_the_next_word(self):
         """12-10 用户裁定：等号后面紧跟空白时值为空，后面的词是命令不是口令（此前
         ANTHROPIC_API_KEY= bash x 被抹成 ANTHROPIC_API_KEY=*** x）；制表符与空格一样是分隔符。

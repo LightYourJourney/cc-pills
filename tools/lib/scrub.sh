@@ -19,7 +19,8 @@
 # - JSON / Python 片段里键名含 key / token / secret / password / passphrase / pass / pwd / auth 的
 #   值：键与值各自的引号可以是单引号或双引号（可混用；键名的引号可带 \" 转义），键名里的关键词
 #   前后可以有空格（"db pass"），裸数字值同样抹掉，值是数组时整个抹成 [***]；
-# - YAML / 配置键值：键名含同一组关键词、冒号后空白，值是裸词或单 / 双引号串，只抹值；
+# - YAML / 配置键值：键名含同一组关键词、冒号后空白，值是裸词或单 / 双引号串，只抹值；值是数组时
+#   整个抹成 [***]；
 # - URL 里的 user:pass@ 与 query 参数值 / 请求头 x-api-key / api-key / X-Auth-Token /
 #   Authorization（scheme 可有可无）/ Basic … / Bearer …（分隔空白不限一个空格）/ Cookie: a=1; b=2
 #   （整段）；Telegram 的 bot<数字>:<令牌>。
@@ -129,7 +130,10 @@ scrub() {
   ckv="=(\"[^\"[:space:]]*\"|[^[:space:];\"']*)"           # =值：值可以是不含空白的双引号串
   yscheme='(([Bb][Aa][Ss][Ii][Cc]|[Bb][Ee][Aa][Rr][Ee][Rr]|[Dd][Ii][Gg][Ee][Ss][Tt]|[Nn][Ee][Gg][Oo][Tt][Ii][Aa][Tt][Ee])[[:space:]]+)?'
   for k in "${kw[@]}"; do
-    exprs2+=(-e "s/(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*${k}[A-Za-z0-9_.-]*[[:space:]]*:[[:space:]]+)${yscheme}(\"[^\"]*\"|'[^']*'|[^ ${nl},};\"']+)/\\1\\2\\3***/g")
+    # 值是数组时整个抹成 [***]（12-11 用户裁定；与第一段 JSON 键的数组同口径）：下面的裸值规则
+    # 只抹到开头的 [，api_key: ["v"] 会剩下 ***"v"]。裸值因此不再以 [ 开头，免得把 [***] 又抹成 ***
+    exprs2+=(-e "s/(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*${k}[A-Za-z0-9_.-]*[[:space:]]*:[[:space:]]*)${arr}/\\1\\2[***]/g")
+    exprs2+=(-e "s/(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*${k}[A-Za-z0-9_.-]*[[:space:]]*:[[:space:]]+)${yscheme}(\"[^\"]*\"|'[^']*'|[^[ ${nl},};\"'][^ ${nl},};\"']*)/\\1\\2\\3***/g")
   done
 
   sed -E -e ':a' -e '$!{N;ba' -e '}' -e "s/\\n/${nl}/g" "${exprs[@]}" -e "s/${nl}/\\
