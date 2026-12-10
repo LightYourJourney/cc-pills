@@ -106,6 +106,33 @@ class SubagentState(unittest.TestCase):
         os.chmod(p, 0o755)
         return {'PATH': b + os.pathsep + os.environ.get('PATH', '')}
 
+    NOW = 1_700_000_500
+
+    def pin_now(self, t):
+        """假 jq：把渲染的 now as $now 与写回的 now as $wall 都换成固定时刻 t，时长、速率与写回的
+        基线就都是确定值，不靠墙钟（机器再忙也一样）。返回带它的 PATH。"""
+        b = tempfile.mkdtemp(dir=self.d, prefix='bin-')
+        p = os.path.join(b, 'jq')
+        with open(p, 'w') as f:
+            f.write('#!/bin/bash\nREAL=' + shutil.which('jq') + '\n'
+                    'args=("$@"); i=$((${#args[@]} - 1)); a=${args[$i]}\n'
+                    "n='now as $now'; w='now as $wall'\n"
+                    f"rn='{t} as $now'; rw='{t} as $wall'\n"
+                    'a=${a//$n/$rn}; a=${a//$w/$rw}\n'
+                    'args[$i]=$a\n'
+                    'exec "$REAL" "${args[@]}"\n')
+        os.chmod(p, 0o755)
+        return {'PATH': b + os.pathsep + os.environ.get('PATH', '')}
+
+    def pinned(self, state, tasks, cols=120):
+        """在固定时刻 NOW 跑一帧（先写入状态 state）：返回 ({id: content}, 写回后的状态)。"""
+        st = os.path.join(self.d, 'pin.json')
+        with open(st, 'w') as f:
+            json.dump(state, f)
+        rows = self.panel({'columns': cols, 'tasks': tasks}, st, self.pin_now(self.NOW))
+        with open(st) as f:
+            return {r['id']: r['content'] for r in rows}, json.load(f)
+
     @unittest.skipIf(os.environ.get('CCPILLS_SKIP_CONCURRENCY') == '1',
                      'Linux CI runner 上两个独立进程能在 2µs 内同时 mkdir 同一条路径成功'
                      '（跨进程目录可见性异常，见 docs/DECISIONS.md），锁语义无法在此验证')
@@ -221,13 +248,64 @@ class SubagentState(unittest.TestCase):
             self.assertNotIn('a', json.load(f), '没有拿到锁却写回了状态')
         self.assertEqual(self.reason(st), 'busy')
 
-    def test_fresh_lock_without_owner_is_not_stolen(self):
-        """刚建（不足 5 秒）、还没来得及写 owner 的锁属于另一个正在起步的实例：不能当残锁回收，
-        否则两个实例会同时读改写。抢锁方放弃本次写回、记 busy，锁目录原样留着。"""
+    def run_raw(self, st, env=None, ident='a'):
+        """跑一帧并留下 stdout / stderr（spawn 把两者都丢掉了）。"""
+        e = dict(self.env, CLAUDE_SUBAGENT_SL_STATE=st)
+        e.update(env or {})
+        return subprocess.run(['bash', SCRIPT], input=task(ident).encode(), capture_output=True,
+                              env=e, timeout=60)
+
+    def test_text_from_stat_is_retried_like_a_missing_mtime(self):
+        """GNU stat 的 -f 是「文件系统信息」：-c 那次没取到（锁刚被释放）、回落到 -f 时锁又被别人建
+        起来，stdout 就是多行文本而不是 mtime。当数字用时，多行文本让 [ -gt ] 与算术报错、往 stderr
+        漏字并中止整个抢锁循环（落 busy）；非纯数字按没取到处理，下一轮重试。"""
         st = self.seeded()
         lock = st + '.lock'
         os.makedirs(lock)
-        self.spawn(st, 'a').wait(timeout=60)
+        old = time.time() - 10
+        os.utime(lock, (old, old))                # 无主残锁：取到真 mtime 就该回收
+        calls = os.path.join(self.d, 'stat-calls')
+        env = self.shim('stat', 'n=$(cat "' + calls + '" 2>/dev/null || echo 0)\n'
+                                'echo $((n + 1)) > "' + calls + '"\n'
+                                'if [ "$n" -lt 2 ]; then\n'
+                                '  printf \'  File: "%s"\\n    ID: 0 Namelen: 255 Type: tmpfs\\n'
+                                'Block size: 4096\\n\' "$3"\n'
+                                '  exit 0\n'
+                                'fi\n'
+                                'exec "$REAL" "$@"')
+        env['OSTYPE'] = 'linux'                   # 强制走 PATH 上的 stat
+        r = self.run_raw(st, env)
+        self.assertEqual((r.returncode, r.stderr), (0, b''))
+        self.assertFalse(os.path.lexists(st + '.fail'), f'抢锁循环被中止，落了 {st}.fail')
+        self.assertFalse(os.path.exists(lock), '取到真 mtime 之后残锁没有被回收')
+        with open(st) as f:
+            self.assertIn('a', json.load(f))
+
+    def test_text_from_stat_never_counts_as_mtime_zero(self):
+        """stat 一直吐单个词的文本：按没取到处理、每轮重试，最后只落 busy。当数字用时它在算术里是个
+        未定义的变量名（按 0 算），锁龄成了整个 epoch、跳过 PID 检查，把属主还活着的锁删掉。"""
+        st = self.seeded()
+        lock = self.hold_lock(st)
+        env = self.shim('stat', 'echo tmpfs')
+        env['OSTYPE'] = 'linux'
+        r = self.run_raw(st, env)
+        self.assertEqual((r.returncode, r.stderr), (0, b''))
+        self.assertTrue(os.path.isdir(lock), 'stat 吐文本时把活锁删掉了')
+        with open(st) as f:
+            self.assertNotIn('a', json.load(f), '没有拿到锁却写回了状态')
+        self.assertEqual(self.reason(st), 'busy')
+
+    def test_fresh_lock_without_owner_is_not_stolen(self):
+        """刚建（不足 5 秒）、还没来得及写 owner 的锁属于另一个正在起步的实例：不能当残锁回收，
+        否则两个实例会同时读改写。抢锁方放弃本次写回、记 busy，锁目录原样留着。
+        锁龄用假时钟钉在 4 秒（回收门槛 5 秒的下边界）：此前靠真时钟，而抢锁循环按 20 轮计、不按
+        墙钟——机器很忙时 20 轮本身就拖过 5 秒，届时回收这把无主锁是设计内的行为（见
+        test_lock_age_is_recomputed_on_every_failed_attempt），用例却报失败。"""
+        st = self.seeded()
+        lock = st + '.lock'
+        os.makedirs(lock)
+        os.utime(lock, (996, 996))                # 脚本看到的 nowsec 恒为 1000：锁龄 4 秒
+        self.spawn(st, 'a', env=self.fake_clock(1000, step=0)).wait(timeout=60)
         self.assertTrue(os.path.isdir(lock), '不足 5 秒的锁被当残锁回收了')
         self.assertEqual(os.listdir(lock), [], '别人的锁里被写了东西')
         with open(st) as f:
@@ -546,6 +624,41 @@ class SubagentState(unittest.TestCase):
             with open(st, 'rb') as f:
                 self.assertEqual(f.read(), original, raw)
 
+    def test_nul_bytes_in_the_state_file_never_reach_stderr(self):
+        """状态文件里混进 NUL 字节时，bash ≥ 4.4 的 $(< file) 往 stderr 打「命令替换：忽略输入中的
+        null 字节」——渲染前那次读与锁内重读各一条，违反「绝不输出错误」。读到的内容（NUL 被丢掉）
+        与写回照旧。"""
+        st = os.path.join(self.d, 'nul.json')
+        with open(st, 'wb') as f:
+            f.write(json.dumps({'a': {'t': time.time() - 5, 'k': 500}, 'seed': {'t': time.time(), 'k': 1}})
+                    .encode() + b'\0')
+        r = self.run_raw(st)
+        self.assertEqual((r.returncode, r.stderr), (0, b''))
+        self.assertIn('↑', r.stdout.decode(), '丢掉 NUL 后仍是合法状态，应照常算出速率')
+        with open(st) as f:
+            saved = json.load(f)
+        self.assertEqual((sorted(saved), saved['a']['k']), (['a', 'seed'], 1000))
+
+    def test_nul_bytes_in_the_lock_owner_never_reach_stderr(self):
+        """锁的 owner 文件同样用 $(< file) 读：残锁判定与释放前核对两处都不能漏 NUL 警告。"""
+        st = self.seeded()
+        lock = st + '.lock'
+        os.makedirs(lock)
+        with open(os.path.join(lock, 'owner'), 'wb') as f:
+            f.write(b'12\0junk')
+        old = time.time() - 10
+        os.utime(lock, (old, old))                # 残锁：判定时读 owner
+        r = self.run_raw(st)
+        self.assertEqual((r.returncode, r.stderr), (0, b''))
+        with open(st) as f:
+            self.assertIn('a', json.load(f), 'owner 不是合法 PID 的残锁没有被回收')
+        # 释放前核对：合并那一步把 owner 换成带 NUL 的别人的 token
+        env = self.shim('jq', 'case "$*" in *with_entries*) printf \'intruder\\000.1\' > "' + lock +
+                        '/owner" ;; esac; exec "$REAL" "$@"')
+        r = self.run_raw(st, env, ident='b')
+        self.assertEqual((r.returncode, r.stderr), (0, b''))
+        self.assertTrue(os.path.isdir(lock), '释放锁删掉了别人的锁')
+
     def test_row_with_nothing_to_show_is_left_to_the_default_rendering(self):
         """没有任何可显示的段时不输出这一行（content 为空串会把行画成空白）。"""
         st = os.path.join(self.d, 'n.json')
@@ -696,10 +809,11 @@ class SubagentState(unittest.TestCase):
         return [json.loads(l) for l in r.stdout.splitlines()]
 
     def test_malformed_task_only_drops_that_row(self):
-        """一个 task 形状不对（id 不是字符串、tokenCount 是字符串、description / model 是数字、task
-        本身不是对象）只让那一行回到默认渲染，前后的行照常输出、状态照常写回。此前 $prev[数字]
-        或任何一处类型错误都让整个 jq 中止：坏行之后全部丢失，写回记成 merge 失败。id 不是字符串
-        的那行不写状态。"""
+        """一个 task 形状不对（id 不是字符串、task 本身不是对象）只让那一行回到默认渲染，前后的行
+        照常输出、状态照常写回。此前 $prev[数字] 或任何一处类型错误都让整个 jq 中止：坏行之后全部
+        丢失，写回记成 merge 失败。id 不是字符串的那行不写状态。其余字段类型不对（tokenCount 是
+        字符串、description / model 是数字）不丢行，只隐藏那一段（12-10 起与 mod 同口径，细节见
+        test_wrong_typed_fields_only_hide_their_own_segment）。"""
         st = os.path.join(self.d, 'bad.json')
         ok = lambda i: {'id': i, 'status': 'running', 'description': f'd{i}', 'model': 'm',
                         'tokenCount': 1000, 'contextWindowSize': 1000000}
@@ -711,7 +825,7 @@ class SubagentState(unittest.TestCase):
             dict(ok('d'), model=5),
             5,
             ok('e')]}
-        self.assertEqual([row['id'] for row in self.panel(tasks, st)], ['a', 'e'])
+        self.assertEqual([row['id'] for row in self.panel(tasks, st)], ['a', 'b', 'c', 'd', 'e'])
         with open(st) as f:
             self.assertEqual(sorted(json.load(f)), ['a', 'b', 'c', 'd', 'e'])
         self.assertFalse(os.path.exists(st + '.fail'), '写回被记成失败')
@@ -969,6 +1083,218 @@ class SubagentState(unittest.TestCase):
         row = json.loads(out.splitlines()[0])['content']
         self.assertLessEqual(w(row), 100)
         self.assertGreaterEqual(w(row), 94, '把 2 字节字符按宽字符算，行没填满就提前截断了')
+
+    def test_wrong_typed_fields_only_hide_their_own_segment(self):
+        """坏类型输入与 mod 同口径（12-10 用户裁定）：类型不对的字段按「没有」处理，只隐藏它自己那
+        一段，其余照常。status 不是字符串当空状态（活跃、不加标签、速率条目照常推进）；effort 只认
+        字符串与数字；tokenCount / contextWindowSize / startTime 不是数字只隐藏 tok 与 ctx / ctx /
+        时长；model / label / description / name 不是字符串当空串。此前 status=5 显示 [5] 并删掉
+        速率条目，effort 把对象原样打出来，其余几种让整行回到默认渲染。"""
+        now = self.NOW
+        base = {'status': 'running', 'description': 'work', 'model': 'm', 'effort': 'high',
+                'tokenCount': 250000, 'contextWindowSize': 1000000, 'startTime': (now - 125) * 1000}
+        full = 'work  — m · high · tok 250k ↑2.0k/s · ctx 剩75% · 2m05s'
+        want = {'status': full, 'label': full, 'name': full,
+                'effort': 'work  — m · tok 250k ↑2.0k/s · ctx 剩75% · 2m05s',
+                'tokenCount': 'work  — m · high · 2m05s',
+                'contextWindowSize': 'work  — m · high · tok 250k ↑2.0k/s · 2m05s',
+                'startTime': 'work  — m · high · tok 250k ↑2.0k/s · ctx 剩75%',
+                'model': 'work  — high · tok 250k ↑2.0k/s · ctx 剩75% · 2m05s',
+                'description': 'm · high · tok 250k ↑2.0k/s · ctx 剩75% · 2m05s'}
+        numeric = ('tokenCount', 'contextWindowSize', 'startTime')
+        tasks, expect, state = [], {}, {}
+        for field, content in want.items():
+            bad = ['5' if field in numeric else 5, True, False, {}, {'level': 'high'}, ['x']]
+            if field == 'effort':
+                bad[0] = '  '                     # 数字是 effort 的合法类型，单独在下面测
+            for n, v in enumerate(bad):
+                i = f'{field}{n}'
+                tasks.append(dict(base, id=i, **{field: v}))
+                expect[i] = content
+                state[i] = {'t': now - 5, 'k': 240000}
+        tasks.append(dict(base, id='effort-number', effort=3))
+        expect['effort-number'] = 'work  — m · 3 · tok 250k ↑2.0k/s · ctx 剩75% · 2m05s'
+        state['effort-number'] = {'t': now - 5, 'k': 240000}
+        rows, saved = self.pinned(state, tasks)
+        for i in expect:
+            self.assertEqual(rows.get(i), expect[i], f'{i}: {tasks[list(expect).index(i)]}')
+        for i in expect:
+            if i.startswith('tokenCount'):
+                self.assertEqual(saved[i], state[i], f'{i}: 读不到 tokenCount 时不该动基线')
+            else:
+                self.assertEqual(saved[i], {'t': now, 'k': 250000, 'r': 2000}, i)
+
+    def test_rate_rules_at_a_fixed_instant(self):
+        """速率的几条门槛，固定时刻逐条卡边界：距上个变化点不足 1 秒不出速率也不推进基线、恰好 1 秒
+        就出；已结束的行不出速率、条目删除；不足 1 tok/s 不显示、恰好 1 tok/s 显示。"""
+        now = self.NOW
+        state = {'half': {'t': now - 0.5, 'k': 100000}, 'one': {'t': now - 1, 'k': 100000},
+                 'done': {'t': now - 5, 'k': 100000}, 'slow': {'t': now - 10, 'k': 1000},
+                 'unit': {'t': now - 10, 'k': 1000}}
+
+        def row(i, tc, status='running'):
+            return {'id': i, 'status': status, 'description': 'work', 'tokenCount': tc}
+
+        rows, saved = self.pinned(state, [row('half', 101000), row('one', 101000),
+                                          row('done', 110000, 'completed'),
+                                          row('slow', 1004), row('unit', 1010)])
+        self.assertEqual(rows, {'half': 'work  — tok 101k', 'one': 'work  — tok 101k ↑1.0k/s',
+                                'done': 'work  — tok 110k [completed]',
+                                'slow': 'work  — tok 1k', 'unit': 'work  — tok 1k ↑1/s'})
+        self.assertEqual(saved['half'], state['half'], '不足 1 秒就推进了基线')
+        self.assertEqual(saved['one'], {'t': now, 'k': 101000, 'r': 1000})
+        self.assertNotIn('done', saved)
+
+    def test_pending_row_is_tagged_and_still_live(self):
+        """pending 是排队不是运行：要带 [pending] 标签，但仍算活跃——时长与速率照出、条目照常写回。"""
+        now = self.NOW
+        rows, saved = self.pinned(
+            {'p': {'t': now - 2, 'k': 100000}},
+            [{'id': 'p', 'status': 'pending', 'description': 'work', 'tokenCount': 104000,
+              'startTime': (now - 125) * 1000}])
+        self.assertEqual(rows['p'], 'work  — tok 104k ↑2.0k/s · 2m05s [pending]')
+        self.assertEqual(saved['p'], {'t': now, 'k': 104000, 'r': 2000})
+
+    def test_duration_needs_epoch_milliseconds_and_is_clamped_at_zero(self):
+        """时长只在 startTime 是可信的 epoch 毫秒（> 1e12）时显示：epoch 秒会被算成几十年；起点在
+        未来（时钟不同步）钳到 0s，不出负数。顺带卡住 s / m / h / d 四档的进位边界。"""
+        now = self.NOW
+        cases = {'seconds': (1_700_000_000, 'work'), 'edge': (10 ** 12, 'work'),
+                 'future': ((now + 30) * 1000, 'work  — 0s'),
+                 's59': ((now - 60) * 1000 + 1, 'work  — 59s'),
+                 'm1': ((now - 60) * 1000, 'work  — 1m00s'),
+                 'm59': ((now - 3599) * 1000, 'work  — 59m59s'),
+                 'h1': ((now - 3600) * 1000, 'work  — 1h00m'),
+                 'h23': ((now - 86399) * 1000, 'work  — 23h59m'),
+                 'd1': ((now - 86400) * 1000, 'work  — 1d0h')}
+        rows, _ = self.pinned({}, [{'id': i, 'status': 'running', 'description': 'work', 'startTime': t}
+                                   for i, (t, _) in cases.items()])
+        self.assertEqual(rows, {i: want for i, (_, want) in cases.items()})
+
+    def test_context_left_warns_below_twenty_and_is_clamped_at_zero(self):
+        """ctx 剩余恰好 20% 不带 ⚠、19% 才带；读数超过窗口（压缩前的瞬间）钳到 0%，不出负数。"""
+        st = os.path.join(self.d, 'pct.json')
+        rows = self.panel({'columns': 120, 'tasks': [
+            {'id': i, 'description': 'work', 'tokenCount': tc, 'contextWindowSize': 1000000}
+            for i, tc in (('p20', 800000), ('p19', 800001), ('over', 1250000))]}, st)
+        self.assertEqual({r['id']: r['content'] for r in rows},
+                         {'p20': 'work  — tok 800k · ctx 剩20%', 'p19': 'work  — tok 800k · ctx 剩19%⚠',
+                          'over': 'work  — tok 1.3M · ctx 剩0%⚠'})
+
+    def test_token_count_carries_to_the_next_unit_at_the_display_boundary(self):
+        """kfmt 按最终显示精度进位：999.5 起是 1k、999500 起是 1M、99950000 起是 100M（不出
+        100.0M）、999450000 起是 1B；边界下面一格仍是上一个单位的最大值。"""
+        cases = [(999, '999'), (999.5, '1k'), (1000, '1k'), (999499, '999k'), (999500, '1M'),
+                 (1250000, '1.3M'), (99949999, '99.9M'), (99950000, '100M'), (999449999, '999M'),
+                 (999450000, '1B'), (1250000000, '1.3B')]
+        st = os.path.join(self.d, 'kfmt.json')
+        rows = self.panel({'tasks': [{'id': str(n), 'tokenCount': tc} for n, (tc, _) in enumerate(cases)]}, st)
+        self.assertEqual([r['content'] for r in rows], [f'tok {want}' for _, want in cases])
+
+    def test_model_name_only_loses_a_leading_claude_and_a_trailing_1m(self):
+        """模型名只去掉开头的 claude- 与末尾的 [1m]：出现在中间的不动。"""
+        cases = [('claude-opus-5-5[1m]', 'opus-5-5'), ('claude-sonnet-5-5', 'sonnet-5-5'),
+                 ('opus-5[1m]', 'opus-5'), ('my-claude-x', 'my-claude-x'), ('x[1m]y', 'x[1m]y')]
+        st = os.path.join(self.d, 'model.json')
+        rows = self.panel({'tasks': [{'id': str(n), 'model': m} for n, (m, _) in enumerate(cases)]}, st)
+        self.assertEqual([r['content'] for r in rows], [want for _, want in cases])
+
+    def test_name_already_in_the_description_is_not_repeated(self):
+        """描述里已经带着名字时不再在行首重复一遍。"""
+        st = os.path.join(self.d, 'dup.json')
+        rows = self.panel({'columns': 120, 'tasks': [
+            {'id': 'in', 'name': 'reviewer', 'description': 'reviewer checks the lock', 'model': 'm'},
+            {'id': 'out', 'name': 'reviewer', 'description': 'checks the lock', 'model': 'm'}]}, st)
+        self.assertEqual([r['content'] for r in rows],
+                         ['reviewer checks the lock  — m', 'reviewer checks the lock  — m'])
+
+    def test_non_positive_columns_fall_back_to_default_width(self):
+        """columns 为 0 或负数（面板还没量出宽度）按默认 120 列：当真的话预算是负的，描述整个不放。"""
+        st = os.path.join(self.d, 'cols.json')
+        for cols in (0, -10):
+            rows = self.panel({'columns': cols, 'tasks': [
+                {'id': 'a', 'description': 'q' * 200, 'model': 'm'}]}, st)
+            self.assertEqual(rows[0]['content'], 'q' * 113 + '…  — m', f'columns={cols}')
+
+    def test_every_narrow_symbol_counts_as_one_column(self):
+        """…↑↓↺↻⇡⇣ 是 3 字节但终端按 1 列画：逐个验证恰好放得下的描述不被多裁；换成真正的宽字符
+        就超出 1 列、必须截断。"""
+        st = os.path.join(self.d, 'narrow.json')
+        chars = [chr(c) for c in sorted(NARROW)] + ['中']
+        rows = self.panel({'columns': 18, 'tasks': [
+            {'id': str(n), 'status': 'running', 'description': f'a{ch}bcdef', 'model': 'opus-5'}
+            for n, ch in enumerate(chars)]}, st)
+        self.assertEqual([r['content'] for r in rows],
+                         [f'a{ch}bcdef  — opus-5' for ch in chars[:-1]] + ['a中bcd…  — opus-5'])
+
+    def test_symlinked_state_file_is_neither_read_nor_merged(self):
+        """状态文件必须是本人的普通文件，符号链接不跟随。渲染前那次读与锁内重读都得拦：前者放过会
+        拿链接目标里的条目算速率，后者放过会把目标的条目并进新状态。写回用 mv 换掉链接本身，目标
+        一个字节都不动。"""
+        target = os.path.join(self.d, 'elsewhere.json')
+        now = time.time()
+        with open(target, 'w') as f:
+            json.dump({'a': {'t': now - 5, 'k': 200000}, 'other': {'t': now - 5, 'k': 1}}, f)
+        with open(target, 'rb') as f:
+            original = f.read()
+        st = os.path.join(self.d, 'link.json')
+        os.symlink(target, st)
+        rows = self.panel({'columns': 120, 'tasks': [
+            {'id': 'a', 'status': 'running', 'description': 'work', 'tokenCount': 250000}]}, st)
+        self.assertEqual(rows[0]['content'], 'work  — tok 250k', '渲染读了链接目标里的基线')
+        self.assertFalse(os.path.islink(st), '写回没有换掉符号链接')
+        with open(st) as f:
+            self.assertEqual(sorted(json.load(f)), ['a'], '锁内重读把链接目标的条目并了进来')
+        with open(target, 'rb') as f:
+            self.assertEqual(f.read(), original, '链接目标被改动了')
+
+    def test_temp_files_carry_the_prefix_the_daily_sweep_collects(self):
+        """状态与失败标记的临时文件都建在状态文件旁、以 .claude-sl- 开头：进程在 mktemp 与 mv 之间
+        被杀时，残留由主栏每日清理按这个前缀收走；换了前缀就永远留在缓存目录里。"""
+        st = self.seeded()
+        log = os.path.join(self.d, 'mktemp-log')
+        env = self.shim('mktemp', 'printf "%s\\n" "$1" >> "' + log + '"\nexec "$REAL" "$@"')
+        self.spawn(st, 'a', env=env).wait(timeout=60)     # 成功写回：状态的临时文件
+        self.hold_lock(st)
+        self.spawn(st, 'b', env=env).wait(timeout=60)     # 抢不到锁：busy 标记的临时文件
+        self.assertEqual(self.reason(st), 'busy')
+        with open(log) as f:
+            templates = f.read().splitlines()
+        self.assertEqual(len(templates), 2, templates)
+        for t in templates:
+            self.assertEqual(os.path.dirname(t), self.d)
+            self.assertTrue(os.path.basename(t).startswith('.claude-sl-'), t)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root 对任何目录都可写，-w 判不出来')
+    def test_unwritable_state_dir_skips_the_lock_and_records_nothing(self):
+        """状态目录不可写时 mkdir 锁必然失败：不去抢（不白等 20 轮），也不把它记成写回失败。"""
+        sub = os.path.join(self.d, 'ro')
+        os.makedirs(sub)
+        st = os.path.join(sub, 's.json')
+        with open(st, 'w') as f:
+            json.dump({'seed': {'t': time.time(), 'k': 1}}, f)
+        log = os.path.join(self.d, 'sleep-log')
+        env = self.shim('sleep', 'echo x >> "' + log + '"\nexit 0')
+        os.chmod(sub, 0o500)
+        try:
+            rows = self.panel(json.loads(task('a')), st, env)
+            left = os.listdir(sub)
+        finally:
+            os.chmod(sub, 0o700)
+        self.assertEqual([r['id'] for r in rows], ['a'])
+        self.assertFalse(os.path.exists(log), '目录不可写仍去抢锁，等满了重试')
+        self.assertEqual(left, ['s.json'])
+
+    def test_state_path_that_is_a_directory_is_left_alone(self):
+        """状态路径被一个目录占住时不抢锁、不写回：此前若去掉 `[ ! -d "$STATE" ]`，mv -f 会把临时文件
+        搬进那个目录里（还报成功），既不是状态也没有失败标记（12-10 补的变异缺口）。"""
+        st = os.path.join(self.d, 's.json')
+        os.makedirs(st)
+        rows = self.panel(json.loads(task('a')), st, {})
+        self.assertEqual([r['id'] for r in rows], ['a'])
+        self.assertEqual(os.listdir(st), [], '临时文件被搬进了占位目录')
+        self.assertFalse(os.path.exists(st + '.lock'), '锁没有释放或根本不该抢')
+        self.assertFalse(os.path.exists(st + '.fail'), '路径问题不该记成写回失败')
 
     def test_default_state_path_is_per_user(self):
         tmp = os.path.join(self.d, 'T')

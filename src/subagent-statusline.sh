@@ -108,8 +108,10 @@ if IFS= read -r -d '' input; then exit 0; fi
 
 prev='{}'
 # $(<file) 是内建读，不 fork；状态文件必须是本人的普通文件（不跟随符号链接）。
+# 外面套一层 { …; } 2>/dev/null（同样不 fork）：文件里有 NUL 字节时 bash ≥ 4.4 会往 stderr 打
+# 「命令替换：忽略输入中的 null 字节」，写在赋值后面的重定向拦不住它（12-10）。下面三处同理。
 [ "$state_ok" = 1 ] && [ -f "$STATE" ] && [ ! -L "$STATE" ] && [ -O "$STATE" ] &&
-  prev=$(< "$STATE")
+  { prev=$(< "$STATE"); } 2>/dev/null
 # 每个状态快照必须恰好含一个对象；损坏或多值的文件从空状态重建。
 is_obj() { printf '%s' "$1" | jq -se 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; }
 is_obj "$prev" || prev='{}'
@@ -155,16 +157,18 @@ rendered=$(printf '%s\n' "$prev" "$input" | jq -sc '
   ($in
   | (.columns | if type == "number" and . > 0 then . else 120 end) as $cols
   | (.tasks // [])[]
-  # 逐行兜底：某个 task 的字段类型不对（tokenCount 是字符串、description 是数字……）只让那一行
-  # 回到默认渲染；不兜的话整个 jq 中止，坏行之后的行全部丢失
+  # 逐行兜底：task 本身不是对象时只让那一行回到默认渲染；不兜的话整个 jq 中止，坏行之后的行
+  # 全部丢失。字段类型不对（status 是数字、tokenCount 是字符串、effort 是对象……）不丢行，按
+  # 「没有这个字段」只隐藏它那一段——与 mod 同口径（12-10 用户裁定；此前 status / effort / name
+  # 被 tostring 原样打出来，其余几种让整行回到默认渲染）
   | try (
     select(.id | type == "string")             # 契约里 id 是字符串；别的类型拿去索引 $prev 会出错
-  | (.status // "" | tostring | clean) as $st
+  | (.status | if type == "string" then clean else "" end) as $st
   | ($st == "" or $st == "running" or $st == "pending" or $st == "waiting") as $live
-  | (.tokenCount | if . == null then null elif type == "number" then (if . < 0 then null else . end) else error end) as $tc
+  | (.tokenCount | if type == "number" and . >= 0 then . else null end) as $tc
 
   # ── ctx 剩余百分比（纯文本；token 为 0 视为尚无首次用量，隐藏；<20% 追加 ⚠）──
-  | (if ($tc != null) and ($tc > 0) and ((.contextWindowSize // 0) > 0)
+  | (if ($tc != null) and ($tc > 0) and ((.contextWindowSize | type) == "number") and (.contextWindowSize > 0)
      then ((100 - ($tc * 100 / .contextWindowSize)) | floor
            | if . < 0 then 0 elif . > 100 then 100 else . end)
      else null end) as $pct
@@ -205,11 +209,11 @@ rendered=$(printf '%s\n' "$prev" "$input" | jq -sc '
 
   # ── 其余各段（纯文本，无 ANSI——面板会把转义码当字面文本显示）─────────
   | (if $tc == null or $tc <= 0 then "" else ($tc | kfmt) end) as $tok
-  | (.model | if . == null then "" elif type == "string" then (clean | sub("^claude-"; "") | sub("\\[1m\\]$"; "")) else error end) as $model
-  | ((.effort // "") | tostring | clean) as $eff
-  | ((.name // "") | tostring | clean) as $rawname
-  | (.label | if . == null then "" elif type == "string" then clean else error end) as $lb
-  | (.description | if . == null then "" elif type == "string" then clean else error end) as $ds
+  | (.model | if type == "string" then (clean | sub("^claude-"; "") | sub("\\[1m\\]$"; "")) else "" end) as $model
+  | (.effort | if type == "string" then clean elif type == "number" then tostring else "" end) as $eff
+  | (.name | if type == "string" then clean else "" end) as $rawname
+  | (.label | if type == "string" then clean else "" end) as $lb
+  | (.description | if type == "string" then clean else "" end) as $ds
   | (if $lb != "" then $lb else $ds end) as $desc
   # name 通常是无信息量的 "agent"，只有携带真实名字时才显示
   | (if $rawname != "" and $rawname != "agent" and ($desc | contains($rawname) | not)
@@ -292,6 +296,10 @@ if [ -n "$input" ] && [ "$state_ok" = 1 ] && [ ! -d "$STATE" ] && [ -d "$sdir" ]
       rm -f "$lock" 2>/dev/null; continue
     fi
     lt=$(mtime "$lock")
+    # 不是纯数字也按没取到（12-10）：GNU stat 的 -f 是「文件系统信息」，-c 那次落空、回落到 -f
+    # 时锁又被别人建起来，拿到的就是多行文本——下面的 [ -gt ] 与算术会报错并中止整个循环，单个
+    # 词的文本则在算术里按 0 算。
+    case $lt in *[!0-9]*) lt="" ;; esac
     # 锁恰好在 mkdir 与 stat 之间被释放：取不到 mtime 不代表锁很老，重试。按 0 算会把锁龄
     # 算成整个 epoch，跳过 PID 检查去 rm 一把刚被别人建起来的新锁。
     [ -n "$lt" ] || { sleep 0.05; continue; }
@@ -307,7 +315,7 @@ if [ -n "$input" ] && [ "$state_ok" = 1 ] && [ ! -d "$STATE" ] && [ -d "$sdir" ]
       # 超 5 秒的残锁：持有者 PID 还活着就继续等，否则回收（无 owner 说明创建者没走到写 owner
       # 那步）。超过 60 秒的不再看 PID：合法持有者只持锁几十毫秒，那个 PID 多半已被无关的长寿
       # 进程复用——照旧等下去，所有会话的写回都会失败、每轮白等 1 秒，直到它退出。
-      owner=""; [ -f "$lock/owner" ] && owner=$(< "$lock/owner")
+      owner=""; [ -f "$lock/owner" ] && { owner=$(< "$lock/owner"); } 2>/dev/null
       pid=${owner%%.*}
       if [ $((nowsec - lt)) -lt 60 ]; then
         case "$pid" in ''|*[!0-9]*|0) ;; *) if kill -0 "$pid" 2>/dev/null; then sleep 0.05; continue; fi ;; esac
@@ -318,7 +326,7 @@ if [ -n "$input" ] && [ "$state_ok" = 1 ] && [ ! -d "$STATE" ] && [ -d "$sdir" ]
   done
 fi
 release_lock() {                                  # 只删自己的锁（token 不符时不动）
-  owner=""; [ -f "$lock/owner" ] && owner=$(< "$lock/owner")
+  owner=""; [ -f "$lock/owner" ] && { owner=$(< "$lock/owner"); } 2>/dev/null
   [ "$owner" = "$tok" ] && rm -rf "$lock" 2>/dev/null
 }
 if [ "$got" = 1 ]; then
@@ -326,7 +334,7 @@ if [ "$got" = 1 ]; then
   printf '%s' "$tok" > "$lock/owner" 2>/dev/null
   trap release_lock EXIT
   prev='{}'
-  [ -f "$STATE" ] && [ ! -L "$STATE" ] && [ -O "$STATE" ] && prev=$(< "$STATE")
+  [ -f "$STATE" ] && [ ! -L "$STATE" ] && [ -O "$STATE" ] && { prev=$(< "$STATE"); } 2>/dev/null
   [ "$prev" = "$initprev" ] || is_obj "$prev" || prev='{}'
   new=$(printf '%s\n' "$prev" "$input" | jq -sc --argjson n "$n" '
     def clean: gsub("[\r\n\t]+"; " ") | gsub("\\p{Cc}"; "") | sub("^ +"; "") | sub(" +$"; "");
@@ -344,9 +352,9 @@ if [ "$got" = 1 ]; then
         and ((.value.t > ($wall - 600)) or (($ids | index($id)) != null))))) as $base
     | reduce ((.tasks | if type == "array" then .[] else empty end) | objects | select(.id | type == "string")) as $t
         ($base;
-         # status 与渲染用同一个 clean 口径：直接拿原值比对时 " running" 会被当成已结束，
-         # 这一帧刚显示过速率、写回却把条目删掉。
-         $t.id as $i | ($t.status // "" | tostring | clean) as $s | $t.tokenCount as $c
+         # status 与渲染用同一个 clean 口径（不是字符串同样当空状态）：直接拿原值比对时
+         # " running" 会被当成已结束，这一帧刚显示过速率、写回却把条目删掉。
+         $t.id as $i | ($t.status | if type == "string" then clean else "" end) as $s | $t.tokenCount as $c
          | if .[$i].t > $n then .  # 锁内重读到了更新的基线，旧采样的状态和读数都已过时
            elif (["running", "", "pending", "waiting"] | index($s)) == null then del(.[$i])
            elif ($c | type) != "number" or $c < 0 then .[$i] //= {t: $n, k: null}

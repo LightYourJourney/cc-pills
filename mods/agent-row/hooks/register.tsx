@@ -111,12 +111,9 @@ export const register: Register = on => {
         const dt = prev ? now - prev.t : 0
         if (!prev || dt < 0 || tokens < prev.k) {
           // 首次读数、时钟回拨或上下文压缩，从当前读数重新起算。
+          // 不按「多久没更新」剪枝（12-10）：读数停住的行还在跑，剪掉后会被当成新行按当前时刻
+          // 重建基线，读数一动就算出跨越整个停顿的假速率。条目在行结束或读数为 0 时删除。
           seen.set(id, { t: now, k: tokens, r: null })
-          if (seen.size > 256) {
-            for (const [k, v] of seen) {
-              if (v.t > now || now - v.t > 600_000) seen.delete(k)
-            }
-          }
         } else if (tokens !== prev.k && dt >= 1000) {
           // 读数增加：以两个变化点的间隔计算，间隔过久时重新取样。
           const r = dt < 600_000 ? (tokens - prev.k) / (dt / 1000) : null

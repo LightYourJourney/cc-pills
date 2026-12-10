@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { kfmt } from './register.tsx'
+import { kfmt, register } from './register.tsx'
 
 // AgentRow 的输入是 AgentInfo 再加 rowIds / columns / body / isHidden。
 function row(over: Record<string, unknown> = {}) {
@@ -266,6 +266,23 @@ function clocked($: any, on: any, start: number) {
   return [(ms: number) => { now += ms }, render] as const
 }
 
+// 不经引擎直接驱动 register：on 只收下处理函数，$ 只有假时钟，next 原样返回。挂载一次要几毫秒到
+// 几百毫秒（看机器负载），要问几十上百次的用例走这里，免得撞上 5 秒的单例超时；body 能否被引擎
+// 接受由上面走引擎的用例守着。返回 [推进时钟, 渲染]，渲染结果是 body（原样放行时为 null）。
+function direct(start: number) {
+  let now = start
+  let handler: any
+  register(((_name: string, _filter: unknown, h: unknown) => { handler = h }) as any)
+  const render = async (over: Record<string, unknown> = {}) => {
+    const e = { props: { ...row(over).props } }
+    const out = await handler({ clock: { now: async () => now } }, e, (x: unknown) => x)
+
+    return out === e ? null : (out.props.body as string)
+  }
+
+  return [(ms: number) => { now += ms }, render] as const
+}
+
 test('a row asked more often than its tokens are read never inflates the rate', async ($, on) => {
   // 引擎约 5 秒读一次 tokenCount，同一行却会因 label / rowIds 变化被多次询问。真实速率
   // 1000 tok/s、每秒问一次：基线若按「被问到的时刻」推进，5 秒的增量会算进 1 秒里（↑5.0k/s）。
@@ -370,4 +387,177 @@ test('ordinary emoji and combining accents survive oneLine', async ($, on) => {
 test('whitespace is folded the way the bash panel folds it', async ($, on) => {
   const text = await harness($, on)({ description: '  a   b\t\tc d\n ', label: '' })
   expect(text.startsWith('a   b c d  — ')).toBe(true)
+})
+
+test('the label wins over the description and is cleared on its way to the engine', async ($, on) => {
+  // label 是模型写的进度摘要，优先于 description；正文已经带上它，props.label 必须清空，
+  // 否则引擎会在行首再画一遍
+  let label: unknown = 'unset'
+  on('clock.now', () => ({ value: Date.now() }))
+  on('ui.render', ($: any, e: any) => {
+    label = e.props.label
+    const { Text } = $.ui.resolve(e)
+
+    return Text({ children: String(e.props.body ?? '') })
+  })
+  const ui = await $.ui.mount({
+    ...row({ label: '第 3 步：跑测试', description: '审查并发写' }),
+    surface: 'terminal',
+  })
+  const text = (await ui.find({ type: 'Text' }))?.text ?? ''
+  await ui.unmount()
+
+  expect(text.startsWith('第 3 步：跑测试  — ')).toBe(true)
+  expect(text).not.toContain('审查并发写')
+  expect(label).toBe('')
+})
+
+test('an increase within a second neither shows a rate nor moves the baseline', async ($, on) => {
+  const [tick, render] = clocked($, on, 1_700_000_500_000)
+  await render({ id: 'sub', tokenCount: 100_000 })
+  tick(500)
+  expect(await render({ id: 'sub', tokenCount: 101_000 })).not.toContain('↑')
+  tick(500)                                         // 距基线恰好 1 s：仍从原来的变化点起算
+  expect(await render({ id: 'sub', tokenCount: 102_000 })).toContain('↑2.0k/s')
+})
+
+test('a finished row shows no rate and forgets its baseline', async ($, on) => {
+  const [tick, render] = clocked($, on, 1_700_000_600_000)
+  await render({ id: 'fin', tokenCount: 100_000 })
+  tick(2000)
+  expect(await render({ id: 'fin', status: 'completed', tokenCount: 104_000 })).not.toContain('↑')
+  tick(2000)                                        // 条目已随结束态删除：变回运行态时从头起算
+  expect(await render({ id: 'fin', tokenCount: 108_000 })).not.toContain('↑')
+  tick(2000)
+  expect(await render({ id: 'fin', tokenCount: 110_000 })).toContain('↑1.0k/s')
+})
+
+test('a held rate does not survive a compaction', async ($, on) => {
+  const [tick, render] = clocked($, on, 1_700_000_700_000)
+  await render({ id: 'cmp', tokenCount: 100_000 })
+  tick(2000)
+  expect(await render({ id: 'cmp', tokenCount: 104_000 })).toContain('↑2.0k/s')
+  tick(2000)
+  expect(await render({ id: 'cmp', tokenCount: 40_000 })).not.toContain('↑')
+  tick(1000)                                        // 读数没变：回落时旧速率已清掉，不能在保留期里又冒出来
+  expect(await render({ id: 'cmp', tokenCount: 40_000 })).not.toContain('↑')
+})
+
+test('a pending row is live: it keeps its rate and its duration', async ($, on) => {
+  const start = 1_700_000_800_000
+  const [tick, render] = clocked($, on, start)
+  await render({ id: 'pd', status: 'pending', tokenCount: 100_000 })
+  tick(2000)
+  expect(await render({
+    id: 'pd', status: 'pending', description: 'work', tokenCount: 104_000,
+    startTime: start + 2000 - 125_000,
+  })).toBe('work  — opus-5-5 · high · tok 104k ↑2.0k/s · ctx 剩89% · 2m05s [pending]')
+})
+
+test('a rate under one token per second is not shown', async ($, on) => {
+  const [tick, render] = clocked($, on, 1_700_000_900_000)
+  await render({ id: 'slow', tokenCount: 1000 })
+  tick(10_000)
+  expect(await render({ id: 'slow', tokenCount: 1004 })).not.toContain('↑')     // 0.4 tok/s
+  tick(10_000)
+  expect(await render({ id: 'slow', tokenCount: 1014 })).toContain('tok 1k ↑1/s')   // 恰好 1 tok/s
+})
+
+test('a duration needs an epoch-millisecond start time and is clamped at zero', async () => {
+  const start = 1_700_001_000_000
+  const [, render] = direct(start)
+  const bare = {
+    description: 'work', model: 'm', effort: undefined, tokenCount: 0, contextWindowSize: undefined,
+  }
+  const at = (startTime: number) => render({ ...bare, startTime })
+
+  expect(await at(1_700_001_000)).toBe('work  — m')          // epoch 秒：不是可信的毫秒时刻
+  expect(await at(1e12)).toBe('work  — m')
+  expect(await at(start + 30_000)).toBe('work  — m · 0s')    // 起点在未来：不出负数
+  expect(await at(start - 59_999)).toBe('work  — m · 59s')
+  expect(await at(start - 60_000)).toBe('work  — m · 1m00s')
+  expect(await at(start - 3_599_000)).toBe('work  — m · 59m59s')
+  expect(await at(start - 3_600_000)).toBe('work  — m · 1h00m')
+  expect(await at(start - 86_399_000)).toBe('work  — m · 23h59m')
+  expect(await at(start - 86_400_000)).toBe('work  — m · 1d0h')
+})
+
+test('every narrow symbol counts as one column', async () => {
+  // …↑↓↺↻⇡⇣ 是 3 字节但终端按 1 列画：按 2 列算会把刚好放得下的描述多裁一段
+  const [, body] = direct(1_700_001_050_000)
+  const bare = {
+    label: '', tokenCount: 0, contextWindowSize: undefined,
+    effort: undefined, startTime: undefined, model: 'opus-5',
+  }
+  for (const ch of '…↑↓↺↻⇡⇣') {
+    expect(await body({ ...bare, description: `a${ch}bcdef`, columns: 18 })).toBe(`a${ch}bcdef  — opus-5`)
+  }
+  // 换成宽字符就超出 1 列，必须截断
+  expect(await body({ ...bare, description: 'a中bcdef', columns: 18 })).toBe('a中bcd…  — opus-5')
+})
+
+test('kfmt carries to the next unit exactly at the display boundary', () => {
+  const cases: Array<[number, string]> = [
+    [999, '999'], [999.5, '1k'], [1000, '1k'], [999_499, '999k'], [999_500, '1M'],
+    [1_250_000, '1.3M'], [99_949_999, '99.9M'], [99_950_000, '100M'], [999_449_999, '999M'],
+    [999_450_000, '1B'], [1_250_000_000, '1.3B'],
+  ]
+  for (const [n, want] of cases) expect(kfmt(n)).toBe(want)
+})
+
+test('context left is clamped at zero when the reading exceeds the window', async ($, on) => {
+  const text = await harness($, on)({ tokenCount: 1_250_000, contextWindowSize: 1_000_000 })
+  expect(text).toContain('ctx 剩0%⚠')
+})
+
+test('wrong-typed fields are treated as absent, one field at a time', async () => {
+  // bash 面板在坏类型输入下以这里为准（12-10 用户裁定）：只隐藏那一段，其余照常
+  const start = 1_700_001_100_000
+  const [, render] = direct(start)
+  const base = {
+    description: 'work', model: 'm', effort: 'high', tokenCount: 250_000,
+    contextWindowSize: 1_000_000, startTime: start - 125_000,
+  }
+  const full = 'work  — m · high · tok 250k · ctx 剩75% · 2m05s'
+  expect(await render(base)).toBe(full)
+  for (const status of [5, true, {}, ['running']]) expect(await render({ ...base, status })).toBe(full)
+  for (const effort of [true, {}, { level: 'high' }, ['high']]) {
+    expect(await render({ ...base, effort })).toBe('work  — m · tok 250k · ctx 剩75% · 2m05s')
+  }
+  for (const tokenCount of ['5', true, {}, [1]]) {
+    expect(await render({ ...base, tokenCount })).toBe('work  — m · high · 2m05s')
+  }
+  for (const contextWindowSize of ['5', true, {}, [1]]) {
+    expect(await render({ ...base, contextWindowSize })).toBe('work  — m · high · tok 250k · 2m05s')
+  }
+  for (const model of [5, true, {}, ['m']]) {
+    expect(await render({ ...base, model })).toBe('work  — high · tok 250k · ctx 剩75% · 2m05s')
+  }
+  for (const description of [5, true, {}, ['work']]) {
+    expect(await render({ ...base, description })).toBe('m · high · tok 250k · ctx 剩75% · 2m05s')
+  }
+  // label 经引擎测不了（它不接受把非字符串的 label 改写成 ''，真实引擎只给字符串或不给），这里直接驱动
+  for (const label of [5, true, {}, ['x']]) expect(await render({ ...base, label })).toBe(full)
+  for (const startTime of ['5', true, {}, [1]]) {
+    expect(await render({ ...base, startTime })).toBe('work  — m · high · tok 250k · ctx 剩75%')
+  }
+})
+
+test('a row that outlives 600 s among hundreds of others gets no rate across the gap', async () => {
+  // 此前 seen 超过 256 条就按「600 s 没更新」剪枝，仍在跑、只是读数停住的行也被剪掉：随后被当成
+  // 新行按当前时刻重建基线，读数一动就算出跨越整个停顿的假速率（实测 ↑99.7k/s）。条目只在行以
+  // 结束态渲染或读数为 0 时删除（12-10）。
+  const [tick, render] = direct(1_700_001_200_000)
+  const x = {
+    id: 'x', description: '', model: 'm', effort: undefined,
+    contextWindowSize: undefined, startTime: undefined,
+  }
+  for (let i = 0; i < 300; i++) await render({ id: `busy${i}`, tokenCount: 5000 })
+  await render({ ...x, tokenCount: 1000 })
+  tick(601_000)
+  await render({ id: 'late', tokenCount: 5000 })     // 新 id：此前在这里触发剪枝
+  tick(1000)
+  await render({ ...x, tokenCount: 1000 })
+  tick(3000)
+  expect(await render({ ...x, tokenCount: 300_000 })).toBe('m · tok 300k')
 })
