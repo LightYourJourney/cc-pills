@@ -4,6 +4,8 @@
   - CLAUDE_SL_TMP → 沙箱目录：色板 / git / token / 状态 / 锁全部写在里面
   - CLAUDE_SL_NO_REFRESH=1：不派生后台刷新进程；色板与 git 缓存由一次同步 --refresh 预先生成
   - XDG_CONFIG_HOME → 沙箱配置：示例配置 + theme = dracula（主题固定，不读 iTerm 偏好）
+  - HOME → 沙箱里的空目录：中转站口径要读的 CC Switch 账本（$HOME/.cc-switch/cc-switch.db）等
+    从家目录拼出来的路径都落在沙箱里，不会打开用户的真实文件
   - 清掉 TERM_PROGRAM / LC_TERMINAL / ITERM_PROFILE / ANTHROPIC_BASE_URL，固定 truecolor 与 UTF-8 locale
   - Claude 状态页缓存与「上次拉取时刻」都预先写好：不会联网
   - 工作目录是沙箱里新建的 git 仓库 demo（分支 main）
@@ -91,8 +93,24 @@ def run_facts(script=SCRIPT, env=None, bash='bash'):
     return dict(l.split('=', 1) for l in r.stdout.splitlines() if '=' in l), r
 
 
-# 渲染脚本自述：token 缓存的格式版本等不在测试里另抄一份
-RENDERER_FACTS = run_facts()[0]
+# 渲染脚本自述：token 缓存的格式版本等不在测试里另抄一份。
+# 每个测试模块导入时都会跑这一次，所以不能带着调用者的环境：自述模式会读用户配置
+# （claude-statusline.conf）、看缓存根里的色板。家目录、配置目录与缓存根都指到一条不可能存在的路径上
+# （12-10：此前直接继承环境，读的是用户真实的配置）。
+_NOWHERE = os.path.join(os.devnull, 'ccpills-nowhere')
+RENDERER_FACTS = run_facts(env=dict(
+    {k: v for k, v in os.environ.items() if k != 'CLAUDE_CONFIG_DIR'},
+    HOME=_NOWHERE, XDG_CONFIG_HOME=_NOWHERE, CLAUDE_SL_TMP=_NOWHERE))[0]
+
+
+def need_system_bash(test, reason):
+    """「要在系统自带的 bash 3.x 下跑」的用例前提不满足时（没有 /bin/bash、不是 3.x、守卫的候选位置
+    没有新版 bash）统一走这里：平时跳过。CI 的 macOS 作业是这些用例唯一真跑的地方，那里设
+    CCPILLS_REQUIRE_SYSTEM_BASH=1，前提不满足就按失败算——否则 runner 镜像哪天变了，
+    用例全被跳过而 CI 照样是绿的（12-10 用户裁定）。"""
+    if os.environ.get('CCPILLS_REQUIRE_SYSTEM_BASH') == '1':
+        test.fail(reason)
+    test.skipTest(reason)
 
 
 def tok_line(**kw):
@@ -113,7 +131,10 @@ class Sandbox:
         self.tmp = os.path.join(self.dir, 'slt')
         self.cfg = os.path.join(self.dir, 'cfg')
         self.repo = os.path.join(self.dir, 'demo')
-        for d in (self.tmp, self.cfg, self.repo):
+        # HOME 单独一个子目录，不直接用沙箱根：工作目录都建在沙箱根下，那样目录项会被缩成 ~/…
+        # （12-10：此前 HOME 是真实的，relay 刷新把用户的 CC Switch 账本路径交给了 token 助手）
+        self.home = os.path.join(self.dir, 'home')
+        for d in (self.tmp, self.cfg, self.repo, self.home):
             os.makedirs(d)
         with open(EXAMPLE_CONF) as f:
             conf = f.read()
@@ -127,7 +148,7 @@ class Sandbox:
                     if k not in ('TERM_PROGRAM', 'LC_TERMINAL', 'ITERM_PROFILE', 'ANTHROPIC_BASE_URL',
                                  'CLAUDE_CONFIG_DIR')}
         self.env.update(CLAUDE_SL_TMP=self.tmp, CLAUDE_SL_NO_REFRESH='1', XDG_CONFIG_HOME=self.cfg,
-                        COLORTERM='truecolor', TERM='xterm-256color', LC_ALL=LOCALE, LANG=LOCALE)
+                        HOME=self.home, COLORTERM='truecolor', TERM='xterm-256color', LC_ALL=LOCALE, LANG=LOCALE)
         subprocess.run(['git', 'init', '-q', '.'], cwd=self.repo, check=True, timeout=TIMEOUT, env=self.env)
         subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/main'], cwd=self.repo, check=True,
                        timeout=TIMEOUT, env=self.env)

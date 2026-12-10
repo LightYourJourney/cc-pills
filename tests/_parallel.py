@@ -1,6 +1,6 @@
 """并行跑测试：把各模块的用例按轮转切成 N 片，每片一个 `python3 -m unittest` 进程。
 
-每个渲染用例本来就在独立沙箱里（私有缓存根、XDG 配置、隔离的 git 配置；HOME 仍是真实的），
+每个渲染用例本来就在独立沙箱里（私有缓存根、XDG 配置、HOME、隔离的 git 配置），
 彼此不共享状态，可以并行。
 对时序敏感的模块（tokens 的共享时间预算、subagent 的并发抢锁）在并行段之后串行跑，
 免得被别的分片抢 CPU 而误报。用法见 run_tests.sh。
@@ -21,7 +21,8 @@ def _mods(name, default):
 
 
 PARALLEL = _mods('CCP_PARALLEL', ['test_render', 'test_theme', 'test_cache',
-                                  'test_freshness', 'test_install', 'test_doctor', 'test_parallel'])
+                                  'test_freshness', 'test_install', 'test_doctor', 'test_parallel',
+                                  'test_infra'])
 SERIAL = _mods('CCP_SERIAL', ['test_tokens', 'test_subagent'])
 
 

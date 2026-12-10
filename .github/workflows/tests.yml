@@ -36,6 +36,10 @@ jobs:
           for f in tools/doctor.sh tools/doctor/*.sh tools/lib/*.sh install.sh; do /bin/bash -n "$f"; done
           python3 -m py_compile src/*.py tests/*.py
       - name: 跑测试（隔离沙箱，不联网）
+        env:
+          # 「系统自带 bash 3.2」那几个用例只有这个作业真跑（ubuntu 的 /bin/bash 是 5.x，自动跳过）：
+          # 这里找不到 /bin/bash 3.x 或 brew 的新版 bash 时按失败算，不能跳过后照样报绿。
+          CCPILLS_REQUIRE_SYSTEM_BASH: '1'
         run: bash run_tests.sh
 
   linux:
