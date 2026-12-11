@@ -200,7 +200,7 @@ norm_path_cmd() {  # norm_path_cmd <command> → 全局 NORM
 dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
   local s=$1 word="" sqinner="" single=0 ncm=0 in_unq=0 shell=0 dashc=0 ch pre rest=""
   local inq="" qfirst=0 qesc=0 esc=0 i=0 n envok=0 skip=0 skipo=0 optend=0 longok=0 kind="" body hasc ok
-  local qb="" allow flav osign=-
+  local qb="" allow flav osign=- dbin=""
   n=${#s}
   while :; do
     if [ -z "$rest" ]; then                      # 补下一窗；引号 / 反斜杠可跨窗
@@ -266,7 +266,7 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
           if [ "$skip" = 1 ]; then
             skip=0                                # -o / -O / --rcfile 后面的参数词：跳过
             if [ "$skipo" = 1 ]; then             # -o / +o 的选项名按实测放行（见上面 12-11 一节）
-              pt_optname_ok "$flav" "$osign" "$word" || { shell=0; dashc=0; }
+              pt_optname_ok "$flav" "$osign" "$word" "$dbin" || { shell=0; dashc=0; }
             elif [ "$skipo" = 2 ]; then           # bash 的 -O / +O：shopt 名
               case $word in
                 cdable_vars|cdspell|checkhash|checkwinsize|cmdhist|compat31|dotglob|execfail|expand_aliases|\
@@ -308,7 +308,8 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
                   case $flav in
                     bash) allow=abefhiklmpstuvxBCEHPTc ;;
                     zsh) allow=adefghiklmpstuvwxyBCDEFGHIJKLMNOPQRSTUVWXYZ0123456789c ;;
-                    dash) allow=abefilmsuvxCEIVc ;;
+                    dash) allow=abefilmsuvxCEIVc
+                          case $word in *p*) pt_dash_probe "$dbin" p && allow=${allow}p ;; esac ;;
                     *) allow=abefilmsuvxCEc ;;
                   esac
                   case $body in
@@ -328,10 +329,11 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
                   bash|*/bash) kind=bash; longok=1 ;;
                   zsh|*/zsh) kind=zsh; longok=1 ;;
                   dash|*/dash) kind=dash ;;
-                  *) kind=sh ;;
+                  *) kind='sh' ;;
                 esac
                 flav=$kind                                       # 短选项与选项名按哪个 shell 判
-                if [ "$kind" = sh ]; then pt_sh_flavor "$word"; flav=$SHF; fi ;;
+                dbin=$word
+                if [ "$kind" = sh ]; then pt_sh_flavor "$word"; flav=$SHF; dbin=$SHB; fi ;;
               *) shell=0; dashc=0; envok=0 ;;                  # 非选项词：-c 不再是这个 shell 的参数
             esac
           fi
@@ -352,9 +354,9 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
 # sh 实际是哪个 shell（12-11 用户裁定「按实测精确化」）：macOS 的 /bin/sh 按 /private/var/select/sh
 # 转给 bash / dash / zsh；Linux 上 /bin/sh 通常是指向 dash 或 bash 的符号链接。只看链接，不起进程。
 # 认出 bash 或 dash 就写 SHF，否则 SHF 为空（调用方取 bash 与 dash 的交集）。
-pt_sh_flavor() {  # pt_sh_flavor <sh 词> → 全局 SHF=bash|dash|空
+pt_sh_flavor() {  # pt_sh_flavor <sh 词> → 全局 SHF=bash|dash|空，SHB=顺着链接找到的那个文件
   local t=$1 l i=0
-  SHF=""
+  SHF=""; SHB=""
   case $t in */*) ;; *) t=$(command -v sh 2>/dev/null) || return 0 ;; esac
   [ "$t" = /bin/sh ] && [ -L /private/var/select/sh ] && t=$(readlink /private/var/select/sh)
   while [ -L "$t" ] && [ "$i" -lt 16 ]; do
@@ -363,7 +365,31 @@ pt_sh_flavor() {  # pt_sh_flavor <sh 词> → 全局 SHF=bash|dash|空
     i=$((i + 1))
   done
   case ${t##*/} in bash) SHF=bash ;; dash) SHF=dash ;; esac
+  SHB=$t
   return 0
+}
+
+# dash 各版本认的选项不一样，查不了一张表（12-11 CI 实测）：Ubuntu 26.04 的 dash 0.5.12-12 认
+# -o pipefail（Debian 从 0.5.12-7 起打了上游补丁），24.04 的 0.5.12-6 不认；-p / -o privileged
+# Linux 上的 dash 认、macOS 自带的不认。这几项就拿本机那个 dash 实跑 `dash 选项 -c :` 定
+# （: 什么都不做），按「文件 + 选项」缓存，一次诊断每项最多起一个进程。
+PT_DP_KEYS=""
+pt_dash_probe() {  # pt_dash_probe <dash 路径或名字> <p|pipefail|privileged> → 0 这个 dash 认
+  local b=$1 r
+  case $b in */*) ;; ?*) b=$(command -v "$b" 2>/dev/null) || return 1 ;; *) return 1 ;; esac
+  [ -x "$b" ] || return 1
+  case $PT_DP_KEYS in
+    *"|1 $2 $b|"*) return 0 ;;
+    *"|0 $2 $b|"*) return 1 ;;
+  esac
+  case $2 in
+    p) "$b" -p -c : </dev/null >/dev/null 2>&1 ;;
+    pipefail|privileged) "$b" -o "$2" -c : </dev/null >/dev/null 2>&1 ;;
+    *) false ;;
+  esac
+  r=$?
+  if [ "$r" = 0 ]; then PT_DP_KEYS="$PT_DP_KEYS|1 $2 $b|"; else PT_DP_KEYS="$PT_DP_KEYS|0 $2 $b|"; fi
+  return "$r"
 }
 
 # zsh 5.9 的全部选项名（print -l ${(k)options}，小写、无下划线）
@@ -392,7 +418,7 @@ PT_ZSH_OPTS=" aliases aliasfuncdef allexport alwayslastprompt alwaystoend append
 
 # -o / +o 的选项名：这个 shell 认得、且设上之后命令照常执行才返回 0（逐个用真实 shell 实跑确认，12-11）。
 # 认不得的名字 shell 报错退出；-o noexec（zsh 里是 exec 关掉）不执行；zsh 的 restricted 打开后不能执行带 / 的命令。
-pt_optname_ok() {  # pt_optname_ok <bash|zsh|dash|空> <-|+> <名字>
+pt_optname_ok() {  # pt_optname_ok <bash|zsh|dash|空> <-|+> <名字> [dash 路径]
   local n on=1
   case $1 in
     bash) case $3 in
@@ -403,6 +429,7 @@ pt_optname_ok() {  # pt_optname_ok <bash|zsh|dash|空> <-|+> <名字>
     dash) case $3 in
             allexport|debug|emacs|errexit|ignoreeof|interactive|monitor|noclobber|noglob|nolog|notify|nounset|\
             stdin|verbose|vi|xtrace) return 0 ;;
+            pipefail|privileged) pt_dash_probe "$4" "$3"; return ;;   # 看版本，见 pt_dash_probe
           esac ;;
     zsh)  # 不分大小写、忽略下划线；不在表里而以 no 开头的是取反（nonomatch = 关掉 nomatch）
           n=$(printf '%s' "$3" | tr 'A-Z' 'a-z'); n=${n//_/}

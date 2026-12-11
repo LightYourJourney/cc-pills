@@ -603,6 +603,7 @@ class Install(unittest.TestCase):
         P = '~/.claude/statusline-command.sh'
         bad = []      # 实跑执行不到
         good = []     # 实跑执行得到
+        by_ver = []   # 看本机 dash 版本：判定要与实跑一致（12-11 CI：Ubuntu 26.04 的 dash 认 pipefail，24.04 不认）
         for q in ("'", '"'):
             a = f'{q}{P}{q}'
             bad += [f'bash -norc {a}', f'bash -restricted {a}', f'bash -nc {a}', f'bash -rc {a}',
@@ -617,10 +618,12 @@ class Install(unittest.TestCase):
                 good += [f'zsh -ceo pipefail {a}', f'zsh -eo pipefail -c {a}', f'zsh -l --login -c {a}']
             bad += [f'dash -cO extglob {a}', f'dash - -c {a}']
             # 12-11 复审：放行集按 shell 种类分。zsh 的 -b 结束选项（后面的 -c 成了脚本名），dash 没有 -t；
-            # -o 的选项名也要认得（dash 不认 pipefail，noexec 不执行）
+            # -o 的选项名也要认得（noexec 不执行）
             bad += [f'dash -t -c {a}', f'dash -tc {a}', f'dash +t -c {a}', f'dash -et -c {a}',
-                    f'dash -eo pipefail -c {a}', f'dash -o pipefail -c {a}',
                     f'bash -o noexec -c {a}', f'bash -eo noexec -c {a}']
+            if self.real_shells('dash'):
+                by_ver += [f'dash -eo pipefail -c {a}', f'dash -o pipefail -c {a}', f'dash +o pipefail -c {a}',
+                           f'dash -p -c {a}', f'dash -ep -c {a}', f'dash -o privileged -c {a}']
             good += [f'bash -o posix -c {a}', f'bash +o errexit -c {a}',
                      # 12-11「按实测精确化」：bash 认得的 -o 名都算（+o noexec 只是保持执行）；-O 的 shopt 名
                      # 要是 3.2 与 5 都有的，写错名字 bash 报错退出
@@ -647,11 +650,15 @@ class Install(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.points_to(cmd, home_dest, env=env), 0, cmd)
                 self.assertTrue(self.run_real(cmd, env), f'shell 实际没有执行到安装副本：{cmd}')
+        real_by_ver = {cmd: self.run_real(cmd, env) for cmd in by_ver}
+        for cmd in by_ver:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 0 if real_by_ver[cmd] else 2, cmd)
         # /bin/bash 3.2 下同样
         if os.path.exists('/bin/bash'):
-            for cmd in bad + good:
+            for cmd in bad + good + by_ver:
                 with self.subTest(cmd=cmd, shell='/bin/bash'):
-                    want = 0 if cmd in good else 2
+                    want = 0 if cmd in good or real_by_ver.get(cmd) else 2
                     self.assertEqual(self.points_to(cmd, home_dest, env=env, shell='/bin/bash'), want, cmd)
         # sh 按本机 sh 实际是谁判（12-11 用户裁定「按实测精确化」）：macOS 上是 bash，Linux 上常是 dash，
         # 判定要与本机实跑结果一致
