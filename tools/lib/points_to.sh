@@ -180,12 +180,13 @@ norm_path_cmd() {  # norm_path_cmd <command> → 全局 NORM
 #   - 合并短选项逐字符判，按 shell 种类各有放行集（`$sh -X -c 脚本` 逐个字母实跑能执行到脚本的）：
 #     bash a b e f h i k l m p s t u v x B C E H P T；zsh a d e f g h i k l m p s t u v w x y、
 #     B–Z 中除 A 外的大写、0–9（zsh 的 -b 结束选项，后面的 -c 成了脚本名）；dash a b e f i l m s u v x
-#     C E I V（没有 -t）；sh 可能是 bash 也可能是 dash，取两者共有的 a b e f i l m s u v x C E。
+#     C E I V（没有 -t）；sh 先看本机 sh 实际是谁（见 pt_sh_flavor）：是 bash 或 dash 就按那个 shell 判，
+#     认不出才取两者共有的 a b e f i l m s u v x C E（12-11 用户裁定「按实测精确化」）。
 #     含 n（不执行）、r（受限）等的簇、单横线的长选项（-norc / -restricted）都不算；
 #     o 只能在簇末尾并吃掉下一个词，O 同理但只有 bash 认（zsh 的 -O 是普通选项，dash 没有 -O）；
-#   - -o / +o 的选项名也要在放行集里：errexit nounset xtrace verbose noglob allexport noclobber
-#     notify monitor emacs vi ignoreeof nolog，pipefail 只有 bash / zsh 认（dash 报 Illegal option），
-#     posix 只有 bash 认；noexec 不执行，别的名字不猜；
+#   - -o / +o 的选项名按 shell 实测判（见 pt_optname_ok）：bash 与 dash 各认自己的名字表，-o noexec 不执行；
+#     zsh 名字不分大小写、忽略下划线、可带 no 前缀取反，只有「exec 关掉」与「restricted 打开」不执行；
+#     -O / +O 的 shopt 名要是 bash 3.2 与 5 都有的（写错名字 bash 报错退出、不执行）；
 #   - 单独的 - 与 -- 一样结束选项；
 #   - 长选项（--norc --noprofile --posix --login --noediting --verbose --rcfile --init-file，bash 也认单横线写法
 #     -norc -c）只在所有短选项之前才算，只有 bash 认（zsh 只认 --login），sh / dash 一律不认；
@@ -199,7 +200,7 @@ norm_path_cmd() {  # norm_path_cmd <command> → 全局 NORM
 dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
   local s=$1 word="" sqinner="" single=0 ncm=0 in_unq=0 shell=0 dashc=0 ch pre rest=""
   local inq="" qfirst=0 qesc=0 esc=0 i=0 n envok=0 skip=0 skipo=0 optend=0 longok=0 kind="" body hasc ok
-  local qb="" allow
+  local qb="" allow flav osign=-
   n=${#s}
   while :; do
     if [ -z "$rest" ]; then                      # 补下一窗；引号 / 反斜杠可跨窗
@@ -265,14 +266,17 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
           if [ "$skip" = 1 ]; then
             skip=0                                # -o / -O / --rcfile 后面的参数词：跳过
             if [ "$skipo" = 1 ]; then             # -o / +o 的选项名按实测放行（见上面 12-11 一节）
-              skipo=0
+              pt_optname_ok "$flav" "$osign" "$word" || { shell=0; dashc=0; }
+            elif [ "$skipo" = 2 ]; then           # bash 的 -O / +O：shopt 名
               case $word in
-                errexit|nounset|xtrace|verbose|noglob|allexport|noclobber|notify|monitor|emacs|vi|ignoreeof|nolog) ;;
-                pipefail) [ "$kind" = bash ] || [ "$kind" = zsh ] || { shell=0; dashc=0; } ;;
-                posix) [ "$kind" = bash ] || { shell=0; dashc=0; } ;;
+                cdable_vars|cdspell|checkhash|checkwinsize|cmdhist|compat31|dotglob|execfail|expand_aliases|\
+                extdebug|extglob|extquote|failglob|force_fignore|gnu_errfmt|histappend|histreedit|histverify|\
+                hostcomplete|huponexit|interactive_comments|lithist|login_shell|mailwarn|no_empty_cmd_completion|\
+                nocaseglob|nocasematch|nullglob|progcomp|promptvars|restricted_shell|shift_verbose|sourcepath|xpg_echo) ;;
                 *) shell=0; dashc=0 ;;
               esac
             fi
+            skipo=0
           elif [ "$shell" = 1 ] && [ "$dashc" = 1 ] && dash_c_arg "$single" "$sqinner"; then
             CCMD=$sqinner; return 0
           elif [ "$shell" = 1 ] && [ "$dashc" = 1 ] && [ "$optend" = 0 ] && [ "$single" = 0 ] && [ "$word" = -- ]; then
@@ -300,8 +304,8 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
                   # 合并短选项逐字符按实测判：只有会真的执行命令的字母放行（n 不执行、r 受限、
                   # 单横线长选项 -norc / -restricted 里必有这类字母），放行集按 shell 种类分（见上面
                   # 12-11 一节）；o / O 只能在末尾并带走下一个词，O 只有 bash 带参数
-                  body=${word#?}; ok=1; skip=0; skipo=0
-                  case $kind in
+                  body=${word#?}; ok=1; skip=0; skipo=0; osign=${word%"$body"}
+                  case $flav in
                     bash) allow=abefhiklmpstuvxBCEHPTc ;;
                     zsh) allow=adefghiklmpstuvwxyBCDEFGHIJKLMNOPQRSTUVWXYZ0123456789c ;;
                     dash) allow=abefilmsuvxCEIVc ;;
@@ -309,7 +313,7 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
                   esac
                   case $body in
                     *o) body=${body%o}; skip=1; skipo=1 ;;
-                    *O) if [ "$kind" = bash ]; then body=${body%O}; skip=1; fi ;;
+                    *O) if [ "$flav" = bash ]; then body=${body%O}; skip=1; skipo=2; fi ;;
                   esac
                   case $body in *[!$allow]*) ok=0 ;; esac
                   if [ "$ok" = 1 ]; then
@@ -325,7 +329,9 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
                   zsh|*/zsh) kind=zsh; longok=1 ;;
                   dash|*/dash) kind=dash ;;
                   *) kind=sh ;;
-                esac ;;
+                esac
+                flav=$kind                                       # 短选项与选项名按哪个 shell 判
+                if [ "$kind" = sh ]; then pt_sh_flavor "$word"; flav=$SHF; fi ;;
               *) shell=0; dashc=0; envok=0 ;;                  # 非选项词：-c 不再是这个 shell 的参数
             esac
           fi
@@ -341,6 +347,79 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
     dash_c_arg "$single" "$sqinner" && [ -z "$inq" ] && \
     { CCMD=$sqinner; return 0; }
   return 1
+}
+
+# sh 实际是哪个 shell（12-11 用户裁定「按实测精确化」）：macOS 的 /bin/sh 按 /private/var/select/sh
+# 转给 bash / dash / zsh；Linux 上 /bin/sh 通常是指向 dash 或 bash 的符号链接。只看链接，不起进程。
+# 认出 bash 或 dash 就写 SHF，否则 SHF 为空（调用方取 bash 与 dash 的交集）。
+pt_sh_flavor() {  # pt_sh_flavor <sh 词> → 全局 SHF=bash|dash|空
+  local t=$1 l i=0
+  SHF=""
+  case $t in */*) ;; *) t=$(command -v sh 2>/dev/null) || return 0 ;; esac
+  [ "$t" = /bin/sh ] && [ -L /private/var/select/sh ] && t=$(readlink /private/var/select/sh)
+  while [ -L "$t" ] && [ "$i" -lt 16 ]; do
+    l=$(readlink "$t") || return 0
+    case $l in /*) t=$l ;; *) t=${t%/*}/$l ;; esac
+    i=$((i + 1))
+  done
+  case ${t##*/} in bash) SHF=bash ;; dash) SHF=dash ;; esac
+  return 0
+}
+
+# zsh 5.9 的全部选项名（print -l ${(k)options}，小写、无下划线）
+PT_ZSH_OPTS=" aliases aliasfuncdef allexport alwayslastprompt alwaystoend appendcreate appendhistory autocd
+ autocontinue autolist automenu autonamedirs autoparamkeys autoparamslash autopushd autoremoveslash autoresume
+ badpattern banghist bareglobqual bashautolist bashrematch beep bgnice braceccl braceexpand bsdecho caseglob
+ casematch casepaths cbases cdablevars cdsilent chasedots chaselinks checkjobs checkrunningjobs clobber
+ clobberempty combiningchars completealiases completeinword continueonerror correct correctall cprecedences
+ cshjunkiehistory cshjunkieloops cshjunkiequotes cshnullcmd cshnullglob debugbeforecmd dotglob dvorak emacs
+ equals errexit errreturn evallineno exec extendedglob extendedhistory flowcontrol forcefloat functionargzero
+ glob globalexport globalrcs globassign globcomplete globdots globstarshort globsubst hashall hashcmds hashdirs
+ hashexecutablesonly hashlistall histallowclobber histappend histbeep histexpand histexpiredupsfirst
+ histfcntllock histfindnodups histignorealldups histignoredups histignorespace histlexwords histnofunctions
+ histnostore histreduceblanks histsavebycopy histsavenodups histsubstpattern histverify hup ignorebraces
+ ignoreclosebraces ignoreeof incappendhistory incappendhistorytime interactive interactivecomments ksharrays
+ kshautoload kshglob kshoptionprint kshtypeset kshzerosubscript listambiguous listbeep listpacked listrowsfirst
+ listtypes localloops localoptions localpatterns localtraps log login longlistjobs magicequalsubst mailwarn
+ mailwarning markdirs menucomplete monitor multibyte multifuncdef multios nomatch notify nullglob
+ numericglobsort octalzeroes onecmd overstrike pathdirs pathscript physical pipefail posixaliases posixargzero
+ posixbuiltins posixcd posixidentifiers posixjobs posixstrings posixtraps printeightbit printexitvalue
+ privileged promptbang promptcr promptpercent promptsp promptsubst promptvars pushdignoredups pushdminus
+ pushdsilent pushdtohome rcexpandparam rcquotes rcs recexact rematchpcre restricted rmstarsilent rmstarwait
+ sharehistory shfileexpansion shglob shinstdin shnullcmd shoptionletters shortloops shortrepeat shwordsplit
+ singlecommand singlelinezle sourcetrace stdin sunkeyboardhack trackall transientrprompt trapsasync
+ typesetsilent typesettounset unset verbose vi warncreateglobal warnnestedvar xtrace zle "
+
+# -o / +o 的选项名：这个 shell 认得、且设上之后命令照常执行才返回 0（逐个用真实 shell 实跑确认，12-11）。
+# 认不得的名字 shell 报错退出；-o noexec（zsh 里是 exec 关掉）不执行；zsh 的 restricted 打开后不能执行带 / 的命令。
+pt_optname_ok() {  # pt_optname_ok <bash|zsh|dash|空> <-|+> <名字>
+  local n on=1
+  case $1 in
+    bash) case $3 in
+            allexport|braceexpand|emacs|errexit|errtrace|functrace|hashall|histexpand|history|ignoreeof|\
+            interactive-comments|keyword|monitor|noclobber|noglob|nolog|notify|nounset|onecmd|physical|\
+            pipefail|posix|privileged|verbose|vi|xtrace) return 0 ;;
+          esac ;;
+    dash) case $3 in
+            allexport|debug|emacs|errexit|ignoreeof|interactive|monitor|noclobber|noglob|nolog|notify|nounset|\
+            stdin|verbose|vi|xtrace) return 0 ;;
+          esac ;;
+    zsh)  # 不分大小写、忽略下划线；不在表里而以 no 开头的是取反（nonomatch = 关掉 nomatch）
+          n=$(printf '%s' "$3" | tr 'A-Z' 'a-z'); n=${n//_/}
+          [ "$2" = + ] && on=0
+          case $PT_ZSH_OPTS in
+            *[[:space:]]"$n"[[:space:]]*) ;;
+            *) case $n in no?*) n=${n#no}; on=$((1 - on)) ;; *) return 1 ;; esac
+               case $PT_ZSH_OPTS in *[[:space:]]"$n"[[:space:]]*) ;; *) return 1 ;; esac ;;
+          esac
+          [ "$n" = exec ] && [ "$on" = 0 ] && return 1
+          [ "$n" = restricted ] && [ "$on" = 1 ] && return 1
+          return 0 ;;
+    *)    case $3 in    # sh 认不出是谁：只认 bash 与 dash 都有的
+            allexport|emacs|errexit|ignoreeof|monitor|noclobber|noglob|nolog|notify|nounset|verbose|vi|xtrace) return 0 ;;
+          esac ;;
+  esac
+  [ "$3" = noexec ] && [ "$2" = + ] && [ "$1" != "" ]       # +o noexec 只是保持执行
 }
 
 # -c 的参数词能不能当内层命令再判。单引号段（single=1）原样就是。双引号段（single=2）先过

@@ -451,13 +451,20 @@
     shell 里都能跑，此前判成「路径不明」或指向了别处。
   - **12-11 复审后的口径**（每条都用真实 shell 逐个实测过）：
     - 一律按字节判（`LC_ALL=C` 语义）：非 UTF-8 多字节 locale 下不再丢 `-c` 内层，SJIS 下不再死循环。
-    - 合并短选项按 shell 种类各有放行集：bash、zsh、dash 各一组，`sh` 取 bash 与 dash 共有的（见 `dash_c_inner`
-      的头注释）。zsh 的 `-b` 结束选项处理；dash 没有 `-t`。
-    - `-o` / `+o` 的选项名要在白名单里：`pipefail` 只有 bash / zsh，`posix` 只有 bash，`noexec` 不执行命令，
-      不算指向；单独的 `-` 与 `--` 一样结束选项；bash 的长选项只在所有短选项之前才算。
+    - 合并短选项按 shell 种类各有放行集：bash、zsh、dash 各一组（见 `dash_c_inner` 的头注释）。zsh 的 `-b`
+      结束选项处理；dash 没有 `-t`。
+    - `sh` 按本机 sh 实际是谁判（12-11 用户裁定「按实测精确化」，`pt_sh_flavor`）：macOS 读
+      `/private/var/select/sh`，其余顺着符号链接看末端；是 bash 或 dash 就用那个 shell 的规则，认不出（mksh、
+      busybox、zsh 当 sh 等）才取 bash 与 dash 共有的。只看链接，不起进程。
+    - `-o` / `+o` 的选项名按实测判（12-11 用户裁定，`pt_optname_ok`）：bash、dash 各认自己的名字表，`-o noexec`
+      不执行、`+o noexec` 照常；zsh 名字不分大小写、忽略下划线、不在表里的 `no` 前缀取反，只有「exec 关掉」与
+      「restricted 打开」不执行，认不得的名字 zsh 报错退出。名字表取自 zsh 5.9，更旧的 zsh 若没有某个新名字会误判成
+      指向。`-O` / `+O` 的 shopt 名要是 bash 3.2 与 5 都有的 34 个之一（写错名字 bash 报错退出；只在 5.x 里有的名字
+      判「路径不明」，保守方向）。
+    - 单独的 `-` 与 `--` 一样结束选项；bash 的长选项只在所有短选项之前才算。
     - 双引号里 `\"` 不结束引号；`-c` 参数的引号没闭合一律不算指向（12-11 用户裁定）。
-    - **有意保守**：`sh -t -c` / `sh -p -c` / `sh -o pipefail -c` 判「路径不明」——macOS 上 `sh` 是 bash 能跑，
-      Linux 上 `sh` 是 dash 跑不了，不替用户猜。
+    - **仍偏保守的**（实跑能执行、判「路径不明」）：`+n` / `+r` 这类关掉开关的写法、bash 5 独有的 shopt 名、
+      `sh` 认不出是谁时 bash 或 dash 独有的字母与名字。逐个实测 1436 种写法，判「指向」而实际跑不到的为 0。
     - **不识别的写法**（维持）：`echo bash -c …` 这类包装、`#` 注释（`has_path_tok` 按子串匹配，命令里
       出现路径即算）。
     - 长命令与大量转义下耗时线性（`dash_c_inner` 此前对 `\"` 转义是平方级）；`ef_word_match` 在双引号段大量

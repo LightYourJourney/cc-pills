@@ -621,9 +621,19 @@ class Install(unittest.TestCase):
             bad += [f'dash -t -c {a}', f'dash -tc {a}', f'dash +t -c {a}', f'dash -et -c {a}',
                     f'dash -eo pipefail -c {a}', f'dash -o pipefail -c {a}',
                     f'bash -o noexec -c {a}', f'bash -eo noexec -c {a}']
-            good += [f'bash -o posix -c {a}', f'bash +o errexit -c {a}']
+            good += [f'bash -o posix -c {a}', f'bash +o errexit -c {a}',
+                     # 12-11「按实测精确化」：bash 认得的 -o 名都算（+o noexec 只是保持执行）；-O 的 shopt 名
+                     # 要是 3.2 与 5 都有的，写错名字 bash 报错退出
+                     f'bash -o hashall -c {a}', f'bash -o braceexpand -c {a}', f'bash -eo errtrace -c {a}',
+                     f'bash +o noexec -c {a}', f'bash +O extglob -c {a}', f'bash -O nullglob -c {a}']
+            bad += [f'bash -O nosuchopt -c {a}', f'bash -eO nosuchopt -c {a}', f'bash -o nosuchopt -c {a}']
             if self.real_shells('zsh'):
-                bad += [f'zsh -b -c {a}', f'zsh -eb -c {a}', f'zsh -bc -- {a}']
+                bad += [f'zsh -b -c {a}', f'zsh -eb -c {a}', f'zsh -bc -- {a}',
+                        # zsh 的名字不分大小写、忽略下划线、no 前缀取反；只有 exec 关掉、restricted 打开不执行
+                        f'zsh -o NO_EXEC -c {a}', f'zsh +o exec -c {a}', f'zsh -o restricted -c {a}',
+                        f'zsh +o norestricted -c {a}', f'zsh -o nosuchopt -c {a}', f'zsh -o nonoexec -c {a}']
+                good += [f'zsh -o PIPE_FAIL -c {a}', f'zsh -o no_nomatch -c {a}', f'zsh +o NO_EXEC -c {a}',
+                         f'zsh -o autocd -c {a}', f'zsh -o nullglob -c {a}', f'zsh +o restricted -c {a}']
                 good += [f'zsh -d -f -c {a}', f'zsh -df -c {a}', f'zsh -y -c {a}', f'zsh -O -c {a}', f'zsh -1 -c {a}']
             if self.real_shells('dash'):
                 good += [f'dash -I -c {a}', f'dash -V -c {a}', f'dash -eo errexit -c {a}']
@@ -643,11 +653,41 @@ class Install(unittest.TestCase):
                 with self.subTest(cmd=cmd, shell='/bin/bash'):
                     want = 0 if cmd in good else 2
                     self.assertEqual(self.points_to(cmd, home_dest, env=env, shell='/bin/bash'), want, cmd)
-        # sh 可能是 bash 也可能是 dash：只放行两者都执行的字母和选项名。本机 sh 若是 bash，这两条
-        # 实跑执行得到，判 2 是有意的保守（Linux 上 sh 是 dash 时执行不到），所以不实跑
-        for cmd in (f"sh -t -c '{P}'", f"sh -o pipefail -c '{P}'"):
+        # sh 按本机 sh 实际是谁判（12-11 用户裁定「按实测精确化」）：macOS 上是 bash，Linux 上常是 dash，
+        # 判定要与本机实跑结果一致
+        for cmd in (f"sh -t -c '{P}'", f"sh -p -c '{P}'", f"sh -o pipefail -c '{P}'", f"sh -o posix -c '{P}'",
+                    f"sh -O extglob -c '{P}'", f"sh -e -c '{P}'"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(self.points_to(cmd, home_dest, env=env), 2, cmd)
+                want = 0 if self.run_real(cmd, env) else 2
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), want, cmd)
+
+    def test_points_to_sh_follows_what_sh_links_to(self):
+        """sh 的选项按它实际是哪个 shell 判（12-11 用户裁定「按实测精确化」）：顺着符号链接看到 dash 就按
+        dash（没有 -t），看到 bash 就按 bash；认不出（如指向 mksh）才取两者共有的字母。"""
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        P = '~/.claude/statusline-command.sh'
+        cases = []
+        for name, target in (('d', shutil.which('dash')), ('b', '/bin/bash'), ('u', os.path.join(self.d, 'nope', 'mksh'))):
+            if target is None or (name != 'u' and not os.path.exists(target)):
+                continue
+            os.makedirs(os.path.join(self.d, name, 'lnk'))
+            sh = os.path.join(self.d, name, 'lnk', 'sh')
+            os.symlink(os.path.join('..', 'sh2'), sh)          # 相对链接再链一层
+            os.symlink(target, os.path.join(self.d, name, 'sh2'))
+            cases.append((name, sh))
+        self.assertTrue(cases)
+        for name, sh in cases:
+            for opt in ('-t', '-p', '-e', '-o pipefail'):
+                cmd = f"{sh} {opt} -c '{P}'"
+                with self.subTest(cmd=cmd):
+                    got = self.points_to(cmd, home_dest, env=env)
+                    if name == 'u':                            # 认不出：只认 bash 与 dash 共有的
+                        self.assertEqual(got, 0 if opt == '-e' else 2, cmd)
+                    else:
+                        self.assertEqual(got, 0 if self.run_real(cmd, env) else 2, cmd)
 
     def test_points_to_double_quote_backslash_does_not_resync_the_word_scanner(self):
         """双引号里的 \\" 不结束引号（13 条终审发现的第 5 条）：按下一个 " 截断会让后面的内容被当成
