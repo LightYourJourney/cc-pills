@@ -86,14 +86,36 @@ function oneLine(v: unknown): string {
 const LIVE = new Set(['pending', 'running', 'waiting'])
 const RATE_HOLD = 10_000   // 读数不再变化后，上一段速率最多再显示这么久（毫秒）
 
+const STALE_MS = 3_600_000   // 条目超过这么久没更新就在扫描时删掉
+const SWEEP_EVERY = 60_000   // 距上次扫描满这么久才再扫一次，免得每次渲染都遍历
+
+// 删掉超过一小时没更新的条目，返回删了几条。时钟回拨（now < t）的条目年龄为负、不算过期，
+// 留给渲染里 dt < 0 的重置分支处理。
+export function sweepStale(m: Map<string, { t: number }>, now: number): number {
+  let n = 0
+  for (const [k, v] of m) {
+    if (now - v.t > STALE_MS) { m.delete(k); n++ }
+  }
+
+  return n
+}
+
 export const register: Register = on => {
   // 每行的速率基线：tokenCount 上次变化的（时刻, 读数）与那一段算出的速率。
   // 模块变量随重载清零，最多丢一段速率。
   const seen = new Map<string, { t: number; k: number; r: number | null }>()
 
+  let lastSweep = -Infinity
+
   on('ui.render', { component: 'AgentRow' }, async ($, e, next) => {
     const p = e.props
     const now = await $.clock.now()
+    // 宿主不再渲染某行又没有收尾渲染时，它的条目不会被上面的删除分支碰到：渲染别的行时顺手扫一次。
+    // 时钟回拨（now < lastSweep）时也扫并以现在为准，免得停在未来时刻不再扫描。
+    if (now - lastSweep >= SWEEP_EVERY || now < lastSweep) {
+      lastSweep = now
+      sweepStale(seen, now)
+    }
     const st = oneLine(p.status)
     const live = st === '' || LIVE.has(st)
 
@@ -111,8 +133,11 @@ export const register: Register = on => {
         const dt = prev ? now - prev.t : 0
         if (!prev || dt < 0 || tokens < prev.k) {
           // 首次读数、时钟回拨或上下文压缩，从当前读数重新起算。
-          // 不按「多久没更新」剪枝（12-10）：读数停住的行还在跑，剪掉后会被当成新行按当前时刻
-          // 重建基线，读数一动就算出跨越整个停顿的假速率。条目在行结束或读数为 0 时删除。
+          // 剪枝规则（12-10 去掉 256 条上限，12-11 用户裁定改成按时间）：只删超过一小时没更新的
+          // 条目（sweepStale）。读数间隔 ≥600 s 本来就不算速率、从当前读数重新起算，RATE_HOLD 只有
+          // 10 s，所以删掉一小时前的条目不会算出跨越停顿的假速率：重建后的基线是当前时刻与读数，
+          // 之后的速率只覆盖重建之后的区间（只会偏低）。唯一的可见差别：被扫掉后读数未变又渲染一次，
+          // 读数第一次变化那一帧会显示按重建时刻起算的速率，而不是空着。其余条目在行结束或读数为 0 时删除。
           seen.set(id, { t: now, k: tokens, r: null })
         } else if (tokens !== prev.k && dt >= 1000) {
           // 读数增加：以两个变化点的间隔计算，间隔过久时重新取样。

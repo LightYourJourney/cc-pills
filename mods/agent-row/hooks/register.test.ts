@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { kfmt, register } from './register.tsx'
+import { kfmt, register, sweepStale } from './register.tsx'
 
 // AgentRow 的输入是 AgentInfo 再加 rowIds / columns / body / isHidden。
 function row(over: Record<string, unknown> = {}) {
@@ -560,4 +560,57 @@ test('a row that outlives 600 s among hundreds of others gets no rate across the
   await render({ ...x, tokenCount: 1000 })
   tick(3000)
   expect(await render({ ...x, tokenCount: 300_000 })).toBe('m · tok 300k')
+})
+
+test('a row stalled over an hour restarts its rate from the first moving reading', async ($, on) => {
+  const [tick, render] = clocked($, on, 1_700_001_000_000)
+  await render({ id: 'stall', tokenCount: 100_000 })
+  await render({ id: 'other', tokenCount: 1000 })
+  tick(3_700_000)                                    // 停一小时多后读数才动
+  expect(await render({ id: 'other', tokenCount: 1000 })).not.toContain('↑')   // 触发过期扫描
+  expect(await render({ id: 'stall', tokenCount: 200_000 })).not.toContain('↑') // 第一帧没有速率
+  tick(5000)
+  expect(await render({ id: 'stall', tokenCount: 210_000 })).toContain('↑2.0k/s')
+})
+
+test('a stall under an hour but over 600 s behaves as before expiry existed', async ($, on) => {
+  const [tick, render] = clocked($, on, 1_700_002_000_000)
+  await render({ id: 'mid', tokenCount: 100_000 })
+  tick(1_800_000)
+  await render({ id: 'noise', tokenCount: 1000 })    // 扫描不会碰 30 分钟的条目
+  expect(await render({ id: 'mid', tokenCount: 200_000 })).not.toContain('↑')   // 间隔 ≥600 s：不算速率
+  tick(5000)
+  expect(await render({ id: 'mid', tokenCount: 210_000 })).toContain('↑2.0k/s')
+})
+
+test('the expiry sweep leaves a healthy row rate alone', async ($, on) => {
+  const [tick, render] = clocked($, on, 1_700_003_000_000)
+  await render({ id: 'live', tokenCount: 100_000 })
+  await render({ id: 'old', tokenCount: 5000 })
+  let last = ''
+  for (let i = 1; i <= 80; i++) {                    // 80 分钟里每 5 秒一帧，中途 old 被扫掉
+    tick(5000)
+    last = await render({ id: 'live', tokenCount: 100_000 + i * 5000 })
+  }
+  expect(last).toContain('↑1.0k/s')
+})
+
+test('after a sweep an unchanged reading rebuilds the baseline and the next change shows a low rate', async ($, on) => {
+  const [tick, render] = clocked($, on, 1_700_004_000_000)
+  await render({ id: 'rb', tokenCount: 100_000 })
+  await render({ id: 'x', tokenCount: 1000 })
+  tick(3_700_000)
+  await render({ id: 'x', tokenCount: 1000 })        // 扫掉 rb
+  expect(await render({ id: 'rb', tokenCount: 100_000 })).not.toContain('↑')   // 从当前读数重建
+  tick(10_000)
+  expect(await render({ id: 'rb', tokenCount: 120_000 })).toContain('↑2.0k/s') // Δ / 距重建的秒数
+})
+
+test('sweepStale drops entries over an hour old, keeps the rest and clock-rollback ones', () => {
+  const m = new Map([['a', { t: 0 }], ['b', { t: 1_000 }], ['c', { t: 5_000_000 }]])
+  expect(sweepStale(m, 3_600_000)).toBe(0)           // 恰好一小时不算过期（> 而非 ≥）
+  expect(sweepStale(m, 3_600_001)).toBe(1)
+  expect([...m.keys()]).toEqual(['b', 'c'])
+  expect(sweepStale(m, 3_601_001)).toBe(1)           // b 过期；c 的 t 在未来，不删
+  expect([...m.keys()]).toEqual(['c'])
 })
