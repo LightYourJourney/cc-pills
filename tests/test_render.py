@@ -898,7 +898,7 @@ class Robustness(unittest.TestCase):
     def test_absurd_api_duration_and_money_are_hidden(self):
         """离谱数值（12-10 主会话延伸裁定）：api 时长超过一年不显示（1e300 毫秒曾打出「api 1.157e+292d15h」）；
         金额一百万美元以上视为不可信、隐藏该项（1e300 曾打出 301 位数字），其余项照常显示
-        （$/h 是助手算好的另一项，不随费用隐藏），限额写法的金额不可信时退回百分比，不拼出「今日 /$5.00」。"""
+        （$/h 例外：费用隐藏时它跟着隐藏，12-11 用户裁定），限额写法的金额不可信时退回百分比，不拼出「今日 /$5.00」。"""
         relay = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
         year_ms = 31536000 * 1000
         with Sandbox() as sb:
@@ -927,8 +927,7 @@ class Robustness(unittest.TestCase):
                     if shown:
                         self.assertIn(f'{shown} $24/h', o)
                     else:
-                        self.assertNotIn('$', o.replace('$24/h', ''), f'cost={cost!r}：费用没有隐藏｜{o}')
-                        self.assertIn('$24/h', o, '费用隐藏不能带走别的项')
+                        self.assertNotIn('$', o, f'cost={cost!r}：费用没有隐藏，或 $/h 单独留下｜{o}')
                         if cols == 400:
                             self.assertIn('api 52m', o, '费用隐藏不能带走别的项')
                 # 中转站里没有缓存的费用时回落到 stdin 的费用、写法带「*」：金额隐藏时不能剩下孤零零的「*」
@@ -936,13 +935,14 @@ class Robustness(unittest.TestCase):
                 self.assertEqual('*' in o, bool(shown), f'cost={cost!r}｜{o}')
             # 中转站：会话费用 / 今日 / 日限额各自不可信时隐藏该项，其余照常
             for rc, rt, rl, want, gone in (
-                    ('1e300', '23.40', '5000', ('$23.40/$5000.00', '$1.8/h'), '$1e'),   # 费用没了，其余照常
+                    ('1e300', '23.40', '5000', ('$23.40/$5000.00',), '$1e'),   # 费用没了，$/h 跟着隐藏，其余照常
                     ('5', '1e300', '5000', ('$5.00 $1.8/h',), '/$'),
                     ('5', '23.40', '1e300', ('$5.00 $1.8/h', '$23.40'), '/$'),     # 限额不可信：退回只显示今日
                     ('999999.99', '23.40', '5000', ('$999999.99 $1.8/h', '$23.40/$5000.00'), None)):
                 sb.write_tok('mo2', rcost=rc, rtoday=rt, rlimit=rl, rate='$1.8/h')
                 o = strip(sb.render(sb.stdin('mo2'), 400, env=relay))
                 only_sane(o, f'relay {rc} {rt} {rl}')
+                self.assertEqual('/h' in o, rc != '1e300', f'relay {rc}：$/h 随会话费用隐藏｜{o}')
                 for w in want:
                     self.assertIn(w, o, f'relay {rc} {rt} {rl}')
                 if gone:
@@ -954,6 +954,30 @@ class Robustness(unittest.TestCase):
                 o = strip(sb.render(sb.stdin('mo3', spend=sp), 400, env=relay))
                 only_sane(o, f'spend {used} {limit}')
                 self.assertIn(want, o)
+
+    def test_rate_hidden_with_absurd_cost_or_own_value(self):
+        """$/h 的离谱口径（12-11 用户裁定）：会话费用因 ≥100 万美元被隐藏时 $/h 跟着隐藏（订阅与中转站），
+        其余项不受影响；$/h 自身 ≥100 万美元每小时也隐藏，略低于时显示。"""
+        relay = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+        with Sandbox() as sb:
+            sb.write_tok('r1', rate='$24/h')
+            o = strip(sb.render(sb.stdin('r1', cost=2000000), 400))
+            self.assertNotIn('/h', o)
+            self.assertIn('api 52m', o)
+            sb.write_tok('r2', rcost='1234567.5', rtoday='12.50', rlimit='50', rate='$24/h')
+            o = strip(sb.render(sb.stdin('r2'), 400, env=relay))
+            self.assertNotIn('/h', o)
+            self.assertIn('$12.50/$50.00', o)
+            for rate, shown in (('$999999.9/h', True), ('$1000000/h', False), ('$1e300/h', False),
+                                ('$' + '9' * 40 + '/h', False)):
+                sb.write_tok('r3', rcost='5', rate=rate)
+                o = strip(sb.render(sb.stdin('r3'), 400, env=relay))
+                self.assertEqual(rate in o, shown, f'中转站 rate={rate}｜{o}')
+                self.assertIn('$5.00', o)
+                sb.write_tok('r4', rate=rate)
+                o = strip(sb.render(sb.stdin('r4', cost=5), 400))
+                self.assertEqual(rate in o, shown, f'订阅 rate={rate}｜{o}')
+                self.assertIn('$5.00', o)
 
     def plant_branch(self, sb, branch):
         """直接改写 git 缓存里的分支名（渲染只读缓存）：不必为每个名字跑一遍 git 与后台刷新。"""

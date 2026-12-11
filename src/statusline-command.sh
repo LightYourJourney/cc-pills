@@ -1314,10 +1314,12 @@ if [ -n "$q7" ] && { [ "$q7" -ge "$WARN_AT" ] || risky "$q7lv" "$q7"; }; then
 fi
 
 # 费用（见头部「费用口径」）
+# $/h 自身整数部分 ≥7 位（≥100 万美元每小时）或不是「$数字/h」写法按不可信隐藏；会话费用被隐藏时 $/h 跟着隐藏（12-11 用户裁定）
+[[ -z $p_rate || $p_rate =~ ^\$[0-9]{1,6}(\.[0-9]+)?/h$ ]] || p_rate=""
 if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   money "$r_cost"; c=$MONEY; [ -n "$c" ] && [ "${r_unpriced:-0}" -gt 0 ] 2>/dev/null && c="${c}+"
   item cost usd ACC "$c"
-  item rate usd SEC "$p_rate"
+  item rate usd SEC "${c:+$p_rate}"
   # 网关花费限额优先于 CC Switch 日限额（见下）。按日的网关限额与「今日」说的是同一件事，只留
   # 限额那一项；按周 / 按月（或周期未知）时今日金额照常显示，否则看不到今天花了多少
   if [ -n "$sp" ] && [ "$spper" = daily ]; then
@@ -1336,7 +1338,7 @@ elif [ -n "$costraw" ]; then
   money "$costraw"
   if [ "$mode" = sub ]; then item cost usd ACC "$MONEY"
   else                       item cost usd ACC "${MONEY:+${MONEY}*}"; fi
-  item rate usd SEC "$p_rate"
+  item rate usd SEC "${MONEY:+$p_rate}"
 fi
 # 网关花费限额 rate_limits.spend_limit：今日 / 本周 / 本月 $已用/$限额，
 # 缺美元时显示百分比；着色与 5h / 7d 同规则，节奏由 statusline-tokens.py 按 period 窗口外推
