@@ -274,14 +274,15 @@ class ContentSafety(CacheBase):
                     self.assertNotIn('↻', o, f'comp={comp!r} 仍被展示')
 
     def test_malformed_money_does_not_take_down_the_cost_group(self):
-        """1.2.3 能过取值形状检查，进算术就报错，整个费用组（会话费用、$/h、今日）一起消失。"""
+        """1.2.3 能过取值形状检查，进算术就报错，整个费用组（会话费用、$/h、今日）一起消失。
+        会话费用本身隐藏时 $/h 跟着隐藏（12-11 用户裁定：附属项不单独出现），今日照常。"""
         with Sandbox() as sb:
             sb.write_tok('money', **{'rcost': '1.2.3', 'rate': '$1.8/h', 'rtoday': '23.4000'})
             r = sb.render(sb.stdin('money'), cols=240, raw=True,
                           env={'ANTHROPIC_BASE_URL': 'https://relay.example'})
         out = strip(r.stdout)
-        for good in ('$1.8/h', '$23.40'):
-            self.assertIn(good, out, '一个金额坏了，同组的其他项也跟着消失')
+        self.assertIn('$23.40', out, '一个金额坏了，同组的其他项也跟着消失')
+        self.assertNotIn('/h', out, '会话费用隐藏了，$/h 却单独留下')
         self.assertEqual(r.stderr, '', '金额形状不对时报了错')
 
     def test_unknown_level_renders_like_no_level(self):
