@@ -628,9 +628,12 @@
 
 - **bash ≥ 4.2**（关联数组）：版本守卫找常见位置的 ≥4.2 bash 重跑，找不到才退化成最简行。
   两种渲染共用上下文已用百分比的算法，只有剩余百分比时从 100 扣除，再将结果限制在 0–100 并取整。
-  `install.sh` / doctor 的下限经 `--facts` 同源。4.2 与 5.x 的两个已知差异必须避开：
+  `install.sh` / doctor 的下限经 `--facts` 同源。4.2 与 5.x 的三个已知差异必须避开：
   `printf -v var ''`（空格式）在 4.2 不清空变量——一律写 `printf -v "$v" '%s' ''`，由静态测试
-  `test_no_empty_printf_v` 禁止；`-nt` / `-ot` 在 4.2 只比较到秒——git 缓存判据用 `! -ot`。
+  `test_no_empty_printf_v` 禁止；`-nt` / `-ot` 在 4.2 只比较到秒——git 缓存判据用 `! -ot`；
+  `set -u` 下展开空数组 `"${a[@]}"` 在 4.4 之前报 unbound variable 并退出脚本——可能为空的数组
+  先判 `${#a[@]}` 或写 `${a[@]+"${a[@]}"}`（12-01 bash42 作业因 points_to.sh 的切词循环挂掉，
+  9fcdb66 重写该函数后恢复）。
 - **python3 ≥ 3.9**（`str.removesuffix`）：安装前拒绝，doctor 报 FAIL。
 - `TMPDIR` 尾斜杠归一（`${TMPDIR%/}`），含空格 / 中文的路径有回归测试；`stat` 用「macOS 用
   `/usr/bin/stat -f`，其余先 GNU 后 BSD」。
