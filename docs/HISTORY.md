@@ -741,6 +741,15 @@ worktree 里做，合入前逐批复核 diff、重跑测试并抽查变异。
 - 延迟 < 20 ms、宽度预算不变量在高负载下没测。
 - CC Switch 退出时是否删 `-wal` / `-shm` 旁文件没有验证（WAL 提示的前提是「旁边没有 -wal」，它的出现频率取决于这一点）。
 
+## 2026-12-11..12 发版后 CI 修复（1.0.18）
+
+- **CI**：GitHub 的 `ubuntu-latest` 换成 26.04 后四项变红。原因是 dash 的 `-p`、`-o pipefail`、`-o privileged`
+  各版本不同：Ubuntu 26.04 的 dash 0.5.12-12 认 pipefail，24.04 的 0.5.12-6 不认；`-p` 只有 macOS 自带的 dash
+  不认。所以写死的表总会在某台机器上判错。现在 points_to 遇到这三项，就用本机那个 dash 实跑一次 `dash 选项 -c :`，
+  结果按「文件 + 选项」缓存（`d46122e`）。对应测试改成和本机实跑结果比对。
+- **文档**：DECISIONS 补记 bash 4.2 与 5.x 的第三个已知差异：`set -u` 下展开空数组会报错（`fabf82f`）。
+- 全量 `bash run_tests.sh` 770 项、跳过 0 项，全部通过；mod 测试 38 项通过，mod 版本不变（0.1.9）。只推 tag，不建 GitHub Release。
+
 ## 裁定沿革（11-20 从 DECISIONS.md 移出）
 
 DECISIONS.md 改为「每节先写现行规则」之后，被取代的旧裁定、复审实测与数据挪到这里。现行规则以
