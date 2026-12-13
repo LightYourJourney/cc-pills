@@ -44,9 +44,10 @@
   以免从残缺的一帧选择会话缓存。子代理面板丢弃含原始 NUL 的批次，保留上一次的速率基线。
 - **外部输入一律按不可信处理**（约束 16 / 18）：stdin 的文本字段在 jq 里按 Unicode 剔除控制字符
   （含 C1——C locale 下 bash 的 `[[:cntrl:]]` 只认单字节），bash 侧再剔一遍；来自 git 缓存与
-  `$PWD` 的分支 / 状态 / 路径没有 jq 这一层，bash 侧在 `[[:cntrl:]]` 之后再按字节删
+  `$PWD` 的分支 / 状态 / 路径没有 jq 这一层，bash 侧固定 C locale，用 `[[:cntrl:]]` 删 C0 与 DEL，再按字节删
   `\xc2[\x80-\x9f]`（UTF-8 编码的 C1，U+009B 即 CSI），循环到删净——删掉一对之后剩下的字节可能
-  又拼出一个（11-30）；纯内建，可打印的 `\xc2\xa0–\xbf` 不受影响。配置文件只按白名单
+  又拼出一个（11-30）；最后将 U+2028 和 U+2029 换成空格，避免 Linux 在 UTF-8 locale 下把两侧文字连在一起。
+  配置文件只按白名单
   逐行解析、从不 source，容忍 CRLF 行尾与开头的 BOM；git 调用带 `--no-optional-locks` 与
   `-c core.fsmonitor=false`（仓库 `.git/config` 里的 fsmonitor 命令不执行）。仓库配置的 clean filter
   仍可能在 status 刷新索引时执行——**维持现状**（11-20 用户裁定）：屏蔽它要先读出所有 filter 名再

@@ -102,7 +102,7 @@ for f in statusline-command.sh statusline-tokens.py statusline-theme.py subagent
   dst=$DEST/$f; src=$REPO/src/$f
   if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
     if [ "$f" = subagent-statusline.sh ]; then
-      res SKIP "安装/副本-$f" "未安装（未使用 agent 面板）"
+      res SKIP "安装/副本-$f" "未安装 bash 面板脚本（此项不检查 cc-pills-agent-row 插件）"
     else
       res FAIL "安装/副本-$f" "未安装" "bash install.sh"
     fi

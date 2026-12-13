@@ -182,7 +182,7 @@ fi
 umask 077
 unset CDPATH   # 相对工作目录按调用位置解析，忽略交互 shell 的目录搜索路径
 
-VERSION=1.0.19           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
+VERSION=1.0.20           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
 # ── 可调参数 ────────────────────────────────────────────────────────────
 THEME=auto               # auto | tokyonight | dracula | catppuccin | onedark | nord
 GLYPHS=nerd              # nerd | ascii（终端字体没有 Nerd Font 时用 ascii）
@@ -390,13 +390,12 @@ put() {
   rm -f "$t" 2>/dev/null; return 1
 }
 
-# strip_c1 <变量名>：按字节删掉 UTF-8 编码的 C1 控制字符（U+0080–U+009F = \xc2[\x80-\x9f]）。
-# C locale 下 [[:cntrl:]] 只认单字节，认不出它们；而 U+009B 在处理 C1 的终端里就是 CSI。
-# stdin 字段在 jq 里按 \p{Cc} 剔过，来自 git 缓存与 $PWD 的字段没有这一层。必须在 [[:cntrl:]]
-# 之后调用（\xc2 \x01 \x9b 剔掉中间的 C0 后会拼出新的 C1），并循环到删净（\xc2 \xc2 \x80 \x9b
-# 删一次后剩 \xc2 \x9b）。可打印的 \xc2\xa0–\xbf 与 \xc3 起头的字符不在范围内。
-strip_c1() {
+# git 缓存与 $PWD 不经过 jq。固定 C locale，避免 Linux 的 UTF-8 [[:cntrl:]] 在替换为空格前
+# 吞掉 U+2028 和 U+2029。先删 C0 和 DEL，再按字节循环删 UTF-8 C1（U+0080–U+009F）。
+# \xc2 \x01 \x9b 删掉中间的 C0 会拼出 CSI，\xc2 \xc2 \x80 \x9b 删一次也会拼出 CSI。
+clean_display() {
   local LC_ALL=C _s=${!1}
+  _s=${_s//[[:cntrl:]]/}
   while [[ $_s == *$'\xc2'[$'\x80'-$'\x9f']* ]]; do _s=${_s//$'\xc2'[$'\x80'-$'\x9f']/}; done
   # 仅处理显示文本，保留原始路径与会话标识用于缓存查找。
   _s=${_s//$'\xe2\x80\xa8'/ }
@@ -887,9 +886,8 @@ else
   IFS=$'\t' read -r repo_root branch gstatus <<< "$(git_data quick)"
 fi
 [ "$repo_root" = "-" ] && repo_root=""
-branch=${branch//[[:cntrl:]]/}; model=${model//[[:cntrl:]]/}; eff=${eff//[[:cntrl:]]/}   # 约束 16
-gstatus=${gstatus//[[:cntrl:]]/}
-strip_c1 branch; strip_c1 gstatus
+model=${model//[[:cntrl:]]/}; eff=${eff//[[:cntrl:]]/}   # 约束 16
+clean_display branch; clean_display gstatus
 [ "$branch" = "-" ] && branch=""
 [ "$gstatus" = "-" ] && gstatus=""
 
@@ -992,7 +990,7 @@ else
     *)      path="$dir" ;;
   esac
 fi
-path=${path//[[:cntrl:]]/}; strip_c1 path   # 约束 16
+clean_display path   # 约束 16
 IFS=/ read -ra seg <<< "$path"           # 只留末 TRUNCATE_LENGTH 段（约束 17：不 fork awk）
 if [ "${#seg[@]}" -gt "$TRUNCATE_LENGTH" ] && [ "$TRUNCATE_LENGTH" -gt 0 ]; then
   path=""; for (( i = ${#seg[@]} - TRUNCATE_LENGTH; i < ${#seg[@]}; i++ )); do path="${path:+$path/}${seg[i]}"; done

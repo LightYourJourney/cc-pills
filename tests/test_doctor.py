@@ -561,6 +561,8 @@ class Doctor(unittest.TestCase):
         os.remove(panel)
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '安装/subagentStatusLine'), 'SKIP', r.stdout)
+        self.assertIn('此项不检查 cc-pills-agent-row 插件', r.stdout)
+        self.assertNotIn('未使用 agent 面板', r.stdout)
         # 路线 2：继续用 bash 面板，重装脚本并写入键 → PASS
         self.sb.install(subagent=True, settings=False)
         self.sb.write_settings({'statusLine': main,

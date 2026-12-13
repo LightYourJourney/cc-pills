@@ -356,10 +356,16 @@ class Robustness(unittest.TestCase):
         with Sandbox() as sb:
             child = os.path.join(sb.repo, 'left\u2028right')
             os.mkdir(child)
-            out = strip(sb.render(sb.stdin(cwd=child, model='alpha\u2029beta')))
-            self.assertIn('left right', out)
-            self.assertIn('alpha beta', out)
-            self.assertEqual(len(out.splitlines()), 1)
+            subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/one\u2029two'],
+                           cwd=sb.repo, check=True, timeout=60, env=sb.env)
+            for loc in (LOCALE, 'C'):
+                with self.subTest(locale=loc):
+                    out = strip(sb.render(sb.stdin(cwd=child, model='alpha\u2029beta'),
+                                          env={'LC_ALL': loc, 'LANG': loc}))
+                    self.assertIn('left right', out)
+                    self.assertIn('one two', out)
+                    self.assertIn('alpha beta', out)
+                    self.assertEqual(len(out.splitlines()), 1)
 
     def test_escape_injection_in_dir_names(self):
         with Sandbox() as sb:
@@ -625,7 +631,7 @@ class Robustness(unittest.TestCase):
 
     def test_c0_and_c1_controls_stripped_from_git_status(self):
         """git 状态旗标从 git 缓存读入（没有 jq 那一层）：第 3 段含 C0（ESC）与 UTF-8 C1
-        （\\xc2\\x9b）时，[[:cntrl:]] 与 strip_c1 两道都要生效。用无色模式避开渲染自身的
+        （\\xc2\\x9b）时，[[:cntrl:]] 与 UTF-8 C1 清理两道都要生效。用无色模式避开渲染自身的
         SGR，输出里只要有 ESC 就来自缓存。"""
         with Sandbox() as sb:
             names = [f for f in os.listdir(sb.tmp) if f.startswith('claude-sl-git-')]
