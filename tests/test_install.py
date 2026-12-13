@@ -176,6 +176,21 @@ class Install(unittest.TestCase):
                            capture_output=True, text=True, env=env or self.env, timeout=30)
         return int(r.stdout)
 
+    def test_dash_probe_never_runs_a_program_from_settings(self):
+        dash = os.path.join(self.d, 'dash')
+        marker = os.path.join(self.d, 'ran')
+        with open(dash, 'w') as f:
+            f.write('#!/bin/sh\n: > "$HOME/ran"\n')
+        os.chmod(dash, 0o755)
+        sh = os.path.join(self.d, 'sh')
+        os.symlink(dash, sh)
+        for program in (dash, sh):
+            for option in ('-p', '-o pipefail', '-o privileged'):
+                cmd = f"{program} {option} -c '$CLAUDE_CONFIG_DIR/statusline-command.sh'"
+                status = self.points_to(cmd, self.dest)
+                self.assertFalse(os.path.exists(marker), cmd)
+                self.assertEqual(status, 2, cmd)
+
     def test_points_to_follows_symlinked_config_dir(self):
         """~/.claude 是符号链接、settings 写的是解析后的真实路径：命令执行的就是已安装的那一份，
         不能因为路径前缀对不上判成「路径不明」（doctor 会报 FAIL、--check rc=1）。"""
@@ -1322,6 +1337,32 @@ class Install(unittest.TestCase):
                             ignore=shutil.ignore_patterns('__pycache__'))
         os.symlink(os.path.join(REPO, 'tools'), os.path.join(repo, 'tools'))
         return repo
+
+    def test_install_and_uninstall_protect_source_directory(self):
+        repo = self.repo_copy()
+        src = os.path.join(repo, 'src')
+        alias = os.path.join(repo, 'alias')
+        os.symlink(src, alias)
+        before = {f: os.stat(os.path.join(src, f)).st_ino for f in os.listdir(src)}
+        for dest in (src, alias, os.path.join(src, '..', 'src')):
+            for args in ([], ['--uninstall'], ['--uninstall', '--force']):
+                r = subprocess.run(['bash', os.path.join(repo, 'install.sh'), *args],
+                                   env=dict(self.env, CLAUDE_CONFIG_DIR=dest),
+                                   capture_output=True, text=True, timeout=20)
+                self.assertEqual(r.returncode, 1, (dest, args, r.stdout))
+                self.assertIn('src', r.stderr)
+                self.assertEqual({f: os.stat(os.path.join(src, f)).st_ino for f in os.listdir(src)}, before)
+
+    def test_non_regular_renderer_is_rejected_before_version_probe(self):
+        repo = self.repo_copy()
+        renderer = os.path.join(repo, 'src', 'statusline-command.sh')
+        os.unlink(renderer)
+        os.mkfifo(renderer)
+        r = subprocess.run(['bash', os.path.join(repo, 'install.sh')], env=self.env,
+                           capture_output=True, text=True, timeout=5)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('缺少源文件', r.stderr)
+        self.assertEqual(os.listdir(self.dest), [])
 
     @unittest.skipIf(os.geteuid() == 0, 'root 读得了 000 的文件')
     def test_unreadable_source_file_refuses_before_installing_anything(self):

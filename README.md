@@ -15,9 +15,8 @@ responsive, cached, and honest about what it cannot know.
 (rendered as rounded pills with per-group tints; the plain text above is what the widths are
 measured against)
 
-- **One line, degrades by priority.** Every item has shorter forms and a place in a
-  drop/shrink sequence; ten items are never dropped. After a step frees a lot of space,
-  sacrificed items are restored.
+- **One line, degrades by priority.** The default sequence keeps ten items visible.
+  When a shorter form frees up space, the renderer restores items that fit.
 - **Cached render + background refresh.** The synchronous path does one `jq` call and reads
   caches. With a cold Git cache it reads the repository root and branch immediately. Working-tree
   status, transcripts, palettes and the status page are refreshed in a detached process.
@@ -32,7 +31,7 @@ measured against)
 - **Never invents numbers.** A missing field hides its item. `warm=false` alone is not "cold".
   Used ≥ 100 % reads "用尽" (exhausted) rather than a negative remainder.
   Implausible values hide their item too: a reset countdown or API duration over a year, a token count
-  ≥ 1000B, an amount ≥ $1,000,000.
+  that rounds to 1000B or more, an amount ≥ $1,000,000.
 
 Chinese README: [README.zh.md](README.zh.md). Design rationale and past rulings:
 [docs/DECISIONS.md](docs/DECISIONS.md).
@@ -147,6 +146,8 @@ to create a config and cannot, installation stops before replacing any scripts.
 `bash install.sh --check` reports drift; `--uninstall` removes the
 copies (and refuses if they differ from this checkout — edited locally, or not reinstalled after a
 pull — add `--force` to remove them anyway).
+Install and uninstall both reject the repository’s `src/` as a destination, even via a symlink or with `--force`.
+The installer leaves `settings.json` unchanged.
 
 ## Configure
 
@@ -161,8 +162,12 @@ pull — add `--force` to remove them anyway).
 | `warn_at`, `bad_at`, `ctx_warn`, `ctx_bad`, `crit_at` | thresholds (percent used) |
 | `safe_margin` | columns reserved for Claude Code's own padding (default 4) |
 | `truncate_length` | trailing path segments kept for the directory (default 3) |
-| `status_page` | `on` polls status.claude.com once a minute; `off` makes zero network requests |
-| `step = drop/shrink <item>` | replaces the whole degradation sequence |
+| `status_page` | `on` checks status.claude.com during background refresh, about once a minute, ignoring `.curlrc`. `off` disables requests and the status indicator |
+| `step = drop/shrink <item>` | The first valid step replaces the default sequence. Further steps run in order. |
+
+Dropping a parent item also hides the values that depend on it. For example, `step = drop ctx`
+hides the context percentage, token count and compaction count together. The renderer keeps
+all items when the terminal width is unknown.
 
 Claude Code only re-runs the status line when something happens, so while idle the `cache`
 countdown and the `5h` / `7d` reset times freeze on the last frame. Its own `refreshInterval`
@@ -203,7 +208,8 @@ and `Cookie` headers, `Bearer` / `Basic` values, `+=` assignments, single-dash `
 `-secret` / `-key` values, and array values under such keys (replaced by `[***]`). `KEY= bash x` (empty
 value) leaves the next word alone; `{"Cookie": "…"}`, `curl --cookie` / `-b`, other single-dash flags such
 as `-apikey` / `-pass` / `-auth`, and nested arrays are not covered. The full list is in
-`docs/DECISIONS.md` (Chinese).
+`docs/DECISIONS.md` (Chinese). The filter also handles quoted passwords and escaped spaces in
+`sshpass -p` and `mysql -ppassword`. Check the output for sensitive information before sharing it.
 Its only write is a throwaway temp dir;
 a WAL-mode SQLite database may get `-wal`/`-shm` sidecars on read-only open, exactly as the
 renderer's own read does. On macOS the system `python3` links Apple's SQLite, which cannot open a
@@ -325,7 +331,9 @@ Token counts, costs, `$/h`, hit rates and quota pacing are **client-side estimat
 billing records. On a relay, the ledger comes from CC Switch's database (≈30-day retention) and is reconciled with its
 usage page. The daily limit requires a unique current provider with an attributable ID.
 Without one, the daily amount covers all providers and the limit and forecast are hidden.
-A `+` marks a lower bound when a model has no price. If the ledger is unavailable,
+The helper adds ledger entries and daily totals in decimal before rounding to cents for display.
+A `+` marks a lower bound when pending usage has no price, including model names over 1024 characters.
+If the ledger is unavailable,
 the session cost falls back to the Claude Code estimate marked with `*`, and the hourly rate is hidden.
 
 ## License

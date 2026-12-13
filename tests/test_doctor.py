@@ -1902,10 +1902,10 @@ class Doctor(unittest.TestCase):
         self.assertIn('渲染形态', self.sb.detail(r, '数据/stdin'))
 
     def test_smoke_is_independent_of_custom_steps(self):
-        """用户改过降级序列（删掉 ctx / 模型 / 目录）不该让冒烟误报——判据不看具体项。"""
+        """即使边距大到会触发自定义降级，冒烟也应检查完整渲染。"""
         env = self.sb.healthy()
         with open(os.path.join(self.sb.cfg, 'claude-statusline.conf'), 'w') as f:
-            f.write('step = drop ctx\nstep = drop model\nstep = drop cost\n')
+            f.write('safe_margin = 300\nstep = drop ctx\nstep = drop model\nstep = drop cost\n')
         r = self.sb.run(env=env)
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'PASS')
 
@@ -2071,6 +2071,11 @@ class Doctor(unittest.TestCase):
                           present=('sshpass -p ***',), absent=('hunter2',))
         self.assert_scrub('sshpass -phunter2 ssh host',
                           present=('sshpass -p***',), absent=('hunter2',))
+        for value in ('"two words"', "'two words'", r'two\ words', '"two\nwords"'):
+            self.assert_scrub(f'sshpass -p {value} ssh host',
+                              present=('sshpass -p *** ssh host',), absent=('two', 'words'))
+            self.assert_scrub(f'mysql -u root -p{value} db',
+                              present=('mysql -u root -p*** db',), absent=('two', 'words'))
         for cmd in ('mysql -u root -psecret db', 'mariadb -h db -psecret',
                     'mysqldump -uroot -psecret db', 'mysqladmin -psecret ping',
                     '/usr/bin/mysql -psecret db'):
@@ -2888,7 +2893,7 @@ class Doctor(unittest.TestCase):
         r = self.sb.run(env=env)
         self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'WARN', r.stdout)
         self.assertIn('不可读', self.sb.detail(r, '数据/CCSwitch库'))
-        self.assertIn(f'修：chmod 644 "{db}"', r.stdout)
+        self.assertIn(f'修：chmod u+r "{db}"', r.stdout)
         self.assertEqual(r.stderr, '')
 
     def test_symlinked_or_directory_colour_cache_warns(self):

@@ -59,6 +59,11 @@ scrub() {
   pwdeq=$'\002'
   exprs=(-e "s/(^|[[:space:];|&(\"'${nl}])(OLDPWD|PWD)([[:space:]]*[+]?)=/\\1\\2\\3${pwdeq}/g")
 
+  # sshpass 的 -p 可留空格，mysql 系的 -p 必须紧接密码。沿用完整的 shell 值匹配，
+  # 防止引号内的空格、换行或转义字符把密码截成两段。
+  exprs+=(-e "s/((^|[[:space:]${nl};|&(/])sshpass([[:space:]]+-[A-Za-z][^[:space:]${nl};\"]*)*[[:space:]]+-p[[:space:]]*)${v1}/\\1***/g")
+  exprs+=(-e "s/((^|[[:space:]${nl};|&(/])(mysql|mariadb|mysqldump|mysqladmin)([[:space:]]+[^[:space:]${nl};\"]*)*[[:space:]]+-p)${v1}/\\1***/g")
+
   # 变量名：等号两边可以有空格（aws_secret_access_key = abc），+= 与 = 同样处理。等号后面紧跟
   # 空白而前面没有时值为空，不吞下一个词（12-10 用户裁定：ANTHROPIC_API_KEY= bash x 里 bash 是
   # 命令不是口令；代价是 key= 值 这种写法的口令会漏）。所以每个关键词两条：等号后直接是值；
@@ -138,7 +143,7 @@ scrub() {
 
   sed -E -e ':a' -e '$!{N;ba' -e '}' -e "s/\\n/${nl}/g" "${exprs[@]}" -e "s/${nl}/\\
 /g" |
-  # 第二段：令牌前缀、请求头、YAML 键值、curl -u 与 sshpass / mysql 的密码参数。
+  # 第二段：令牌前缀、请求头、YAML 键值、curl -u。
   #   - curl -u / --user：-u 可以并在别的短选项后面（-su / -fsSLu，12-10 用户裁定）；
   #     冒号前的用户名允许 $NAME 与完整的 ${NAME}，但不认未闭合的 ${NAME:-…
   #     ——bash -u "${CLAUDE_CONFIG_DIR:-…}/x" 里的 -u 是 nounset，不是 curl，路径不能被当成
@@ -147,8 +152,6 @@ scrub() {
   #   - Bearer / Basic 与 scheme、请求头的冒号两侧都允许一个或多个空白（制表符也算）。
   #   - Cookie 请求头（12-10 用户裁定；Set-Cookie 同样命中）：值整段抹成 ***——第一个词，加上
   #     后面用「; 」接着的 名字=值（a=1; b=2）。「; bash …」这种不是 名字=值 的不算，命令留下。
-  #   - sshpass 的 -p 值（-p 值 / -p值）；mysql 系的 -p值（不带空格才是密码）与 --password=值
-  #     （后者由第一段的 --flag 规则处理）。-p 在别的命令里常是端口，不在这里抹。
   sed -E \
     -e 's/(^|[^A-Za-z0-9_])sk-[A-Za-z0-9_-]{8,}/\1sk-***/g' \
     -e 's/(^|[^A-Za-z0-9_])sk_(live|test)_[A-Za-z0-9]{8,}/\1sk_***/g' \
@@ -171,8 +174,6 @@ scrub() {
     -e "s/(^|[[:space:]])(-[A-Za-z0-9]*u|--user)([[:space:]]*=?[[:space:]]*)(${uusr}:)(\"[^\"]*\"|'[^']*'|[^ ${nl};\"']+)/\\1\\2\\3\\4***/g" \
     -e "s/(^|[[:space:]])(-[A-Za-z0-9]*u|--user)([[:space:]]*=?[[:space:]]*)(\")(${uusr}:)[^\"]*(\")/\\1\\2\\3\\4\\5***\\7/g" \
     -e "s/(^|[[:space:]])(-[A-Za-z0-9]*u|--user)([[:space:]]*=?[[:space:]]*)(')(${uusr}:)[^']*(')/\\1\\2\\3\\4\\5***\\7/g" \
-    -e 's/((^|[[:space:];|&(/])sshpass([[:space:]]+-[A-Za-z][^[:space:];"]*)*[[:space:]]+-p[[:space:]]*)([^[:space:];"]+)/\1***/g' \
-    -e 's/((^|[[:space:];|&(/])(mysql|mariadb|mysqldump|mysqladmin)([[:space:]]+[^[:space:];"]*)*[[:space:]]+-p)([^[:space:];"]+)/\1***/g' \
     -e "s/([?&#])([A-Za-z0-9_.-]+)=[^ ;\"&#']+/\\1\\2=***/g" \
     "${exprs2[@]}"
 }

@@ -319,6 +319,18 @@ class WidthProperty(unittest.TestCase):
                     bad = [q for q in re.split('[\ue0b4\ue0b6]', o) if orphan(q)]
                     self.assertEqual(bad, [], f'{name} C={c}：主项被丢，附属项单独回来了｜{o}')
 
+    def test_dropping_main_first_also_hides_its_dependents(self):
+        conf = '\n'.join('step = drop ' + k for k in ('ctx', 'cost', 'q5', 'cache', 'git'))
+        with Sandbox(conf_extra=conf) as sb:
+            self.plant_git_status(sb)
+            sb.write_tok('deps', rate='$24/h', comp='2')
+            d = sb.stdin('deps', q5=60, cache='cold')
+            wide = strip(sb.render(d, 400))
+            narrow = strip(sb.render(d, 20))
+            for value in ('419k', '↻2', '$24/h', '↺', '+419k', '[?1]'):
+                self.assertIn(value, wide)
+                self.assertNotIn(value, narrow)
+
     def plant_git_status(self, sb):
         """直接改写 git 缓存里的状态字段（渲染只读缓存）。"""
         gc = next(os.path.join(sb.tmp, f) for f in os.listdir(sb.tmp) if f.startswith('claude-sl-git-'))
@@ -335,9 +347,20 @@ class ColumnsTrust(unittest.TestCase):
             sb.write_tok('c10', **{'in': '30.1M'}, out='290k', rate='$4.9/h', comp='1',
                          hit='97.4', q5lv='warn', q7lv='high')
             self.assertEqual(sb.render(d, 10), sb.render(d, 400))
+            self.assertEqual(sb.render(d, 2**64 + 60), sb.render(d, 400))
+            self.assertEqual(sb.render(d, '000000000060'), sb.render(d, 60))
 
 
 class Robustness(unittest.TestCase):
+    def test_unicode_separators_do_not_split_the_display_line(self):
+        with Sandbox() as sb:
+            child = os.path.join(sb.repo, 'left\u2028right')
+            os.mkdir(child)
+            out = strip(sb.render(sb.stdin(cwd=child, model='alpha\u2029beta')))
+            self.assertIn('left right', out)
+            self.assertIn('alpha beta', out)
+            self.assertEqual(len(out.splitlines()), 1)
+
     def test_escape_injection_in_dir_names(self):
         with Sandbox() as sb:
             for name in ('a\\cb', 'e\\033[41mRED', 'esc\x1b[42mX'):
@@ -1712,6 +1735,11 @@ def facts(sb, env=None, bash='bash'):
 
 
 class Facts(unittest.TestCase):
+    def test_extra_step_arguments_do_not_replace_the_default_sequence(self):
+        with Sandbox(conf_extra='step = drop ctx leftover') as sb:
+            self.assertIn('step(drop ctx)', facts(sb)[0]['conf_bad'])
+            self.assertIn('ctx', strip(sb.render(sb.stdin(), 20)))
+
     def test_reports_parsed_config(self):
         conf = ('theme = nord\npill_style = jewel\npill_chroma = 7\nstatus_page = off\n'
                 'no_such_key = 1\nglyphs = fancy\nwarn_at = abc\npill_chroma = 99\n'

@@ -155,6 +155,7 @@ read_frame() {
   if IFS= read -r -d '' input; then input=""; fi
 }
 JQ_CONTEXT='
+  def display: gsub("[\u2028\u2029]"; " ");
   def frame: select(length == 1) | .[0] | objects;
   def obj: if type == "object" then . else {} end;
   def clamp: (if . < 0 then 0 elif . > 100 then 100 else . end) + 0;
@@ -170,7 +171,7 @@ if [ "${1:-}" != --facts ] && [ $(( ${BASH_VERSINFO[0]:-0} * 100 + ${BASH_VERSIN
   done
   [ "${1:-}" = "--refresh" ] && exit 0
   read_frame
-  jq -rs "$JQ_CONTEXT"'frame | [(.model | obj | .display_name | strings),
+  jq -rs "$JQ_CONTEXT"'frame | [(.model | obj | .display_name | strings | display),
     (.context_window | obj | ctx_percent | numbers | tostring + "%")]
     | map(gsub("\\p{Cc}"; "") | select(length > 0)) | join(" · ")' 2>/dev/null <<< "$input"
   exit 0
@@ -181,7 +182,7 @@ fi
 umask 077
 unset CDPATH   # 相对工作目录按调用位置解析，忽略交互 shell 的目录搜索路径
 
-VERSION=1.0.18           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
+VERSION=1.0.19           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
 # ── 可调参数 ────────────────────────────────────────────────────────────
 THEME=auto               # auto | tokyonight | dracula | catppuccin | onedark | nord
 GLYPHS=nerd              # nerd | ascii（终端字体没有 Nerd Font 时用 ascii）
@@ -276,9 +277,9 @@ if [ -f "$SL_CONF" ] && [ -r "$SL_CONF" ]; then
           ctx_warn) CTX_WARN=$v ;; ctx_bad) CTX_BAD=$v ;; crit_at) CRIT_AT=$v ;;
           pill_chroma) if [ "$v" -le 40 ]; then PILL_CHROMA=$v; else CONF_BAD="$CONF_BAD $k"; fi ;; esac ;; esac ;;
       step)
-        read -r act sid_ _ <<< "$rv"
+        read -r act sid_ extra <<< "$rv"
         case "$act" in
-          drop|shrink) if [[ "$ITEM_IDS" == *" $sid_ "* ]]; then CONF_STEPS+=("$act $sid_")
+          drop|shrink) if [ -z "$extra" ] && [[ "$ITEM_IDS" == *" $sid_ "* ]]; then CONF_STEPS+=("$act $sid_")
                        else CONF_BAD="$CONF_BAD step($act $sid_)"; fi ;;
           *) CONF_BAD="$CONF_BAD step($act)" ;;
         esac ;;
@@ -397,7 +398,9 @@ put() {
 strip_c1() {
   local LC_ALL=C _s=${!1}
   while [[ $_s == *$'\xc2'[$'\x80'-$'\x9f']* ]]; do _s=${_s//$'\xc2'[$'\x80'-$'\x9f']/}; done
-  printf -v "$1" '%s' "$_s"
+  # 仅处理显示文本，保留原始路径与会话标识用于缓存查找。
+  _s=${_s//$'\xe2\x80\xa8'/ }
+  printf -v "$1" '%s' "${_s//$'\xe2\x80\xa9'/ }"
 }
 # 设了非官方 ANTHROPIC_BASE_URL → 真（模式判定的后半句，见头部「费用口径」）
 relay_env() {
@@ -421,13 +424,15 @@ load_palette() {
   local k v n
   NC=1; cache_theme=""
   # shellcheck disable=SC2086  # 有意展开成变量名单
-  unset $PAL_KEYS                                 # 后台一轮里会读两次：上一次读到的键不能算进这一次
+  unset W_ACC $PAL_KEYS
+  # 后台一轮可能读取两次。可选色号和字重也不能沿用旧值或继承调用者环境。
+  for k in $PAL_KEYS; do unset "X_$k"; done
   if [ "$SLT_OK" = 1 ] && cache_ok "$THEME_CACHE"; then
     while IFS='=' read -r k v || [ -n "$k" ]; do
       case "$k" in
         *[!A-Z0-9_]*) ;;                            # 键要当 printf -v 的目标名：下标里的 $(…) 会被求值
         THEME)   cache_theme=$v ;;                  # 不可直接赋给 THEME：会覆盖脚本设定
-        W_*)     case "$v" in ''|*[!0-9]*) ;; *) printf -v "$k" '%s' "$v" ;; esac ;;   # W_ = 字重 SGR
+        W_ACC)   case "$v" in 1|22) W_ACC=$v ;; esac ;;    # 只认加粗与常规字重
         X_*)                                        # 256 色备用色号：纯十进制 16–255
           case "$v" in ''|*[!0-9]*) ;; *)           # 先去掉前导 0，位数超限就不进 $((10#…))
             n=${v#"${v%%[!0]*}"}; [ "${#n}" -le 3 ] &&
@@ -664,7 +669,8 @@ if [ "${1:-}" = "--refresh" ]; then
   if [ "$STATUS_PAGE" = on ] && [ $((now - last)) -ge "$STATUS_TTL" ]; then
     put "$try" status-try "$now"
     if ind=$(set -o pipefail
-      curl -fsS -m 4 "$STATUS_URL" 2>/dev/null | jq -ers '
+      # -q 必须是第一个选项，避免用户的 .curlrc 改写请求或输出位置。
+      curl -q -fsS -m 4 "$STATUS_URL" 2>/dev/null | jq -ers '
         select(length == 1) | .[0].status.indicator |
         select(IN("none", "minor", "major", "critical", "maintenance"))' 2>/dev/null); then
       put "${SLT}/claude-sl-status.cache" status "$now"$'\t'"$ind"
@@ -776,8 +782,8 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
   # ctx 先取整再比阈值：显示 70% 就该是黄（约束 13 同理，显示值与着色同源）
   ($cw | ctx_percent) as $ctx |
   [ ((($in.workspace | obj).current_dir | dirfield) // ($in.cwd | dirfield) // "-"),
-    ((($in.model | obj).display_name | strings) // "-"),
-    ((($in.effort | obj).level | select(type == "string" or type == "number")) // "-"),
+    ((($in.model | obj).display_name | strings | display) // "-"),
+    ((($in.effort | obj).level | select(type == "string" or type == "number") | tostring | display) // "-"),
     (if $ctx == null then "-" else ($ctx | tostring) end),
     (if $ctx == null then "-" elif $ctx >= $bad then "bad" elif $ctx >= $warn then "warn" else "ok" end),
     (if ($cw.total_input_tokens | nn) == null then "-" else ($cw.total_input_tokens | hfmt) end),
@@ -1038,12 +1044,15 @@ declare -A GRP ROLE NODROP NV LV V VW LB
 # 附属项 → 主项：附属项的文字自己不带标签（↺12m、out 3h、$24/h、今日金额），主项不在时看不出它属于谁。
 # 回填时主项仍被丢就不恢复它（见 fit）。后六项的主项（5h / ctx / cache / git）默认序列永不丢弃，
 # 配置里写了 step = drop q5 这类才会被丢。claudem / cachet 与 claude / cache 互斥且自带标签，不列。
+declare -A DEPS=()
 declare -A MAIN=([q7r]=q7 [q7out]=q7 [rate]=cost [today]=cost [dout]=day [spout]=spend
                 [q5r]=q5 [q5out]=q5 [ctxin]=ctx [comp]=ctx [recache]=cache [gitst]=git)
 ITEMS=()
 item() {
   local id=$1 g=$2 r=$3 k=0; shift 3
   [ -z "$1" ] && return
+  local parent=${MAIN[$id]:-}
+  [ -z "$parent" ] || DEPS[$parent]+=" $id"
   ITEMS+=("$id"); GRP[$id]=$g; ROLE[$id]=$r; LV[$id]=0
   for t in "$@"; do dw "$t"; V[$id#$k]=$t; VW[$id#$k]=$DW; k=$((k + 1)); done
   NV[$id]=$k
@@ -1127,17 +1136,25 @@ setlv() {
 # 前面那些牺牲就不必要了。从倒数第二步起逆序逐步撤销——越晚被牺牲的越重要、越先恢复——
 # 撤销后仍在预算内才保留；最后一步正是让它放得下的那一步，撤销必然超宽，不试。
 fit() {
-  local st act id old new i m ok=0 budget cols
+  local st act id old new i m dep ok=0 budget cols
   local -a applied=()
   # 先判纯数字再按十进制规范化：COLUMNS=80x 或 080 进 $(( )) 会报错，0100 会被当八进制 64
   case "${COLUMNS:-}" in ''|*[!0-9]*) return ;; esac
-  cols=$((10#$COLUMNS)); [ "$cols" -gt 10 ] || return
+  cols=${COLUMNS#"${COLUMNS%%[!0]*}"}
+  [ "${#cols}" -le 9 ] || return    # 防止超大环境值回绕到窄屏宽度
+  cols=$((10#${cols:-0})); [ "$cols" -gt 10 ] || return
   budget=$(( cols - SAFE_MARGIN ))
   calc_width; [ "$W" -le "$budget" ] && return
   for st in "${STEPS[@]}"; do
     act=${st%% *}; id=${st#* }
     case "$act" in
       drop)    [ -n "${LV[$id]+x}" ] && [ "${LV[$id]}" -ge 0 ] && [ -z "${NODROP[$id]:-}" ] || continue
+               # 自定义步骤可能先丢主项。把仍可见的附属项一起丢掉，逆序回填时先试主项。
+               for dep in ${DEPS[$id]:-}; do
+                 [ "${LV[$dep]}" -ge 0 ] || continue
+                 applied+=("$dep ${LV[$dep]} -1")
+                 setlv "$dep" -1
+               done
                old=${LV[$id]}; setlv "$id" -1 ;;
       shrink)  [ -n "${LV[$id]+x}" ] && [ "${LV[$id]}" -ge 0 ] && [ $(( LV[$id] + 1 )) -lt "${NV[$id]}" ] || continue
                old=${LV[$id]}; setlv "$id" $(( old + 1 )) ;;
@@ -1150,10 +1167,7 @@ fit() {
   for (( i = ${#applied[@]} - 2; i >= 0; i-- )); do
     set -- ${applied[i]}; id=$1; old=$2; new=$3
     [ "${LV[$id]}" = "$new" ] || continue
-    # 主项仍被丢的附属项不恢复（12-10）：主项太宽放不回来（四位数的费用、7d 百分比）时，更窄的
-    # 附属项此前会单独回来，行里只剩一个「↺12m」「$24/h」。默认序列里 ↺ / $/h / 今日的主项排在
-    # 它们之后，逆序先轮到主项，到这里去留已定；out 排在主项之前，轮到它时主项还没回来，同样不恢复
-    # （主项能被丢说明不在风险态，本来就不该有 out）
+    # 主项太宽放不回来时，较窄的附属项也不能单独恢复，否则会只剩「↺12m」「$24/h」。
     m=${MAIN[$id]:-}; [ "$new" -lt 0 ] && [ -n "$m" ] && [ "${LV[$m]:-0}" -lt 0 ] && continue
     setlv "$id" "$old"; [ "$W" -le "$budget" ] || setlv "$id" "$new"
   done

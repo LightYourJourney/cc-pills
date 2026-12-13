@@ -328,6 +328,16 @@ class ContentSafety(CacheBase):
         out = self.render('rgb', {'CLAUDE_SL_TMP': slt})
         self.assertIn('38;2;255;8;31mctx', out)
 
+    def test_optional_palette_values_cannot_come_from_environment(self):
+        slt = os.path.join(self.d, 'slt')
+        os.makedirs(slt)
+        with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
+            f.write(palette('L_CTX=200;200;100', 'X_L_CTX=999', 'W_ACC=8'))
+        out = self.render('env', {'CLAUDE_SL_TMP': slt, 'COLORTERM': '',
+                                  'X_L_CTX': 'bad-override', 'W_ACC': 'bad-weight'})
+        self.assertIn(f'38;5;{theme.q256([200, 200, 100])}mctx', out)
+        self.assertRegex(out, r'\x1b\[1;38;5;\d+m\$17\.54')
+
     def test_theme_cache_rejects_non_numeric_weight(self):
         """W_* 是字重 SGR，会原样拼进 "[<W_ACC>;38;…m"：缓存里写非数字（带真实 OSC）就是
         注入点。数字校验不过时该项按没有处理，回落到默认字重 1。"""
@@ -1220,7 +1230,7 @@ class RefreshState(unittest.TestCase):
             os.mkdir(b)
             curl = os.path.join(b, 'curl')
             with open(curl, 'w') as f:
-                f.write('#!/bin/sh\nprintf "%s" "$RESPONSE"\nexit "$CURL_RC"\n')
+                f.write('#!/bin/sh\n[ "$1" = -q ] || exit 2\nprintf "%s" "$RESPONSE"\nexit "$CURL_RC"\n')
             os.chmod(curl, 0o755)
             path = os.path.join(sb.tmp, 'claude-sl-status.cache')
             good = json.dumps({'status': {'indicator': 'none'}})

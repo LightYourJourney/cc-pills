@@ -36,7 +36,7 @@ SCENES=(
   "告警（ctx 96%、5h 82%、7d 97%、cache 已冷、Claude major）|96|960000|82|97|cold|major|in=118M out=736k rate=\$24/h comp=1 q5lv=warn q5out=36m q7lv=bad q7out=3h42m hit=98.6 msgs=517"
 )
 RENDERER=$SRC/statusline-command.sh
-facts=$("$BASH" "$RENDERER" --facts </dev/null) || exit 1
+facts=$(CLAUDE_SL_TMP="$work" "$BASH" "$RENDERER" --facts </dev/null) || exit 1
 TOK_V=$(sed -n 's/^tok_v=//p' <<< "$facts")
 if [ -z "$TOK_V" ]; then
   echo "渲染脚本未提供 token 缓存版本：$RENDERER" >&2

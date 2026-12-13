@@ -22,7 +22,7 @@ elif [ ! -e "$sj" ] && [ ! -L "$sj" ]; then
     '写入 "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}'
 elif [ ! -f "$sj" ]; then
   res FAIL 安装/settings.json "$sj 不是普通文件（目录或悬空符号链接），读不到 statusLine 配置" \
-    "修好该路径：删除它后重新运行 bash install.sh"
+    "先备份原内容，再将该路径恢复为可读的 JSON 对象文件并配置 statusLine。安装器不会写入 settings.json"
 elif [ ! -r "$sj" ]; then
   res FAIL 安装/settings.json "$sj 不可读（权限）：Claude Code 读不到 statusLine 配置" \
     "chmod u+r \"$sj\""

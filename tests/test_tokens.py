@@ -951,7 +951,8 @@ class Format(Base):
 
     def test_token_rounding_matches_the_panels(self):
         for n, want in ((2500, '3k'), (1_250_000, '1.3M'), (101_460_000, '101M'),
-                        (101_500_000, '102M'), (1_250_000_000, '1.3B')):
+                        (101_500_000, '102M'), (1_250_000_000, '1.3B'),
+                        (999_949_999_999, '999.9B'), (999_950_000_000, '-')):
             self.assertEqual(self.t.fmt(n), want, n)
 
     def test_usd_tier_boundaries_do_not_add_a_column(self):
@@ -1132,6 +1133,19 @@ class Relay(Base):
         self.assertTrue(out, '超大 token 让中转站模式整轮无输出')
         self.assertNotEqual(out[IDX['rcost']], '-', 'sqlite 绑定溢出吞掉了账本')
 
+    def test_oversized_model_is_unpriced_without_losing_ledger(self):
+        now = int(time.time())
+        db = self.make_db(now)
+        row = json.loads(line('long', 1000, 100, 'end_turn', ts=iso_utc(now - 60)))
+        row['message']['model'] = 'qwen-2-' + 'a' * 51_000
+        tp = self.write('long.jsonl', [json.dumps(row)])
+        for _ in range(2):
+            out = self.fields(self.run_tok(tp, 'long', f'relay={db}').stdout)
+            self.assertNotEqual(out[IDX['rcost']], '-')
+            self.assertNotEqual(out[IDX['rtoday']], '-')
+            self.assertEqual(out[IDX['runpriced']], '1')
+        self.assertEqual(self.t.pricing_candidates('claude-opus' + '-low' * 300), [])
+
     def test_model_ending_with_unicode_digits_does_not_break_ledger(self):
         """模型名以 Unicode 数字结尾（²、① 的 isdigit() 也为真）时不能走日期后缀分支：
         随后 int('²²') 抛 ValueError，整轮 relay_ledger 被吞，rcost / rtoday / $h 全消失。"""
@@ -1272,6 +1286,18 @@ class Relay(Base):
         tp = self.write('direct.jsonl', [line('d', 4, 8, 'end_turn', ts=iso_utc(now - 1800))])
         self.run_tok(tp, 'r1', f'relay={db}')
         self.assertEqual(self.state('r1')['unl']['d'][self.t.U_DIRECT], 0)
+
+    def test_ledger_adds_decimal_amounts_before_rounding_to_cents(self):
+        now = int(time.time())
+        db = self.make_db(now)
+        tp = self.write('half.jsonl', [])
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("update proxy_request_logs set total_cost_usd='0.03', created_at=?", (now,))
+            conn.execute("insert into proxy_request_logs values('extra','r1','p','claude','proxy',"
+                         "200,?,1,1,0,0,'0.005')", (now,))
+        out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
+        for key in ('rcost', 'rtoday'):
+            self.assertEqual(out[IDX[key]], '0.0350')
 
     def test_ledger_amount_is_rounded_only_at_display(self):
         now = int(time.time())
@@ -1737,6 +1763,14 @@ class DailyLimit(Base):
         c.close()
         return db
 
+    def test_half_cent_from_daily_rollup_is_preserved(self):
+        now = int(time.time())
+        db = self.provider_db(now, rollup='0.005')
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("update proxy_request_logs set total_cost_usd='0.03' where request_id='b1'")
+        out = self.fields(self.run_tok(self.write('half.jsonl', []), 'sess', f'relay={db}').stdout)
+        self.assertEqual(out[IDX['rtoday']], '0.0350')
+
     def test_limit_uses_current_provider_only(self):
         """当前供应商 B 今日 $5；全局今日 $42（A $30 + B $5 + _session $7）。"""
         now = int(time.time())
@@ -2043,6 +2077,7 @@ class OutputEncoding(Base):
         lines = b''.join(out.chunks).split(b'\n')
         self.assertEqual(lines[1], b'sid=' + 'é'.encode('utf-8') * 50)
         self.assertEqual(lines[-2], b'tp=' + tp.encode('latin-1'))
+        self.assertEqual(self.state(self.t.session_key('é' * 50))['sid'], 'é' * 50)
 
 
 class TokenProtocol(unittest.TestCase):

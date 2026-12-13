@@ -14,7 +14,7 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
 （实际渲染为圆角胶囊 + 按组淡染底色，上面是宽度计算所依据的纯文本）
 
 - **单行，按优先级降级。** 每项有从长到短的写法，以及它在「丢弃 / 缩短」序列里的位置；
-  十项永不丢弃。某一步一次省出很多列后，被牺牲的项会按逆序恢复。
+  默认保留十项。某一步一次省出很多列后，被牺牲的项会按逆序恢复。
 - **缓存渲染 + 后台刷新。** 同步路径调一次 `jq` 并读缓存。Git 缓存缺失时会立即读取仓库根目录和分支，
   工作区状态、transcript、色板和状态页在后台刷新。空闲的 Apple Silicon Mac 上典型耗时约 20 ms（大头是 bash 与 jq 的启动）。
 - **七种胶囊风格，对比度验收。** `tint`（默认）/ `cool` / `jewel` / `glass` / `mono` /
@@ -26,7 +26,7 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
   尾部，有未计价消息时以 `+` 表示下限。
 - **绝不编数字。** 字段缺失就隐藏该项；`warm=false` 不等于「冷」；已用 ≥ 100% 显示
   「用尽」而不是负数剩余。
-  数值离谱同样隐藏该项：重置倒计时或 api 时长超过一年、token 数 ≥ 1000B、金额 ≥ 100 万美元。
+  数值离谱同样隐藏该项：重置倒计时或 api 时长超过一年、token 数舍入后 ≥ 1000B、金额 ≥ 100 万美元。
 
 英文说明见 [README.md](README.md)；设计原因与历次裁定见 [docs/DECISIONS.md](docs/DECISIONS.md)。
 
@@ -83,7 +83,7 @@ bash install.sh --with-conf
 ```
 
 `install.sh` 把脚本复制到 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`（面板脚本在
-`--with-subagent` 或之前装过时），并检查 `settings.json` 中的命令。将下面的 `statusLine` 合入现有配置。
+`--with-subagent` 或之前装过时），并检查 `settings.json` 中的命令。安装器不会改写 `settings.json`。请将下面的 `statusLine` 合入现有配置。
 
 ```json
 {
@@ -127,7 +127,8 @@ Claude Code ≥ 2.1.330（更早的版本没核实过有没有 `AgentRow`）。
 复制安装意味着仓库是源、线上文件是快照：`git pull` 之后要重新跑一次 `bash install.sh`。
 `--with-conf` 会保留已有配置。需要新建配置但写入失败时，安装会在替换脚本前停止。
 `bash install.sh --check` 检查两边是否一致；
-`--uninstall` 删除线上副本（与仓库当前版本不同——本地改过，或 pull 之后没重装——则拒绝，加 `--force` 照删）。
+`--uninstall` 删除线上副本（与仓库当前版本不同时拒绝删除，加 `--force` 可删除这些副本）。
+安装和卸载都拒绝把仓库的 `src/` 当作安装目录，符号链接和 `--force` 也不例外。
 
 ## 配置
 
@@ -142,8 +143,10 @@ Claude Code ≥ 2.1.330（更早的版本没核实过有没有 `AgentRow`）。
 | `warn_at`、`bad_at`、`ctx_warn`、`ctx_bad`、`crit_at` | 已用百分比阈值 |
 | `safe_margin` | 预留给 Claude Code 自身边距的列数（默认 4） |
 | `truncate_length` | 目录保留的末尾段数（默认 3） |
-| `status_page` | `on` 每分钟请求一次 status.claude.com；`off` 则零网络请求 |
-| `step = drop/shrink <项>` | 整体替换降级序列 |
+| `status_page` | `on` 在后台刷新时请求 status.claude.com，间隔约一分钟，忽略 `.curlrc`。`off` 关闭请求及显示 |
+| `step = drop/shrink <项>` | 第一条有效的 `step` 会替换默认序列，后续步骤按配置顺序执行 |
+
+窄屏下，隐藏主项会同时隐藏依赖它的数值。例如 `step = drop ctx` 会连同上下文 token 数和压缩次数一起隐藏。没有可用列宽时保留完整内容。
 
 状态栏只在 Claude Code 有事件时重跑，空闲时 `cache` 倒计时和 `5h` / `7d` 的重置时间会停在
 上一帧。Claude Code 自己的设置 `refreshInterval`（秒，最小 1）可以按固定间隔重跑：
@@ -179,7 +182,7 @@ URL 凭据与 query 参数、`curl -u 用户:密码`（含 `-su` / `-fsSLu` 这�
 `Cookie` 请求头、`Bearer` / `Basic` 值、`+=` 赋值、单横线 `-token` / `-password` / `-secret` / `-key` 后的值、
 这类键下的数组值（抹成 `[***]`）。`KEY= bash x`（空值）不抹后面的词；JSON 里的 `{"Cookie": "…"}`、
 `curl --cookie` / `-b`、`-apikey` / `-pass` / `-auth` 等其他单横线参数、嵌套数组不在覆盖范围内。
-完整名单见 `docs/DECISIONS.md`。
+`sshpass -p` 和 `mysql -p密码` 也会过滤带引号或转义空格的密码。完整名单见 `docs/DECISIONS.md`。分享诊断结果前，请再检查一次敏感信息。
 唯一的写是冒烟用的临时目录（跑完即删）；WAL 模式的 SQLite 只读打开时
 可能生成 `-wal`/`-shm` 旁文件，与渲染脚本自己的读取方式相同。
 macOS 自带的 `python3` 链接苹果的 SQLite，以只读方式打不开「WAL 模式、旁边没有 `-wal` 文件」的账本
@@ -294,7 +297,7 @@ CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 P
 
 token 计数、费用、`$/h`、命中率、额度节奏都是**客户端估算**，不是账单记录。中转站的账本来自 CC Switch 数据库（约 30 天保留），与它用量页同口径。
 日限额要求唯一的当前供应商有可归属的 ID。无法归属时显示全体供应商的今日花费，隐藏日限额与预测。
-价格表里没有的模型按 `+` 计为下限。账本不可用时，会话费用显示 Claude Code 的估算值并标记 `*`，每小时费率暂时隐藏。
+账本明细和当日汇总按十进制相加，显示时才舍入到分。查不到价格或模型名超过 1024 个字符的未入账消息会让会话费用带上 `+`，表示下限。账本不可用时，会话费用显示 Claude Code 的估算值并标记 `*`，每小时费率暂时隐藏。
 
 ## 许可
 

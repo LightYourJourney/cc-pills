@@ -19,7 +19,7 @@ mkfx() {   # mkfx <current_dir> <ctx 总输入> <已用%> <模型名> <费用> [
 }
 runfx() {  # runfx <夹具> → 全局 RUNOUT（固定在同一目录执行）
   RUNOUT=$( cd "$scratch" 2>/dev/null && printf '%s' "$1" | \
-            CLAUDE_SL_TMP="$scratch/slt" CLAUDE_SL_NO_REFRESH=1 COLUMNS=200 \
+            CLAUDE_SL_TMP="$scratch/slt" CLAUDE_SL_NO_REFRESH=1 COLUMNS=0 \
             TERM_PROGRAM='' LC_TERMINAL='' bash "$smoke" 2>/dev/null )
 }
 if [ "$COPY_OLD" = 1 ]; then
@@ -35,7 +35,7 @@ elif [ -z "$scratch" ]; then
 else
   mkdir -p "$scratch/a" "$scratch/b" 2>/dev/null
   # 差分同时落在 dir（workspace.current_dir）、ctxin（总输入）、ctx / 模型 / 费用与 5h 额度上：
-  # 前两项在默认序列里永不丢弃，所以即使用户 drop 了 ctx、模型与费用，差分仍然成立。
+  # COLUMNS=0 表示宽度未知，跳过降级，避免用户自定义步骤和预留边距影响字段校验。
   runfx "$(mkfx ./a 123456 37 'Opus 5.5' 1.23 20)"; outA=$RUNOUT
   runfx "$(mkfx ./b 654321 88 'Doctor Fixture B' 9.87)"; outB=$RUNOUT
   # 差分只能证明 stdin 进了进程；只提取固定几个字段的占位脚本也会因两份夹具不同而通过。
@@ -64,8 +64,8 @@ else
          res FAIL 数据/stdin "两份不同夹具渲染出相同结果：stdin 没有真正进入渲染（${smoke}）" \
            "确认该文件是 cc-pills 的 statusline-command.sh，而不是包装脚本或占位脚本"
        elif [ "$ca" = 0 ] || [ "$cb" = 0 ] || [ "$oa" = 0 ] || [ "$ob" = 0 ]; then
-         res FAIL 数据/stdin "缺少 ctxin 或其余字段的渲染形态（ctxin ${ca}/${cb}，其他 ${oa}/${ob}）：疑似占位脚本，或显示项被全部 drop（${smoke}）" \
-           "确认该文件是 cc-pills 的 statusline-command.sh；若你确实 drop 了 ctxin 与其余可辨识字段，可忽略此项"
+         res FAIL 数据/stdin "缺少 ctxin 或其余字段的渲染形态（ctxin ${ca}/${cb}，其他 ${oa}/${ob}）：疑似占位脚本（${smoke}）" \
+           "确认该文件是 cc-pills 的 statusline-command.sh"
        else
          res PASS 数据/stdin "冒烟通过：两份夹具结果不同（${#outA} 字符），主渲染路径与字段解析都正常"
        fi ;;
@@ -176,7 +176,7 @@ elif [ ! -f "$CCSWITCH_DB" ]; then
 elif [ -z "$py" ] || ! ver_ge "$pver" "$PY_MIN"; then
   res SKIP 数据/CCSwitch库 "python3 缺失或低于 ${PY_MIN}，无法只读校验（见 环境/python3）"
 elif [ ! -r "$CCSWITCH_DB" ]; then
-  res WARN 数据/CCSwitch库 "${CCSWITCH_DB} 不可读：中转站费用会回落为 \$x*" "chmod 644 \"$CCSWITCH_DB\"（只读访问需要读权限）"
+  res WARN 数据/CCSwitch库 "${CCSWITCH_DB} 不可读：中转站费用会回落为 \$x*" "chmod u+r \"$CCSWITCH_DB\"（只读访问需要读权限）"
 elif wal_ro_blocked "$CCSWITCH_DB"; then
   res WARN 数据/CCSwitch库 "${CCSWITCH_DB} 是 WAL 模式、旁边没有 -wal 文件（通常是 CC Switch 没在运行），而 ${py} 链接的 SQLite 以只读方式打不开这样的库（macOS 自带的 python3 链接苹果的 SQLite，有这个限制）：中转站费用会回落为 \$x*（标价估算），日限额不显示" \
     "打开 CC Switch（它运行时旁文件就在）；或让 python3 指向非系统自带的 python（如 brew install python，并让它排在 PATH 前面）"

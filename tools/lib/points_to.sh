@@ -375,9 +375,14 @@ pt_sh_flavor() {  # pt_sh_flavor <sh 词> → 全局 SHF=bash|dash|空，SHB=顺
 # （: 什么都不做），按「文件 + 选项」缓存，一次诊断每项最多起一个进程。
 PT_DP_KEYS=""
 pt_dash_probe() {  # pt_dash_probe <dash 路径或名字> <p|pipefail|privileged> → 0 这个 dash 认
-  local b=$1 r
-  case $b in */*) ;; ?*) b=$(command -v "$b" 2>/dev/null) || return 1 ;; *) return 1 ;; esac
-  [ -x "$b" ] || return 1
+  local candidate=$1 b r
+  case $candidate in */*) ;; dash) candidate=$(type -P dash) || return 1 ;; *) return 1 ;; esac
+  # settings 里的路径仅用于比对。只通过固定位置运行本机 dash，未知实现不猜版本。
+  for b in /bin/dash /usr/bin/dash /opt/homebrew/bin/dash /usr/local/bin/dash; do
+    if [ -x "$b" ] && [ "$candidate" -ef "$b" ]; then break; fi
+    b=""
+  done
+  [ -n "$b" ] || return 1
   case $PT_DP_KEYS in
     *"|1 $2 $b|"*) return 0 ;;
     *"|0 $2 $b|"*) return 1 ;;

@@ -107,9 +107,16 @@ scrubbed() { printf '%s' "$1" | scrub; }
 
 if [ "$HAS_JQ" = 1 ] && { [ -e "$SJ" ] || [ -L "$SJ" ]; } && ! settings_object "$SJ"; then SJ_BAD=1; fi
 
+protect_sources() {
+  # 比较目录本身，覆盖符号链接和 ../ 别名。--force 也只能删除安装副本。
+  if [ "$DEST" -ef "$REPO/src" ]; then
+    echo "安装目录与仓库 src 是同一目录，拒绝安装或卸载。请检查 CLAUDE_CONFIG_DIR。" >&2
+    exit 1
+  fi
+}
+
 case $MODE in
 install)
-  check_deps || exit 1
   # 先确认源文件齐全：缺一个就在循环里半路失败（cmp -s 对缺失的源返回 2，被当成「不同」，
   # 先把线上副本备份、再 cp 失败），留下半装状态和一个多余备份
   # 目标路径同理：某个是目录 / 非普通文件时逐个处理会先覆盖前面的、到它才失败，主脚本与
@@ -128,7 +135,9 @@ install)
       echo "安装失败：${dst} 不是普通文件，未安装任何副本" >&2; exit 1
     fi
   done
+  check_deps || exit 1
   mkdir -p "$DEST" || exit 1
+  protect_sources
   if [ "$WITH_CONF" = 1 ]; then
     if [ -e "$CONF" ] || [ -L "$CONF" ]; then
       echo "  配置已存在，未覆盖：$CONF"
@@ -259,6 +268,7 @@ check)
   exit "$rc"
   ;;
 uninstall)
+  protect_sources
   rc=0; removed=()
   # 卸载后的提示要用删除前的判定：~/.claude 是符号链接、settings 写的是解析后的真实路径时，
   # 删完副本 -ef 就比不上，同一条命令会被改报成「路径不是安装副本」（安装时却报「已指向它」）。

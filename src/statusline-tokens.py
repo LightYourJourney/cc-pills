@@ -34,7 +34,7 @@
      CC Switch 只保留约 30 天：早于库内最早记录的消息不计入尾部、直接移出未入账集合，
      与用量页同口径（否则老会话一旦重建状态，会把已被清掉的消息当未入账重新自算）。
      今日分三个口径（2026-10-29 与 CC Switch 4.0.21 check_provider_limits 对齐）：
-       global = 本地零点以来全部 Claude 明细（含无头会话）+ 本会话尾部；Codex 不计。
+       global = 本地零点以来全部 Claude 明细（含无头会话）+ 当日汇总 + 本会话尾部；Codex 不计。
                 没有日限额时，today 项显示它。
        cur    = 当前供应商可归属 = provider_id=当前供应商 的 proxy 明细 + 当日 rollup。
                 有日限额时，日限额项与「out」用它做分子（上游同口径）。
@@ -126,6 +126,7 @@ PEND_KEEP = 4096              # 去重 pending 映射的 FIFO 上限（见约束
 # 会让 fmt 的除法抛 OverflowError，而游标与状态已落盘、valid_state 又认它：该会话永久不出数
 TOK_MAX = 2 ** 53
 SUM_MAX = 2 ** 100
+MODEL_MAX = 1024              # 限制查价候选展开和 SQLite LIKE 模式的长度，超长模型记为未计价。
 FP_BYTES = 64                 # 尾部指纹字节数（约束 6）
 STATE_V = 12                  # v12 按完整会话身份隔离断点，旧断点可能归属不明
 PROXY_DEDUP_WINDOW = 600      # 与 CC Switch SESSION_PROXY_DEDUP_WINDOW_SECONDS 一致
@@ -161,6 +162,8 @@ FIELDS = ('in', 'out', 'rate', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 
 
 def fmt(n):
     """整数 token 按显示精度四舍五入，沿用面板的单位进位边界。"""
+    if n >= 999_950_000_000:  # 与主栏 hfmt 一致，舍入到 1000B 时省略该字段。
+        return '-'
     if n >= 999_450_000:
         scale, unit = 100_000_000, 'B'
     elif n >= 99_950_000:
@@ -191,7 +194,7 @@ def ledger_amount(value):
 
 
 def argv_text(s):
-    """argv 的回显（sid / transcript 路径）：按 argv 的解码方式逆回原字节，再当 UTF-8 读回，emit 写出的
+    """会话 ID 与回显的 transcript 路径：按 argv 的解码方式逆回原字节，再当 UTF-8 读回，emit 写出的
     就是调用方传进来的那几个字节——bash 侧按字节比对 sid。Linux 的非 UTF-8 locale 下 argv 按 locale
     解码，直接按 UTF-8 写出会是另一串字节。"""
     return os.fsencode(s).decode('utf-8', 'surrogateescape')
@@ -348,7 +351,9 @@ def scan_chunk(path, fs, st, pend, main, track_unl):
                 cw1 = nonneg(cc.get('ephemeral_1h_input_tokens')) if isinstance(cc, dict) else 0
                 model = msg.get('model')
                 stamp = parse_ts(obj.get('timestamp'))
-                row = [model if isinstance(model, str) and utf8_ok(model) else '', vals[0], vals[1], vals[3], vals[2],
+                if not isinstance(model, str) or len(model) > MODEL_MAX or not utf8_ok(model):
+                    model = ''
+                row = [model, vals[0], vals[1], vals[3], vals[2],
                        cw1, time.time() if stamp is None else stamp, 0]
         except Exception:
             continue
@@ -410,15 +415,18 @@ PREFIX_FAMILIES = ('gpt-', 'gemini-', 'deepseek-', 'qwen-', 'glm-', 'kimi-', 'mi
 
 
 def pricing_candidates(model):
+    if len(model) > MODEL_MAX:  # 旧断点里的未入账消息也要检查
+        return []
     m = model.rsplit('/', 1)[-1].split(':', 1)[0].strip().replace('@', '-').lower()
     m = m.removesuffix('[1m]').strip()
     if m in ('', 'unknown', 'null', 'none'):
         return []
-    out, queue = [], [m]
+    out, seen, queue = [], set(), [m]
     while queue:
         c = queue.pop()
-        if c in out:
+        if c in seen:
             continue
+        seen.add(c)
         out.append(c)
         pos = c.rfind('claude-')
         if pos > 0:
@@ -585,12 +593,16 @@ def provider_probe(db):
         conn.close()
 
 
+def _decimal_usd(value):
+    """CC Switch 以 TEXT 存十进制费用。先转 REAL 再相加会把 0.03 + 0.005 算到半分以下。"""
+    amount = Decimal(str(value or 0))
+    if not math.isfinite(amount):
+        raise ValueError('nonfinite ledger amount')
+    return amount
+
+
 def _ledger_sum(v):
-    """账本求和结果：非有限（SUM 溢出 / 库里存了 inf）按读库失败处理，抛错让上层隐藏账本字段。
-    折成 0 会让会话 / 今日费用静默变成 $0.00。"""
-    # SQLite TOTAL 对空集返回 0.0，正负无穷相遇时则返回 NULL。
-    if v is None:
-        raise ValueError('indeterminate ledger sum')
+    """合并明细、汇总与尾部后才转为速率计算使用的浮点数。非有限总额按读库失败处理。"""
     f = float(v)
     if not math.isfinite(f):
         raise ValueError('nonfinite ledger sum')
@@ -601,26 +613,27 @@ def provider_today(conn, pid, midnight, next_midnight, day):
     """当前供应商今日可归属费用 = 明细行 + 当日 rollup（与上游 check_provider_limits 同口径）。
     明细按 provider_id 精确过滤；provider_id='_session' 的会话日志不可归属，天然不在内。"""
     detail = conn.execute(
-        "SELECT TOTAL(CAST(total_cost_usd AS REAL)) FROM proxy_request_logs "
+        "SELECT total_cost_usd FROM proxy_request_logs "
         "WHERE provider_id = ? AND app_type = 'claude' AND created_at >= ? AND created_at < ?",
-        (pid, int(midnight), int(next_midnight))).fetchone()[0]
-    return _ledger_sum(_ledger_sum(detail) + daily_rollup(conn, day, pid))
+        (pid, int(midnight), int(next_midnight)))
+    amount = sum((_decimal_usd(v) for v, in detail), Decimal(0))
+    return _ledger_sum(amount + daily_rollup(conn, day, pid))
 
 
 def daily_rollup(conn, day, pid=None):
     """读取当天汇总。旧库确实没有表时返回 0，其它查询失败由调用方处理。"""
-    query = ("SELECT TOTAL(CAST(total_cost_usd AS REAL)) FROM usage_daily_rollups "
+    query = ("SELECT total_cost_usd FROM usage_daily_rollups "
              "WHERE app_type = 'claude' AND date = ?")
     params = (day,)
     if pid is not None:
         query += " AND provider_id = ?"
         params += (pid,)
     try:
-        return _ledger_sum(conn.execute(query, params).fetchone()[0])
+        return sum((_decimal_usd(v) for v, in conn.execute(query, params)), Decimal(0))
     except sqlite3.OperationalError as e:
         if 'no such table: usage_daily_rollups' not in str(e):
             raise
-        return 0.0
+        return Decimal(0)
 
 
 def relay_ledger(db, sid, st, now, midnight, next_midnight):
@@ -663,23 +676,27 @@ def relay_ledger(db, sid, st, now, midnight, next_midnight):
                 direct = list(e)                      # 久未匹配：暂按直连，只等会话日志入账
                 direct[U_DIRECT] = 1
                 unl[mid] = direct
-        cost, unpriced = conn.execute(
-            'SELECT TOTAL(CAST(total_cost_usd AS REAL)), '          # CC Switch 以 TEXT 存 Decimal
-            'COALESCE(SUM(COALESCE(CAST(total_cost_usd AS REAL), 0) = 0 AND input_tokens + output_tokens > 0), 0) '
-            "FROM proxy_request_logs WHERE session_id = ? AND app_type = 'claude'", (sid,)).fetchone()
-        cost = _ledger_sum(cost)
-        tail = tail_today = 0.0
+        cost, unpriced = Decimal(0), 0
+        for value, used in conn.execute(
+                "SELECT total_cost_usd, input_tokens + output_tokens > 0 FROM proxy_request_logs "
+                "WHERE session_id = ? AND app_type = 'claude'", (sid,)):
+            amount = _decimal_usd(value)
+            cost += amount
+            if not amount and used:
+                unpriced += 1
+        tail_today = Decimal(0)
         cache = {}
         for e in unl.values():
             p = find_pricing(conn, e[U_MODEL], cache)
             if p is None:
                 unpriced += 1 if e[U_IN] + e[U_OUT] > 0 else 0
                 continue
-            c = msg_cost(p, e)
-            tail += c
-            tail_today += c if midnight <= e[U_TS] < next_midnight else 0
+            c = _decimal_usd(msg_cost(p, e))
+            cost += c
+            if midnight <= e[U_TS] < next_midnight:
+                tail_today += c
         # 今日费用分三个口径（见文档 4）：
-        #   global = 全部 Claude 明细 + 本会话尾部（无日限额时显示）
+        #   global = 全部 Claude 明细 + 当日汇总 + 本会话尾部（无日限额时显示）
         #   cur    = 当前供应商可归属（proxy 明细 + 当日 rollup；日限额的分子）
         #   unattr = global - cur（其它供应商、'_session' 会话日志、尚未入账的尾部；
         #            由调用方按差值得到，不单独回传）
@@ -690,14 +707,15 @@ def relay_ledger(db, sid, st, now, midnight, next_midnight):
         except (sqlite3.OperationalError, ValueError):   # 无法可靠归属时隐藏限额
             pid, lim, cur = None, None, None
         today_all = conn.execute(
-            "SELECT TOTAL(CAST(total_cost_usd AS REAL)) FROM proxy_request_logs "
+            "SELECT total_cost_usd FROM proxy_request_logs "
             "WHERE created_at >= ? AND created_at < ? AND app_type = 'claude'",
-            (int(midnight), int(next_midnight))).fetchone()[0]
+            (int(midnight), int(next_midnight)))
+        today = sum((_decimal_usd(v) for v, in today_all), tail_today)
         try:
-            today_global = _ledger_sum(_ledger_sum(today_all) + daily_rollup(conn, day) + tail_today)
+            today_global = _ledger_sum(today + daily_rollup(conn, day))
         except sqlite3.OperationalError:
             today_global = None
-        total = _ledger_sum(cost + tail)
+        total = _ledger_sum(cost)
         result = {
             'cost': total,
             'unpriced': int(unpriced),
@@ -878,7 +896,8 @@ def main():
         return
     if sys.argv[1] == '--provider-state':
         return provider_probe(sys.argv[2])
-    path, sid = sys.argv[1], sys.argv[2]
+    # 文件路径保留系统编码。sid 来自 jq 的 UTF-8，在控制字符校验、断点命名和查账前统一解码。
+    path, sid = sys.argv[1], argv_text(sys.argv[2])
     if not os.path.isabs(path):
         # doctor 与缓存清理可能从别的目录运行。保留路径内的符号链接及 .. 语义。
         path = os.path.join(os.getcwd(), path)
@@ -1058,7 +1077,7 @@ def main():
     d['msgs'] = str(sum(fs.get('msgs', 0) for fs in st['files'].values()))   # 消息数（见 1 的计数）
     lines = [f"TOK={kv.get('fmt', '0')}"]
     if hashed:
-        lines.append(f'sid={argv_text(sid)}')  # 摘要只用于定位，读数仍按完整 ID 核对归属。
+        lines.append(f'sid={sid}')  # 摘要只用于定位，读数仍按完整 ID 核对归属。
     lines += [f'{f}={d[f]}' for f in FIELDS if d[f] != '-']
     # 缓存每行一个字段。多行路径只从会话状态的 JSON 键读取。
     cache_path = '' if '\n' in path or '\r' in path else path

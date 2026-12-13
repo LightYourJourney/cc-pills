@@ -163,6 +163,15 @@ test('kfmt never emits a four-digit mantissa and negative inputs are ignored', a
   expect(text).toContain('审查这个模块的并发写')
 })
 
+test('oversized counts are hidden and Unicode separators stay on one line', async ($, on) => {
+  const render = harness($, on)
+  const text = await render({ tokenCount: 999_950_000_000, description: 'one\u2028two\u2029three' })
+  expect(text).toContain('one two three')
+  expect(text).not.toContain('tok')
+  expect(text).not.toContain('ctx')
+  expect(await render({ tokenCount: 999_949_999_999 })).toContain('tok 999.9B')
+})
+
 test('zero tokenCount hides context even with windowSize, strips controls and handles bad effort', async ($, on) => {
   const text = await harness($, on)({
     tokenCount: 0,

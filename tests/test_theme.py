@@ -313,11 +313,20 @@ class OtherStylesGrayScan(unittest.TestCase):
                                            f'基础胶囊 ΔE {de:.1f} < {MIN_PILL_DE}')
         self.assertFalse(bad, f'{len(bad)} 处不达标：\n' + '\n'.join(bad[:10]))
 
+    def test_pastel_labels_are_less_colourful_than_warnings(self):
+        for name in THEMES:
+            kv = self.kv(name, 'pastel', rgb(theme.THEMES[name]['bg']), [255] * 3)
+            cap = theme.LABEL_CHROMA * min(theme.chroma(kv[k]) for k in ('T_WARN', 'T_BAD'))
+            for key in ('L_CTX', 'L_QUOTA', 'L_Q7', 'L_USD'):
+                self.assertLessEqual(theme.chroma(kv[key]), cap, (name, key))
+            self.assertGreaterEqual(theme._style_worst(list(kv.items())), 0)
+
     def test_surface_lift_upper_limit_reaches_min_de(self):
         """提亮上限写小了（例如 20）时，onedark / nord 在中灰背景上只提亮 21% 就停：
         #505050 上表面色与背景的 ΔE 只有 9.6，#585858 上只有 7.6——胶囊融进背景。
         这里锁住「提亮循环要跑到 ΔE 达标」这个可观察结果。"""
-        cases = (('onedark', 0x50, [200, 200, 200]), ('onedark', 0x58, [255, 255, 255]),
+        cases = (('onedark', 0x40, [92] * 3),
+                 ('onedark', 0x50, [200, 200, 200]), ('onedark', 0x58, [255, 255, 255]),
                  ('onedark', 0x58, [200, 200, 200]), ('nord', 0x58, [200, 200, 200]))
         for name, g, fg in cases:
             bg = [g, g, g]

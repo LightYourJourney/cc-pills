@@ -401,10 +401,10 @@ def style_palette(bg, neu, t, name, style, pc, pill, dark=None):
     ref = (min if light or dark else max)(
         list(pills.values()) + [pill if not light else pills['model']], key=lum)
     ink = INK if light else neu
-    tone = (lambda c, p: mix(c, INK, 100 - p)) if light else (lambda c, p: mix(c, neu, p))
+    accent = 65 if light else ACCENT_MIX
     out.append(('T_NEU', legible(ink, ref, PRI_CONTRAST)))
-    out.append(('T_DIR', legible(tone(rgb(t['dir']), 35 if light else ACCENT_MIX), ref, MIN_CONTRAST)))
-    out.append(('T_GIT', legible(tone(rgb(t['git']), 35 if light else ACCENT_MIX), ref, MIN_CONTRAST)))
+    out.append(('T_DIR', legible(mix(rgb(t['dir']), ink, accent), ref, MIN_CONTRAST)))
+    out.append(('T_GIT', legible(mix(rgb(t['git']), ink, accent), ref, MIN_CONTRAST)))
     out.append(('T_SEC', legible(mix(ink, ref, SEC_MIX), ref, MIN_CONTRAST)))
     if light:
         warn, bad = legible(rgb('#8a6d00'), ref, MIN_CONTRAST), legible(rgb('#c0262d'), ref, MIN_CONTRAST)
@@ -413,11 +413,11 @@ def style_palette(bg, neu, t, name, style, pc, pill, dark=None):
     cap = LABEL_CHROMA * min(chroma(warn), chroma(bad))
     for key, g in (('L_CTX', 'ctx'), ('L_QUOTA', 'q5'), ('L_Q7', 'q7'), ('L_USD', 'usd')):
         src = hue_src(style['groups'][g][0]) if style['label'] == 'pill' else rgb(t['q5' if g == 'q7' else g])
-        share = 35 if light else LABEL_MIX
-        lab_c = legible(tone(src, share), ref, MIN_CONTRAST)
+        share = 65 if light else LABEL_MIX
+        lab_c = legible(mix(src, ink, share), ref, MIN_CONTRAST)
         while chroma(lab_c) > cap and share > 10:
             share -= 5
-            lab_c = legible(tone(src, share), ref, MIN_CONTRAST)
+            lab_c = legible(mix(src, ink, share), ref, MIN_CONTRAST)
         out.append((key, lab_c))
     out.append(('T_WARN', warn))
     out.append(('T_BAD', bad))
@@ -459,6 +459,9 @@ def style_tokens(bg, neu, t, name, style, pc):
         other = INK if lum(neu) > lum(base) else WHITE   # 与默认提亮相反的一侧
         cands = [mix(neu, base, lf) for lf in range(0, 100, 3) if lf != lift]
         cands += [mix(other, base, d) for d in range(3, 100, 3)]
+        # 终端前景色接近背景时，沿前景色的方向可能始终拉不开距离。最后再试另一端。
+        endpoint = WHITE if other == INK else INK
+        cands += [mix(endpoint, base, d) for d in range(3, 100, 3)]
         for p in cands:
             if not visible(p):
                 continue          # 换放法也要保住表面色与背景的可辨距离

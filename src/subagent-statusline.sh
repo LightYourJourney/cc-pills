@@ -120,7 +120,12 @@ initprev=$prev                              # 锁内重读后与它比较：未�
 # ── 渲染各行 ────────────────────────────────────────────────────────────
 # 渲染 jq 的第一行先输出它取的时刻，写回用同一个时刻：两边各取一次 now 时，中间抢锁的
 # 等待会让状态里记下的速率与刚显示的对不上（实测显示 ↑2.1k/s、状态记 1788）。
-rendered=$(printf '%s\n' "$prev" "$input" | jq -sc '
+# 渲染和锁内合并共用口径，异常 token 读数不参与速率采样。
+JQ_FIELDS='
+  def clean: gsub("[\r\n\t\u2028\u2029]+"; " ") | gsub("\\p{Cc}"; "") | sub("^ +"; "") | sub(" +$"; "");
+  def tokens: if type == "number" and . >= 0 and . < 999950000000 then . else null end;
+'
+rendered=$(printf '%s\n' "$prev" "$input" | jq -sc "$JQ_FIELDS"'
   # 显示宽度：与主栏 dw() 同一模型——1/2 字节 UTF-8 字符各占 1 列，3/4 字节占 2 列。
   # jq 的 length 数的是码点，中文与 emoji 只算 1，按它分预算会让中文描述超宽，
   # 面板于是把行尾（tok、ctx 剩余、时长）裁掉。
@@ -129,7 +134,6 @@ rendered=$(printf '%s\n' "$prev" "$input" | jq -sc '
               or . == 8673 or . == 8675;
   def cw: if narrow then 1 elif . > 2047 then 2 else 1 end;
   def dw: [explode[] | cw] | add // 0;
-  def clean: gsub("[\r\n\t]+"; " ") | gsub("\\p{Cc}"; "") | sub("^ +"; "") | sub(" +$"; "");
   def kfmt:
     if . >= 999450000 then "\(. / 100000000 | round / 10)B"
     elif . >= 99950000 then "\(. / 1000000 | round)M"
@@ -165,10 +169,10 @@ rendered=$(printf '%s\n' "$prev" "$input" | jq -sc '
     select(.id | type == "string")             # 契约里 id 是字符串；别的类型拿去索引 $prev 会出错
   | (.status | if type == "string" then clean else "" end) as $st
   | ($st == "" or $st == "running" or $st == "pending" or $st == "waiting") as $live
-  | (.tokenCount | if type == "number" and . >= 0 then . else null end) as $tc
+  | (.tokenCount | tokens) as $tc
 
   # ── ctx 剩余百分比（纯文本；token 为 0 视为尚无首次用量，隐藏；<20% 追加 ⚠）──
-  | (if ($tc != null) and ($tc > 0) and ((.contextWindowSize | type) == "number") and (.contextWindowSize > 0)
+  | (if ($tc != null) and ($tc > 0) and (.contextWindowSize | tokens | . > 0)
      then ((100 - ($tc * 100 / .contextWindowSize)) | floor
            | if . < 0 then 0 elif . > 100 then 100 else . end)
      else null end) as $pct
@@ -194,7 +198,7 @@ rendered=$(printf '%s\n' "$prev" "$input" | jq -sc '
   #    1–3 秒里（实测偏高 2–5 倍）──
   | ($prev[.id] // null) as $p
   | (if $live and ($tc != null) and ($tc > 0) and ($p | type == "object")
-        and (($p.t | type) == "number") and (($p.k | type) == "number") and $p.k > 0
+        and (($p.t | type) == "number") and ($p.k | tokens | . > 0)
      then ($now - $p.t) as $dt
        | if $dt < 0 or $tc < $p.k then null
          elif $tc > $p.k and $dt >= 1 then
@@ -315,7 +319,7 @@ if [ -n "$input" ] && [ "$state_ok" = 1 ] && [ ! -d "$STATE" ] && [ -d "$sdir" ]
       # 超 5 秒的残锁：持有者 PID 还活着就继续等，否则回收（无 owner 说明创建者没走到写 owner
       # 那步）。超过 60 秒的不再看 PID：合法持有者只持锁几十毫秒，那个 PID 多半已被无关的长寿
       # 进程复用——照旧等下去，所有会话的写回都会失败、每轮白等 1 秒，直到它退出。
-      owner=""; [ -f "$lock/owner" ] && { owner=$(< "$lock/owner"); } 2>/dev/null
+      owner=""; [ ! -L "$lock/owner" ] && [ -f "$lock/owner" ] && { owner=$(< "$lock/owner"); } 2>/dev/null
       pid=${owner%%.*}
       if [ $((nowsec - lt)) -lt 60 ]; then
         case "$pid" in ''|*[!0-9]*|0) ;; *) if kill -0 "$pid" 2>/dev/null; then sleep 0.05; continue; fi ;; esac
@@ -326,7 +330,7 @@ if [ -n "$input" ] && [ "$state_ok" = 1 ] && [ ! -d "$STATE" ] && [ -d "$sdir" ]
   done
 fi
 release_lock() {                                  # 只删自己的锁（token 不符时不动）
-  owner=""; [ -f "$lock/owner" ] && { owner=$(< "$lock/owner"); } 2>/dev/null
+  owner=""; [ ! -L "$lock/owner" ] && [ -f "$lock/owner" ] && { owner=$(< "$lock/owner"); } 2>/dev/null
   [ "$owner" = "$tok" ] && rm -rf "$lock" 2>/dev/null
 }
 if [ "$got" = 1 ]; then
@@ -336,8 +340,7 @@ if [ "$got" = 1 ]; then
   prev='{}'
   [ -f "$STATE" ] && [ ! -L "$STATE" ] && [ -O "$STATE" ] && { prev=$(< "$STATE"); } 2>/dev/null
   [ "$prev" = "$initprev" ] || is_obj "$prev" || prev='{}'
-  new=$(printf '%s\n' "$prev" "$input" | jq -sc --argjson n "$n" '
-    def clean: gsub("[\r\n\t]+"; " ") | gsub("\\p{Cc}"; "") | sub("^ +"; "") | sub(" +$"; "");
+  new=$(printf '%s\n' "$prev" "$input" | jq -sc --argjson n "$n" "$JQ_FIELDS"'
     .[0] as $prev | .[1] | now as $wall
     # 本轮 input 里出现的 id 不参与 600 秒剪枝：剪掉后会被当成新条目按 $n 重建，读数没变
     # 也把基线挪到了现在，下一次读数增加时会算出一个跨越整个剪枝窗口的假速率。
@@ -354,11 +357,11 @@ if [ "$got" = 1 ]; then
         ($base;
          # status 与渲染用同一个 clean 口径（不是字符串同样当空状态）：直接拿原值比对时
          # " running" 会被当成已结束，这一帧刚显示过速率、写回却把条目删掉。
-         $t.id as $i | ($t.status | if type == "string" then clean else "" end) as $s | $t.tokenCount as $c
+         $t.id as $i | ($t.status | if type == "string" then clean else "" end) as $s | ($t.tokenCount | tokens) as $c
          | if .[$i].t > $n then .  # 锁内重读到了更新的基线，旧采样的状态和读数都已过时
            elif (["running", "", "pending", "waiting"] | index($s)) == null then del(.[$i])
-           elif ($c | type) != "number" or $c < 0 then .[$i] //= {t: $n, k: null}
-           elif (.[$i].k | type) != "number" or (.[$i].k == 0 and $c > 0)
+           elif $c == null then .[$i] //= {t: $n, k: null}
+           elif (.[$i].k | tokens) == null or (.[$i].k == 0 and $c > 0)
              then .[$i] = {t: $n, k: $c, r: null}
            # 读数回落：距上次采样满 1 秒才当成压缩、重置基线并清空速率。不满 1 秒的多半是带旧
            # 读数的并发进程晚到（新帧已写回之后才渲染 / 拿锁，上面的 t > $n 拦不住），不动该

@@ -200,6 +200,22 @@ class SubagentState(unittest.TestCase):
         with open(st) as f:
             self.assertIn('a', json.load(f))
 
+    def test_symlinked_owner_cannot_keep_a_stale_lock_alive(self):
+        st = os.path.join(self.d, 's.json')
+        lock = st + '.lock'
+        os.mkdir(lock)
+        target = os.path.join(self.d, 'other')
+        with open(target, 'w') as f:
+            f.write(f'{os.getpid()}.123')
+        os.symlink(target, os.path.join(lock, 'owner'))
+        old = time.time() - 10
+        os.utime(lock, (old, old))
+        self.spawn(st, 'a').wait(timeout=60)
+        self.assertTrue(os.path.isfile(target))
+        self.assertFalse(os.path.exists(lock))
+        with open(st) as f:
+            self.assertIn('a', json.load(f))
+
     def test_live_stale_lock_is_not_stolen(self):
         """残锁里的 PID 还活着就不能抢：宁少一帧，也不与正在写的进程并发读改写。"""
         st = self.seeded()
@@ -391,6 +407,21 @@ class SubagentState(unittest.TestCase):
         with open(st) as f:
             d = json.load(f)
         self.assertEqual(sorted(d), ['a', 'recent'], '700 秒前的条目没有被剪掉（或 500 秒前的被误剪）')
+
+    def test_invalid_baseline_never_generates_a_rate(self):
+        tasks = [{'id': 'a', 'tokenCount': 500, 'description': 'one\u2028two\u2029three'}]
+        for k in (-100000, 10**12):
+            rows, state = self.pinned({'a': {'t': self.NOW - 2, 'k': k}}, tasks)
+            self.assertEqual(state['a'], {'t': self.NOW, 'k': 500, 'r': None})
+            self.assertIn('one two three', rows['a'])
+            self.assertNotIn('↑', self.pinned(state, tasks)[0]['a'])
+
+    def test_oversized_reading_does_not_move_the_baseline(self):
+        old = {'a': {'k': 100, 't': self.NOW - 2}}
+        rows, state = self.pinned(old, [{'id': 'a', 'tokenCount': 999_950_000_000,
+                                         'contextWindowSize': 1000, 'description': 'ok'}])
+        self.assertEqual(rows['a'], 'ok')
+        self.assertEqual(state, old)
 
     def test_baseline_moves_only_when_the_reading_changes(self):
         """速率基线是 tokenCount 上次「变化」的 (t, k)：读数没变就不动，哪怕已经过了好几秒。
