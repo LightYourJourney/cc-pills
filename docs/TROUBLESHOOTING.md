@@ -1,0 +1,88 @@
+# Troubleshooting
+
+[Installation](../README.md#install) · [Configuration and cache](CONFIGURATION.md) · [Troubleshooting](TROUBLESHOOTING.md)
+
+Run these commands from the project root. If the installation check exits nonzero, check both the path and the invocation.
+A script name in a comment, printed string or argument to another program cannot confirm execution.
+Try the standard invocation in the README if a wrapper is inconclusive.
+
+```bash
+bash install.sh --check
+bash tools/doctor.sh                                      # alias: bash install.sh --doctor
+bash tools/doctor.sh --transcript ~/.claude/projects/<project>/<session>.jsonl
+bash tools/doctor.sh --dir <project dir>                  # git checks for that directory instead of $PWD
+```
+
+## Diagnostic options and privacy
+
+| Command | When to use it |
+|---|---|
+| `bash install.sh --check` | Compare installed files and check whether the command invokes the expected script |
+| `bash tools/doctor.sh` | Check dependencies, installation, cache and data sources. The doctor compares each script separately and runs identical code from the checkout |
+| `bash tools/doctor.sh --runtime` | Allow locally modified scripts that support `--facts` to run. Only use this if you trust them. Modified scripts can have side effects |
+| `bash tools/doctor.sh --verbose` | Include filtered commands. The installer also supports this flag. It grants no execution permission |
+
+Full commands are hidden by default. Verbose output filters common tokens, passwords, authorization headers and URL parameters.
+Review it before sharing. Cookie flags, nested arrays and paths may still contain sensitive data. See the [filter rules](DECISIONS.md#运行诊断doctor) in Chinese.
+
+Default diagnostics work offline and leave config, cache and database content unchanged. Render checks use temporary storage.
+SQLite may create `-wal` and `-shm` sidecars during a read-only open. If Apple's system Python cannot open a WAL ledger without its sidecars, start CC Switch or put another Python 3.9+ first in PATH, then run the diagnostic again.
+
+The first line identifies the version and source used for diagnosis.
+Include it in bug reports. Then one line per check — `[PASS] group/item  detail` — with PASS / WARN / FAIL / SKIP / UNKNOWN
+(UNKNOWN = undecidable without runtime stdin, SKIP = not applicable), a summary line, and a
+`修：` (fix) line whenever something needs doing. Exit code 0 = no FAIL, 1 = some FAIL or the
+diagnostic modules cannot load, 2 = bad arguments.
+
+| Symptom | Look at |
+|---|---|
+| Empty line | `环境/jq`, `环境/bash`, `数据/stdin` (renders two fixtures in a temp dir; outputs must differ, must not echo stdin, and must include ctxin plus at least one of model / ctx% / cost / directory) |
+| Text but no pill colours | `缓存/色板`, `缓存/退避`, `环境/终端` |
+| No `$/h`, `hit`, `io`, `msgs`, `out` | `缓存/token` (older than `TOK_STALE` drops derived items) |
+| No branch / directory | `环境/git`, `缓存/git` |
+| Service status missing | `缓存/状态页` (older than `STATUS_STALE` hides it) |
+| Relay shows `$x*` | `数据/CCSwitch库` (opened read-only; never modified) |
+| Config change has no effect | `安装/配置文件` (unknown keys and bad values are ignored silently) |
+| Panel has no custom lines | `安装/subagentStatusLine` |
+
+The render path never calls the diagnostic, so refreshes do not get slower.
+
+### Scenario → result
+
+| Scenario | Expected | Check |
+|---|---|---|
+| Complete install, valid config | no FAIL | all |
+| Scripts not installed | FAIL | `安装/副本-statusline-command.sh` |
+| `statusLine` missing / dangling / pointing at `.bak` | FAIL | `安装/statusLine` |
+| `settings.json` missing / unreadable / not a regular file / invalid JSON | FAIL | `安装/settings.json` |
+| `jq` missing | FAIL | `环境/jq` |
+| `python3` < 3.9 or missing | FAIL | `环境/python3` |
+| `bash` < 4.2 with no ≥4.2 fallback | FAIL | `环境/bash` |
+| `bash` < 4.2 but a ≥4.2 build exists (re-exec guard) | WARN | `环境/bash` |
+| Installed copy drifts from the repo | WARN | `安装/副本-*` |
+| Unknown key / bad value / misspelled `step` | WARN | `安装/配置文件` |
+| Cache directory not 0700 | WARN | `缓存/权限` |
+| Cache root is a symlink (renderer never follows it) | FAIL | `缓存/根` |
+| Panel state not 0600 / not a regular file / not yours | WARN | `缓存/面板状态` |
+| Palette cache missing / header mismatch / invalid `P_CTX` | WARN | `缓存/色板` |
+| Palette failure marker present (the check reports whether backoff is active or the next refresh can retry) | WARN | `缓存/退避` |
+| Status page cache older than 10 min / corrupt / missing or unknown indicator / not a regular file | WARN | `缓存/状态页` |
+| Token cache older than 15 min (by `.ts` or file mtime) while the main, subagent, or workflow transcript is active, or activity is unknown | WARN | `缓存/token` |
+| Token cache in another format version (left by an older install, or truncated) | WARN | `缓存/token` |
+| Token cache is a symlink (ignored) | WARN | `缓存/token` |
+| Refresh lock occupied by a plain file / symlink (cleared and retried on the next pass; self-heals) | WARN | `缓存/锁` |
+| Refresh lock is a non-empty dir containing unexpected files beyond `owner` (never self-heals, refresh exits forever) | FAIL | `缓存/锁` |
+| Panel lock path occupied by a plain file / symlink (the panel clears and retries each pass; self-heals) | WARN | `缓存/面板锁` |
+| Panel's last write failed (reason code and age; past 1 day it is treated as possibly stopped) | WARN | `缓存/面板锁` |
+| Panel's write-failure marker is not a regular file (directory or symlink, reason unreadable) | WARN | `缓存/面板锁` |
+| Cache directory not writable | FAIL | `缓存/后台刷新` |
+| Explicit `CLAUDE_SL_TMP` missing (renderer never creates it) | FAIL | `缓存/根` |
+| Relay mode but no CC Switch database | WARN | `数据/CCSwitch库` |
+| CC Switch provider not unique / invalid daily limit / current provider has no attributable ID | WARN | `数据/CCSwitch库` |
+| Daily limit not set (single current provider) | SKIP | `数据/CCSwitch库` |
+| Subscription mode (database not opened) | SKIP | `数据/CCSwitch库` |
+| Main script differs without `--runtime`, or lacks valid `--facts` | SKIP | `数据/stdin` |
+| An authorized copy answers `--facts` but renders badly (no output, passes stdin through, or always the same) | FAIL | `数据/stdin` |
+| Billing mode | UNKNOWN | `数据/计费模式` |
+
+Exit code: 0 = no FAIL, 1 = some FAIL or diagnostic modules cannot load, 2 = bad arguments.

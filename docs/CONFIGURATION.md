@@ -1,0 +1,76 @@
+# Configuration and cache
+
+[Installation](../README.md#install) · [Configuration and cache](CONFIGURATION.md) · [Troubleshooting](TROUBLESHOOTING.md)
+
+`${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf` — one `key = value` per line, never sourced. Start from
+[config/claude-statusline.conf.example](../config/claude-statusline.conf.example).
+
+| Key | Meaning |
+|---|---|
+| `theme` | `auto` (read the iTerm profile) or `tokyonight` / `dracula` / `catppuccin` / `onedark` / `nord` |
+| `pill_style`, `pill_chroma` | pill style and tint chroma (`pill_chroma` 0–40, ≤ 20 recommended) |
+| `glyphs` | `nerd` or `ascii` |
+| `warn_at`, `bad_at`, `ctx_warn`, `ctx_bad`, `crit_at` | thresholds (percent used) |
+| `safe_margin` | columns reserved for Claude Code's own padding (default 4) |
+| `truncate_length` | trailing path segments kept for the directory (default 3) |
+| `status_page` | `on` checks status.claude.com during background refresh, about once a minute, ignoring `.curlrc`. `off` disables requests and the status indicator |
+| `step = drop/shrink <item>` | The first valid step replaces the default sequence. Further steps run in order. |
+
+Dropping a parent item also hides the values that depend on it. For example, `step = drop ctx`
+hides the context percentage, token count and compaction count together. The renderer keeps
+all items when the terminal width is unknown.
+
+Claude Code only re-runs the status line when something happens, so while idle the `cache`
+countdown and the `5h` / `7d` reset times freeze on the last frame. Its own `refreshInterval`
+setting (seconds, minimum 1) re-runs on a fixed cadence:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\"",
+    "refreshInterval": 30
+  }
+}
+```
+
+The status-page request and Python helpers run in the background refresh.
+
+Preview styles side by side inside iTerm:
+
+```bash
+bash tools/preview.sh                 # default four styles
+bash tools/preview.sh tint tokyo-glass
+```
+
+Preview runs against `src/` in an isolated cache directory; it never touches a live session's
+caches. Palette warm-up runs with status-page requests disabled, and the alert scenarios use built-in data.
+
+## Cache
+
+The main line and the subagent panel share one per-user private directory,
+`${TMPDIR:-/tmp}/claude-sl-<uid>` (directory 0700, files 0600): palette, git, token, status
+page, refresh lock, and the panel's rate state. Every read checks that the file belongs to
+you, is a regular file, and is **not a symlink** — symlinks are never followed. Every write
+is `mktemp` (O_EXCL) + atomic `mv`; the Python side uses `mkstemp` + `os.replace`.
+
+| Variable | Effect | Lifecycle |
+|---|---|---|
+| `CLAUDE_SL_TMP=<dir>` | Moves the whole root (preview / tests). The directory must already exist and be yours; the renderer never creates it | Caller's; **never** auto-pruned |
+| `CLAUDE_SUBAGENT_SL_STATE=<file>` | Overrides only the panel state file; wins over `CLAUDE_SL_TMP` | Caller's |
+
+**Automatic pruning**: in the default root, token caches, skip markers, git caches, and
+stray temp files untouched for 30 days are removed once a day by the background refresh.
+Session state (`claude-statusline-*.json`, the resume checkpoint that avoids a full
+re-scan) has one extra guard: it is deleted only when every transcript it records is gone.
+Empty or `owner`-only refresh-lock directories left behind by ended sessions are removed
+after 30 days too (removing stale `owner` and `rmdir`-ing in the same pass). The scan uses
+`find -maxdepth 1` (and `-mindepth 2 -maxdepth 2` only for `claude-sl-lock-*/owner`): no
+arbitrary recursion, no symlink following, and it never touches the palette, status page, or
+panel state. The 30-day threshold is a constant — there is no config knob.
+
+**Migration**: the legacy `/tmp` token / skip-marker / session-state files for a live session
+move into the private root on the first refresh; the legacy panel state is *not* migrated
+(only rate baselines — losing it costs one frame). **Rollback**: delete the whole cache
+directory to cold-start; it is recreated on the next refresh. An explicit `CLAUDE_SL_TMP`
+is not recreated for you (the diagnostic reports FAIL).
