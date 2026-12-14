@@ -587,6 +587,78 @@ class LocalAccounting(fixtures.Base):
             module['manage'](root, Path(self.d), 'nope')
         self.assertIn('expire', str(error.exception))
 
+    def test_malformed_price_history_reports_error_instead_of_silence(self):
+        root = Path(self.d, 'usage')
+        root.mkdir(mode=0o700, exist_ok=True)
+        cases = [
+            {'version': 1, 'zone': 'UTC', 'active': ['x'], 'events': {}},
+            {'version': 1, 'zone': 'UTC', 'active': {}, 'events': []},
+            {'version': 1, 'zone': 'UTC', 'active': {}, 'events': {}, 'catalog': {'2026-01-01': []}},
+            {'version': 1, 'zone': 'UTC', 'active': {}, 'events': {'x': {'1': ['bad']}}},
+            {'version': 1, 'zone': 'UTC', 'active': {}, 'events': {'x': {'1': ['1'] * 5}}},
+            {'version': 1, 'zone': None, 'active': {}, 'events': {}},
+        ]
+        for bad in cases:
+            with self.subTest(bad=bad):
+                (root / 'prices.json').write_text(json.dumps(bad))
+                result = self.local()
+                self.assertEqual(result.get('rstate'), 'error')
+        (root / 'prices.json').write_text(json.dumps(
+            {'version': 1, 'zone': 'Bad/Zone', 'active': {}, 'events': {}}))
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        module['manage'](root, Path(self.d), 'clear-prices')
+        self.assertFalse((root / 'prices.json').exists())
+
+    def test_nested_corrupt_daily_and_symlink_daily_are_discarded(self):
+        root = Path(self.d, 'usage')
+        self.assertEqual(self.local()['rtoday'], '4.0000')
+        data = json.loads((root / 'today.json').read_text())
+        key = next(iter(data['rows']))
+        for bad in (
+            {**data, 'rows': {key: []}},
+            {**data, 'deleted': [['x']]},
+            {**data, 'rows': {key: data['rows'][key][:2] + ['notbool']}},
+        ):
+            with self.subTest(bad=bad):
+                (root / 'today.json').write_text(json.dumps(bad))
+                result = self.local()
+                self.assertNotIn('rstate', result)
+                self.assertEqual(result['rtoday'], '4.0000')
+        target = Path(self.d, 'target.json')
+        target.write_text(json.dumps(data))
+        (root / 'today.json').unlink()
+        os.symlink(target, root / 'today.json')
+        result = self.local()
+        self.assertNotIn('rstate', result)
+        self.assertEqual(result['rtoday'], '4.0000')
+        self.assertTrue(target.exists())
+        self.assertFalse((root / 'today.json').is_symlink())
+
+    def test_unreadable_project_directory_is_skipped(self):
+        if os.geteuid() == 0:
+            self.skipTest('root 读得了 0 权限目录')
+        blocked = Path(self.d, 'cfg/projects/blocked')
+        blocked.mkdir(parents=True)
+        (blocked / 'other.jsonl').write_text(self.row('b') + '\n')
+        os.chmod(blocked, 0)
+        try:
+            result = self.local()
+            self.assertEqual(result['rtoday'], '4.0000')
+            self.assertNotIn('rstate', result)
+        finally:
+            os.chmod(blocked, 0o700)
+
+    def test_bounds_handles_midnight_dst_fold(self):
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        zone = 'Atlantic/Azores'
+        tz = ZoneInfo(zone)
+        now = int(datetime(2026, 10, 25, 0, 30, tzinfo=tz, fold=1).timestamp())
+        start = int(datetime(2026, 10, 25, 0, 0, tzinfo=tz).timestamp())
+        end = int(datetime(2026, 10, 26, 0, 0, tzinfo=tz).timestamp())
+        self.assertEqual(module['bounds'](now, zone), (start, end))
+
     def test_unreadable_or_vanished_logs_are_skipped(self):
         other = self.write('cfg/projects/b/locked.jsonl', [self.row('b')])
         if os.geteuid() != 0:

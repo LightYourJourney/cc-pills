@@ -295,6 +295,15 @@ class Counting(Base):
         finally:
             os.chmod(locked, 0o600)
 
+    def test_symlinked_subagent_log_is_not_counted(self):
+        """子任务日志只认本人的普通文件：指向外部 JSONL 的符号链接不计入会话合计。"""
+        tp = self.write('s.jsonl', [line('m1', 10, 5, 'end_turn')])
+        outside = self.write('outside.jsonl', [line('x1', 100, 100, 'end_turn')])
+        os.makedirs(os.path.join(self.d, 's/subagents'), exist_ok=True)
+        os.symlink(outside, os.path.join(self.d, 's/subagents/agent-link.jsonl'))
+        o = self.fields(self.run_tok(tp, 'sym').stdout)
+        self.assertEqual([o[IDX['in']], o[IDX['out']]], ['10', '5'])
+
     def test_output_is_versioned_key_value_lines(self):
         """首行是调用方传入的格式版本（版本号只在 bash 一处维护），其后每行「键=值」；
         拿不到的指标整行不写，不用占位符。"""

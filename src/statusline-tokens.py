@@ -250,9 +250,17 @@ def transcript_files(path):
     base = glob.escape(base)                   # 路径里的 [ ] * ? 不能当通配符（如 CLAUDE_CONFIG_DIR=~/claude[1]）
     subs = glob.glob(os.path.join(base, 'subagents', '*.jsonl'))
     subs += glob.glob(os.path.join(base, 'subagents', 'workflows', '*', '*.jsonl'))
-    # glob 也列出断链、名为 *.jsonl 的目录与无权读的文件：打开时一抛异常，整轮没有输出、
-    # 游标也不落盘，之后每轮如此，该会话永久不出数（同约束 6 那条「每轮再死一次」）
-    subs = [p for p in subs if os.path.isfile(p) and os.access(p, os.R_OK)]
+    # glob 也列出断链、名为 *.jsonl 的目录、符号链接与无权读的文件：打开时一抛异常，整轮没有输出、
+    # 游标也不落盘，之后每轮如此，该会话永久不出数（同约束 6 那条「每轮再死一次」）。
+    # 与日统计同口径：只收本人拥有的普通文件，不跟随符号链接。
+    def usable(p):
+        try:
+            info = os.lstat(p)
+        except OSError:
+            return False
+        return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and os.access(p, os.R_OK))
+    subs = [p for p in subs if usable(p)]
     return [path] + sorted(subs)
 
 
@@ -626,22 +634,32 @@ def project_logs(root, midnight):
         try:
             with os.scandir(path) as entries:
                 yield from entries
-        except FileNotFoundError:
+        except OSError:
             return
+
+    def is_dir(entry):
+        try:
+            return entry.is_dir(follow_symlinks=False)
+        except OSError:
+            return False
 
     def logs(path):
         for entry in children(path):
-            if entry.name.endswith('.jsonl') and entry.is_file(follow_symlinks=False):
+            try:
+                if not entry.name.endswith('.jsonl') or not entry.is_file(follow_symlinks=False):
+                    continue
                 info = entry.stat(follow_symlinks=False)
-                if info.st_uid == os.getuid() and info.st_mtime >= midnight:
-                    yield entry.path, info
+            except OSError:
+                continue
+            if info.st_uid == os.getuid() and info.st_mtime >= midnight:
+                yield entry.path, info
 
     for project in children(root):
-        if not project.is_dir(follow_symlinks=False):
+        if not is_dir(project):
             continue
         yield from logs(project.path)
         for session in children(project.path):
-            if not session.is_dir(follow_symlinks=False):
+            if not is_dir(session):
                 continue
             sub = os.path.join(session.path, 'subagents')
             if os.path.islink(sub):
@@ -650,7 +668,7 @@ def project_logs(root, midnight):
             workflows = os.path.join(sub, 'workflows')
             if not os.path.islink(workflows):
                 for group in children(workflows):
-                    if group.is_dir(follow_symlinks=False):
+                    if is_dir(group):
                         yield from logs(group.path)
 
 
@@ -1541,7 +1559,8 @@ def main():
     if local and caught_up:
         try:
             relay, (midnight, next_midnight) = local_accounting(st, now, kv, deadline)
-        except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError, ImportError):
+        except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError,
+                ImportError, AttributeError):
             relay = None
     elif db and caught_up:
         try:

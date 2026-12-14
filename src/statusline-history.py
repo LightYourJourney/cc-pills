@@ -46,11 +46,27 @@ def read(path):
         return None
 
 
+def daily_record_ok(key, item, day):
+    if not (isinstance(key, str) and re.fullmatch('[0-9a-f]{64}', key)
+            and isinstance(item, list) and len(item) == 3):
+        return False
+    source, row, conflict = item
+    return (isinstance(source, str) and re.fullmatch('[0-9a-f]{64}', source)
+            and type(conflict) is bool and isinstance(row, list) and len(row) == 8
+            and isinstance(row[0], str)
+            and all(type(v) is int and 0 <= v < 10**18 for v in row[1:])
+            and day[0] <= row[6] < day[1] and row[7] in (0, 1))
+
+
 def daily_ok(data):
+    day = data.get('day')
+    deleted = data.get('deleted', [])
     return (isinstance(data.get('zone'), str)
-            and isinstance(data.get('day'), list) and len(data['day']) == 2
-            and all(type(v) is int for v in data['day'])
-            and isinstance(data.get('rows'), dict))
+            and isinstance(day, list) and len(day) == 2
+            and all(type(v) is int for v in day)
+            and isinstance(data.get('rows'), dict)
+            and isinstance(deleted, list) and all(isinstance(v, str) for v in deleted)
+            and all(daily_record_ok(k, v, day) for k, v in data['rows'].items()))
 
 
 def write(path, data):
@@ -84,7 +100,8 @@ def bounds(now, name):
         zone = datetime.strptime(name, '%z').tzinfo
     else:
         zone = ZoneInfo(name)
-    start = datetime.fromtimestamp(now, zone).replace(hour=0, minute=0, second=0, microsecond=0)
+    # fold=0：午夜 DST 回拨当天的 00:30 本身属于第二段 00:00–01:00（fold=1），不能据此挪后一天起点
+    start = datetime.fromtimestamp(now, zone).replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
     return int(start.timestamp()), int((start + timedelta(days=1)).timestamp())
 
 
@@ -96,7 +113,9 @@ def parse_date(text):
 
 
 def rate_values(values):
-    if len(values) != 5 or not all(re.fullmatch(r'[0-9]{1,6}(?:\.[0-9]{1,12})?', v) for v in values):
+    if (not isinstance(values, (list, tuple)) or len(values) != 5
+            or not all(isinstance(v, str) and re.fullmatch(r'[0-9]{1,6}(?:\.[0-9]{1,12})?', v)
+                       for v in values)):
         raise ValueError('invalid rate')
     return tuple(map(Decimal, values))
 
@@ -108,9 +127,15 @@ class History:
         self.root = root
         path = root / 'prices.json'
         state = read(path) or dict(version=1, events={}, active={}, zone=system_zone(now))
+        if not isinstance(state.get('events'), dict) or not isinstance(state.get('active'), dict):
+            raise ValueError('invalid price history')
+        if not isinstance(state.get('catalog', {}), dict):
+            raise ValueError('invalid price catalog')
         old = json.dumps(state)
         if zone:
             state['zone'] = zone
+        if not isinstance(state.get('zone'), str):
+            raise ValueError('invalid budget zone')
         self.day = bounds(now, state['zone'])
         events = state['events']
         active = {k: list(map(str, v)) for k, v in overrides.items()}
@@ -127,18 +152,30 @@ class History:
         # Keep each built-in schedule with its verification date, including the long tier.
         catalog = state.setdefault('catalog', {})
         catalog['2026-12-14'] = {k: list(map(str, v)) for k, v in standard.items()}
-        self.catalog = sorted((parse_date(d + 'T00:00:00+08:00'),
-                               {k: rate_values(v) for k, v in table.items()})
-                              for d, table in catalog.items())
-        self.events = {model: sorted((int(ts), rate_values(v) if v is not None else None)
-                                    for ts, (v, source) in entries.items())
-                       for model, entries in events.items()}
+        parsed_catalog = []
+        for day, table in catalog.items():
+            if not isinstance(day, str) or not isinstance(table, dict):
+                raise ValueError('invalid price catalog')
+            parsed_catalog.append((parse_date(day + 'T00:00:00+08:00'),
+                                   {k: rate_values(v) for k, v in table.items()}))
+        self.catalog = sorted(parsed_catalog)
+        parsed_events = {}
+        for model, entries in events.items():
+            if not isinstance(model, str) or not isinstance(entries, dict):
+                raise ValueError('invalid price events')
+            records = []
+            for stamp, item in entries.items():
+                if not isinstance(item, list) or len(item) != 2 or not isinstance(item[1], str):
+                    raise ValueError('invalid price event')
+                records.append((int(stamp), None if item[0] is None else rate_values(item[0])))
+            parsed_events[model] = sorted(records)
+        self.events = parsed_events
         if old != json.dumps(state):
             write(path, state)
         self.daily = root / 'today.json'
         try:
             prior = read(self.daily)
-        except ValueError:
+        except (ValueError, OSError):
             prior = None
         if prior is not None and not daily_ok(prior):
             prior = None
@@ -146,7 +183,10 @@ class History:
         self.zone = state['zone']
         self.sweep = not prior or prior['day'] != list(self.day)
         if prior is None or self.sweep:
-            self.daily.unlink(missing_ok=True)
+            try:
+                self.daily.unlink(missing_ok=True)
+            except OSError:
+                pass
             prior = None
         self.previous = prior
         if prior:
@@ -181,12 +221,9 @@ class History:
         if self.previous:
             removed = set()
             for key, item in self.previous['rows'].items():
-                source, row, conflict = item
-                if (not re.fullmatch('[0-9a-f]{64}', key) or not re.fullmatch('[0-9a-f]{64}', source)
-                        or type(conflict) is not bool or len(row) != 8 or not isinstance(row[0], str)
-                        or not all(type(v) is int and 0 <= v < 10**18 for v in row[1:])
-                        or not self.day[0] <= row[6] < self.day[1] or row[7] not in (0, 1)):
+                if not daily_record_ok(key, item, self.day):
                     raise ValueError('invalid daily record')
+                source, row, conflict = item
                 if key not in rows and item[0] not in sources:
                     rows[key] = item
                     removed.add(source)
@@ -228,10 +265,13 @@ def expire(root, cache, now):
     try:
         prior = read(path)
         stale = prior is not None and (not daily_ok(prior) or not prior['day'][0] <= now < prior['day'][1])
-    except ValueError:
+    except (ValueError, OSError):
         stale = True
     if stale:
-        path.unlink(missing_ok=True)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
         purge_checkpoints(cache, ())
 
 
@@ -248,8 +288,10 @@ def manage(root, cache, command):
             if command == 'clear-prices':
                 try:
                     zone = (read(root / name) or {}).get('zone')
-                except ValueError:
-                    pass
+                    if zone is not None:
+                        bounds(time.time(), zone)
+                except (ValueError, KeyError, TypeError, OSError, OverflowError):
+                    zone = None
             if zone:
                 write(root / name, dict(version=1, zone=zone, active={}, events={}))
             else:
