@@ -166,6 +166,7 @@ mods/agent-row/               替代 subagentStatusLine 的 AgentRow mod
 config/                       用户示例配置
 docs/                         DECISIONS.md（现行规则）与 HISTORY.md（审查沿革）
 tools/lib/install_files.py    安装暂存与回滚
+tools/manage.py               `--manage` 统一入口：主栏与插件的更新和回滚
 tools/release.py              发布前验证与标签推送
 tools/preview.sh              并排预览
 tools/doctor.sh               默认只读诊断（入口）

@@ -184,6 +184,7 @@ mods/agent-row/               AgentRow mod replacing subagentStatusLine
 config/                       example user configuration
 docs/                         DECISIONS.md (current rules) and HISTORY.md (audit trail)
 tools/lib/install_files.py    installation staging and rollback
+tools/manage.py               `--manage` entry point: independent main / plugin update and rollback
 tools/release.py              CI checks and tag publication
 tools/preview.sh              side-by-side style preview
 tools/doctor.sh               diagnostics (read-only by default)

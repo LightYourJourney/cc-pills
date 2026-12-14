@@ -59,7 +59,8 @@
   请求失败或响应异常时沿用上次成功读数，到原有的 10 分钟期限后隐藏。
 - **不抽共享缓存库**：主栏 / 面板 / `statusline-tokens.py` 的路径解析各约 8 行；抽文件要多一份
   分发契约、多一次 source，还得同时满足 bash 3.2 与 4.2，收益不抵成本。同源性由契约测试锁住
-  （`test_panel_state_lives_in_cache_root` 等）。
+  （`test_panel_state_lives_in_cache_root` 等）。`fnv64`（profile 路径摘要）在主栏与面板各一份，
+  同样有意重复（2026-12-15 审查记入本清单）。
 
 ## 缓存
 

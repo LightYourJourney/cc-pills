@@ -48,6 +48,19 @@ def verify(expected, enabled):
 
 
 def plugin(action):
+    left = []
+    if os.path.lexists(DEST / 'subagent-statusline.sh'):
+        left.append(f'删除 {DEST / "subagent-statusline.sh"}')
+    settings = DEST / 'settings.json'
+    if settings.exists():
+        try:
+            doc = json.loads(settings.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raise ValueError('无法读取 settings.json，确认旧 bash 面板是否已停用后再安装 AgentRow')
+        if isinstance(doc, dict) and doc.get('subagentStatusLine') is not None:
+            left.append('从 settings.json 删掉 subagentStatusLine')
+    if left:
+        raise ValueError('旧 bash 面板与 AgentRow 会同时画两行，先停用旧面板：' + '，'.join(left))
     release = cli('--version').split()[0]
     if release not in VERIFIED:
         raise ValueError(f'Claude Code {release} 未通过本地市场切换验证。{RECOVERY}')

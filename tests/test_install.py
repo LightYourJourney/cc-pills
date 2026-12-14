@@ -126,6 +126,52 @@ class Install(unittest.TestCase):
         self.assertIn('AgentRow', r.stderr)
         self.assertTrue((Path(self.dest) / 'statusline-history.py').exists())
 
+    def load_manage(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ccpills_manage', os.path.join(REPO, 'tools', 'manage.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.DEST = Path(self.dest)
+        return module
+
+    def test_manage_refuses_plugin_while_bash_panel_is_active(self):
+        """旧 bash 面板与 AgentRow 二选一：脚本或 subagentStatusLine 还在时不安装/更新插件。"""
+        manage = self.load_manage()
+        calls = []
+        manage.cli = lambda *args: calls.append(args) or ('2.1.346 (Claude Code)' if args[0] == '--version' else '[]')
+        for action in ('install', 'update', 'rollback'):
+            with self.subTest(action=action):
+                (Path(self.dest) / 'subagent-statusline.sh').write_text('#!/bin/sh\n')
+                with self.assertRaises(ValueError) as error:
+                    manage.plugin(action)
+                self.assertIn('旧 bash 面板', str(error.exception))
+                os.remove(os.path.join(self.dest, 'subagent-statusline.sh'))
+                Path(self.dest, 'settings.json').write_text(json.dumps(self.cmds(sub=True)))
+                with self.assertRaises(ValueError) as error:
+                    manage.plugin(action)
+                self.assertIn('subagentStatusLine', str(error.exception))
+                os.remove(os.path.join(self.dest, 'settings.json'))
+        self.assertEqual([c for c in calls if len(c) > 1 and c[:2] == ('plugin', 'install')], [])
+        self.assertEqual([c for c in calls if len(c) > 1 and c[:2] == ('plugin', 'update')], [])
+
+    def test_installer_lists_and_verified_cli_versions_agree(self):
+        """安装文件名单三处、插件管理版本白名单与 CI 作业两处必须同步，缺一处就会漏装或错配。"""
+        files = re.search(r'^FILES=\(([^)]*)\)', Path(REPO, 'install.sh').read_text(), re.M).group(1).split()
+        lib = Path(REPO, 'tools/lib/install_files.py').read_text()
+        core = re.findall(r"'([^']+)'", re.search(r'^CORE = \(([^)]*)\)', lib, re.M).group(1))
+        scripts = core + re.findall(r"'([^']+)'", re.search(r'^SCRIPTS = CORE \+ \(([^)]*)\)', lib, re.M).group(1))
+        doctor = Path(REPO, 'tools/doctor/install.sh').read_text()
+        loop = re.search(r'^for f in ([^;]+); do', doctor, re.M).group(1).split()
+        self.assertEqual(set(scripts), set(loop))
+        self.assertEqual(set(files) | {'subagent-statusline.sh'}, set(scripts))
+        self.assertEqual(set(core), set(files) - {'statusline-history.py'})
+        manage = Path(REPO, 'tools/manage.py').read_text()
+        verified = set(re.findall(r"'([^']+)'", re.search(r'^VERIFIED = \{([^}]*)\}', manage, re.M).group(1)))
+        workflow = Path(REPO, '.github/workflows/tests.yml').read_text()
+        clis = set(re.findall(r"'([^']+)'", re.search(r'claude: \[([^\]]*)\]', workflow).group(1)))
+        self.assertEqual(verified, set(re.findall(r"matrix\.claude == '([^']+)'", workflow)))
+        self.assertTrue(verified <= clis)
+
     def test_check_flags_dangling_subagent_key(self):
         self.run_sh('--with-subagent')
         s = self.cmds()
