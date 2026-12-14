@@ -568,6 +568,28 @@ class LocalAccounting(fixtures.Base):
         self.assertNotIn('rlimit', output)
         self.assertEqual(self.local()['rtoday'], '12.0000')
 
+    def test_parallel_profiles_of_same_day_update_a_single_consistent_snapshot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        paths = [self.tp] + [self.write(f'cfg/projects/b/{i}.jsonl', [self.row(str(i))]) for i in range(3)]
+        def read(index):
+            return self.run_tok(paths[index], f'r{index}', 'local=local', 'budget=10').stdout
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for out in pool.map(read, range(4)):
+                self.assertIn('rtoday=16.0000', out)
+        data = json.loads(Path(self.d, 'usage/today.json').read_text())
+        self.assertEqual(len(data['rows']), 4)
+
+    def test_refresh_without_transcript_removes_expired_daily_usage(self):
+        import subprocess
+        from _util import SCRIPT
+        with Sandbox() as sb:
+            path = Path(sb.tmp, 'usage/today.json')
+            path.parent.mkdir(mode=0o700)
+            path.write_text(json.dumps(dict(version=1, day=[1, 2], rows={})))
+            subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, '-', 'idle', 'sub'], env=sb.env,
+                           timeout=20, check=True)
+            self.assertFalse(path.exists())
+
     def test_no_sqlite_needed_for_local_pricing(self):
         argv = [fixtures.PATH, self.tp, 'test', 'local=local']
         with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, 'argv', argv), \

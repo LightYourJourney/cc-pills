@@ -775,7 +775,7 @@ def local_today(st, day, prices, deadline):
         seen_files.add(identity)
         state = daily_file(path, info, day, deadline, rotation)
         if state is None:
-            return None, True, Decimal(0)
+            return None, True, None
         collect(state)
     retained = {}
     for mid, copies in rows.items():
@@ -821,8 +821,9 @@ def local_ledger(st, now, day, prices, budget, deadline):
             fresh += amount
     try:
         today, partial, reliable = local_today(st, day, prices, deadline)
+        state = 'pending' if reliable is None else 'incomplete' if today is None else None
     except (OSError, ValueError, KeyError, TypeError, IndexError, ArithmeticError):
-        today, partial, reliable = None, True, Decimal(0)
+        today, partial, reliable, state = None, True, None, 'error'
     alert = None
     if partial:
         if budget and today is not None and today >= budget:
@@ -830,7 +831,7 @@ def local_ledger(st, now, day, prices, budget, deadline):
         budget = None
     return dict(cost=total, fresh=fresh, uncertain=uncertain, unpriced=unpriced,
                 today_global=today, today_cur=today if budget else None, limit=budget,
-                provider_id='local', unknown=bool(unpriced and not known), partial=partial, alert=alert)
+                provider_id='local', unknown=bool(unpriced and not known), partial=partial, alert=alert, state=state)
 
 
 def local_accounting(st, now, kv, deadline):
@@ -1408,6 +1409,8 @@ def valid_state(d):
         return False
     if not isinstance(d['origins'], dict) or not d['origins'].keys() <= pending_ids:
         return False
+    if any(not isinstance(v, str) or not re.fullmatch('[a-f0-9]{64}', v) for v in d['origins'].values()):
+        return False
     if not d['missing'].keys() <= pending_ids:
         return False
     if any(value > d[key] for key, value in zip(KEYS, pending_totals)):
@@ -1439,7 +1442,7 @@ def valid_state(d):
                 or (meta[1] is not None and (type(meta[1]) is not int or abs(meta[1]) >= TOK_MAX))):
             return False
     for mid, row in chain(unl.items(), d['matched'].items()):               # 按位置存 8 列，见 U_*
-        if not (mid in pending_ids and utf8_ok(mid) and isinstance(row, list) and len(row) == 8
+        if not (mid in pending_ids and mid in d['origins'] and utf8_ok(mid) and isinstance(row, list) and len(row) == 8
                 and isinstance(row[U_MODEL], str) and utf8_ok(row[U_MODEL])
                 and all(nn_int(row[i]) and row[i] < TOK_MAX for i in range(U_IN, U_CW1 + 1))
                 # 时间戳也要上界：10^20 过得了 num()，绑定 sqlite 的 created_at 时抛
@@ -1517,7 +1520,7 @@ def main():
     now = time.time()
     midnight, next_midnight = day_bounds(now)
     relay = None
-    if not local and kv.get('data') and (Path(kv['data']) / 'today.json').exists():
+    if (not local or not caught_up) and kv.get('data') and (Path(kv['data']) / 'today.json').exists():
         try:
             module = runpy.run_path(os.path.join(os.path.dirname(__file__), 'statusline-history.py'))
             with module['exclusive'](Path(kv['data'])):
@@ -1550,7 +1553,7 @@ def main():
         if relay['limit'] is not None and relay['today_cur'] is not None:
             # 供应商切换 = 新窗口：epoch 带上 provider_id，避免把两家的速率混在一起
             track(st, 'day', float(relay['today_cur']), now,
-                  epoch=f"{int(midnight)}:{relay['provider_id']}")
+                  epoch=f"{int(midnight)}:{local or relay['provider_id']}")
     elif cost is not None and not (relay_path or local):          # 中转站模式下不改喂 stdin 费用（口径不同）
         track(st, 'cost', cost, now, epoch='stdin')
     spv = kv.get('sp', '').split(',')
@@ -1605,8 +1608,8 @@ def main():
         d['rest'] = 'estimate' if local else ('mixed' if relay['estimate'] else 'ledger')
         d['rgest'] = 'estimate' if local or relay['estimated_today'] else 'ledger'
         if local:
-            if relay['today_global'] is None and not relay.get('unknown'):
-                d['rstate'] = 'pending'
+            if relay['state']:
+                d['rstate'] = relay['state']
             d['rend'] = str(int(next_midnight))
             if relay.get('alert'):
                 d['ralert'] = relay['alert']

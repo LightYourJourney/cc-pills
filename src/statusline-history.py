@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import time
 from zoneinfo import ZoneInfo
 
 
@@ -140,7 +141,7 @@ class History:
             self.changed_zone |= prior.get('changed_zone', False)
 
     def rates(self, model, base, stamp, long_context):
-        for key in (model, base):
+        for key in ((model, base) if model != base else (base,)):
             records = self.events.get(key)
             if not records:
                 continue
@@ -154,11 +155,13 @@ class History:
                 if records[0][1] is not None:
                     return records[0][1], True
         key = base + ':long' if long_context else base
-        choices = [(ts, table[key]) for ts, table in self.catalog if key in table]
-        for ts, values in reversed(choices):
-            if ts <= stamp:
-                return values, False
-        return (choices[0][1], True) if choices else (None, True)
+        earliest = None
+        for ts, table in reversed(self.catalog):
+            if key in table:
+                if ts <= stamp:
+                    return table[key], False
+                earliest = table[key]
+        return earliest, True
 
     def retain(self, rows, sources):
         """Keep deleted sources, replace corrected live files, deduplicate restored copies."""
@@ -216,7 +219,9 @@ def expire(root, cache, now):
 
 def manage(root, cache, command):
     with exclusive(root):
-        if command == 'prices':
+        if command == 'expire':
+            expire(root, cache, time.time())
+        elif command == 'prices':
             print(json.dumps(read(root / 'prices.json') or {}, ensure_ascii=False, indent=2))
         elif command in ('clear-prices', 'clear-day'):
             name = 'prices.json' if command == 'clear-prices' else 'today.json'

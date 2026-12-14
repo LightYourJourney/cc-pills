@@ -71,8 +71,20 @@ def local_pricing(count):
             out = subprocess.check_output(args, env=env, text=True, timeout=30)
             return dict(line.split('=', 1) for line in out.splitlines())
 
-        return measure(run, lambda r: r.get('rcost') == '15.0000' and r.get('rtoday') == '30.0000'
-                       and r.get('rlimit') == '100.0000' and r.get('runpriced') == '0', count)
+        def correct(r):
+            return (r.get('rcost') == '15.0000' and r.get('rtoday') == '30.0000'
+                    and r.get('rlimit') == '100.0000' and r.get('runpriced') == '0')
+
+        def cold():
+            with tempfile.TemporaryDirectory(dir=tmp) as isolated:
+                env['CLAUDE_SL_TMP'] = isolated
+                try:
+                    return run()
+                finally:
+                    env['CLAUDE_SL_TMP'] = tmp
+
+        return {'local_5000': measure(run, correct, count),
+                'local_5000_cold': measure(cold, correct, count)}
 
 
 def ledger(size, count):
@@ -165,7 +177,7 @@ def main():
                arch=platform.machine(), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
                bash=command('bash', '--version'), jq=command('jq', '--version'))
     results = {f'render_{cols}': render(cols, args.samples) for cols in (80, 220)}
-    results['local_5000'] = local_pricing(args.samples)
+    results.update(local_pricing(args.samples))
     results['reconcile_5000'] = backlog(args.samples)
     for size in args.rows:
         results.update(ledger(size, args.samples))

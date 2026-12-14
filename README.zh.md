@@ -64,7 +64,7 @@ bash install.sh --with-conf
 ```
 
 `install.sh` 把脚本复制到 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`（面板脚本在
-`--with-subagent` 或之前装过时），并检查 `settings.json` 中的命令。安装器不会改写 `settings.json`。请将下面的 `statusLine` 合入现有配置。
+`--with-subagent` 或之前装过时），并检查 `settings.json` 中的命令。默认保留 `settings.json`。请手动合入下面的 `statusLine`，或用 `bash install.sh --configure` 备份后补上缺失的键。遇到已有的其他命令会停止。
 
 ```json
 {
@@ -113,10 +113,24 @@ Claude Code ≥ 2.1.330（更早的版本没核实过有没有 `AgentRow`）。
 `--uninstall` 删除线上副本（与仓库当前版本不同时拒绝删除，加 `--force` 可删除这些副本）。
 脚本目录和新建配置所在的文件系统需支持硬链接。安装和卸载都拒绝把仓库的 `src/` 当作安装目录，符号链接和 `--force` 也不例外。
 
+### 更新与回滚
+
+拉取仓库后，在仓库根目录使用统一入口。主栏和插件可以单独管理。
+
+```bash
+bash install.sh --manage update main
+bash install.sh --manage rollback main
+```
+
+主栏回滚恢复上一次更换前的完整普通文件副本，保留配置。如发现本地改动会停止。首次安装没有旧快照。
+对于 Claude Code 2.1.346 的新插件安装，可选用 `bash install.sh --manage install plugin` 注册由本工具管理的用户级本地市场。此方式与上面的 GitHub 市场安装二选一。更新和回滚分别使用 `--manage update plugin` 和 `--manage rollback plugin`，完成后重启 Claude Code。外部管理的同名市场不会被接管。其他 CLI 版本继续由 Claude Code 管理插件。
+
+用 `both` 代替 `main` 或 `plugin` 可依次处理两者。一个失败时保留另一个成功的结果，命令返回非零。主栏默认安装和 `--check` 不操作插件。
+
 ## 配置
 
 在 `${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf` 中每行写一个设置。
-下面的示例使用内置主题、ASCII 图标并关闭后台状态页请求。
+从 1.5.0 起，新装和升级默认关闭状态页请求。需要服务告警时设置 `status_page = on`。下面的示例使用内置主题和 ASCII 图标。
 
 ```ini
 theme = nord
@@ -128,7 +142,7 @@ status_page = off
 
 ## 缓存
 
-默认使用当前用户的私有临时目录。详见[缓存路径、迁移和清理](docs/CONFIGURATION.zh.md#缓存)。
+可重建缓存放在私有临时目录。本地价格与当日用量另存于当前 Claude 配置目录的 `.cc-pills/`，见[查看和清除方法](docs/CONFIGURATION.zh.md#中转站计价)。详见[缓存路径、迁移和清理](docs/CONFIGURATION.zh.md#缓存)。
 
 ## 故障排查
 
@@ -144,6 +158,7 @@ status_page = off
 ```
 src/statusline-command.sh     主渲染器（bash）
 src/statusline-tokens.py      transcript 聚合、速率、额度节奏、中转站账本
+src/statusline-history.py     调价记录、预算时区和当日留存
 src/statusline-theme.py       色板生成与对比度验收
 src/subagent-statusline.sh    agent 面板里每个 subagent 的状态行（上游已弃用；保留到上游停用为止）
 mods/agent-row/               替代 subagentStatusLine 的 AgentRow mod
@@ -190,7 +205,7 @@ CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 P
 
 `hit` 是主会话及子任务的缓存读取 token 占全部输入 token 的比例。分母为零，或参与计算的消息缺少必要输入计数时，改用带「进程」标记的进程级命中率；两者都不可用时隐藏。显式上报的零正常参与计算。
 
-升级到 v14 断点格式后，每个会话首次刷新时会在后台从日志重建 token 统计。较大的会话可能需要几次刷新才能追平。
+升级到 v15 断点格式后，每个会话首次刷新时会在后台从日志重建 token 统计。较大的会话可能需要几次刷新才能追平。
 
 token 计数、费用、`$/h`、命中率和额度节奏都是**客户端估算**。订阅模式显示 Claude Code 提供的等价费用。中转站使用本地标价，实际账单可能受代理折扣或倍率影响。今日金额覆盖当前 Claude 配置目录下可读的当日会话，缺价或信息不完整时隐藏本地预算预测。
 

@@ -62,14 +62,14 @@
 #   - 手动回退到 ccswitch：CC Switch 账本 + 尚未入账的尾部（实时），由 statusline-tokens.py 计算。
 #     账本与尾部按会话身份一对一核对，候选归属不明时标 ?。尾部按 CC Switch 的价格表
 #     与计价规则自算。有未计价消息（模型不在价格表）时显示「$x+」下限。另显示今日
-#     中转站花费（无标签，紧跟在会话费用之后）；CC Switch 给当前供应商设了日限额
+#     中转站花费（标注「全库」，紧跟在会话费用之后）；CC Switch 给当前供应商设了日限额
 #     （providers.meta.limitDailyUsd，旧库回落 limit_daily_usd 列）时显示「$x/$限额」。
 #     限额的分子只算当前供应商可归属的今日费用（provider_id=它 的 proxy 行 + 当日
 #     rollup），不含 '_session' 的会话日志与未入账尾部；供应商无法唯一确定时整项隐藏。
 #   - 拿不到 CC Switch 数据（未装 / 读库失败）：回落「$x*」（Claude Code 标价估算）。
 #   - 网关花费限额（rate_limits.spend_limit）：显示「今日 / 本周 / 本月 $已用/$限额」
 #     （无美元时显示百分比），按节奏告警；存在时优先于 CC Switch 的日限额。
-#   标记一律用后缀 ASCII：≈ / ≥ 是歧义宽度字符，紧贴 $ 时字形挤在一起。
+#   本地估算使用 ~ 前缀，含有尾部估算的合计单独标记。
 #
 # ⚠️ 估算值声明
 # -------------
@@ -187,7 +187,7 @@ fi
 umask 077
 unset CDPATH   # 相对工作目录按调用位置解析，忽略交互 shell 的目录搜索路径
 
-VERSION=1.4.1           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
+VERSION=1.5.0           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
 # ── 可调参数 ────────────────────────────────────────────────────────────
 THEME=auto               # auto | tokyonight | dracula | catppuccin | onedark | nord
 GLYPHS=nerd              # nerd | ascii（终端字体没有 Nerd Font 时用 ascii）
@@ -693,6 +693,9 @@ if [ "${1:-}" = "--refresh" ]; then
     if [ "$COST_SOURCE" = ccswitch ]; then relayarg=$CCSWITCH_DB; else relayarg=$COST_KEY; fi
   fi
 
+  if [ -f "$DATA_ROOT/today.json" ] && { [ ! -f "$tp" ] || [ -z "$sid" ] || [ "$sid" = "-" ]; }; then
+    python3 -I "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" expire 2>/dev/null
+  fi
   if [ -n "$tp" ] && [ "$tp" != "-" ] && [ -n "$sid" ] && [ "$sid" != "-" ]; then
     # 输入都没变、且距上次不足 TOK_MIN_GAP 秒 → 跳过 python
     sig="${TOK_V}|$(transcript_sig "$tp")|${costraw}|${q5arg}|${q7arg}|${sparg}|${relayarg}|${WARN_AT},${BAD_AT}"
@@ -1470,6 +1473,10 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
     fi
   elif [ "$r_state" = pending ]; then
     item today usd SEC "计算中"
+  elif [ "$r_state" = incomplete ]; then
+    item today usd WARN "今日不全"
+  elif [ "$r_state" = error ]; then
+    item today usd WARN "计价异常"
   fi
 elif [ -n "$costraw" ]; then
   money "$costraw"

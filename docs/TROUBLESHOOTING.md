@@ -13,6 +13,9 @@ bash tools/doctor.sh --transcript ~/.claude/projects/<project>/<session>.jsonl
 bash tools/doctor.sh --dir <project dir>                  # git checks for that directory instead of $PWD
 ```
 
+
+Status requests default to off. Set `status_page = on` to see service alerts. If the bar shows `计算中` (catching up), `已过期` (expired) or `今日不全` (incomplete day), check readable transcripts and missing rates. For `计价异常` (pricing error), check the timezone, effective dates, and ownership and 0700 permissions on `.cc-pills/`. [Export prices before clearing data](CONFIGURATION.md#relay-pricing).
+
 ## Diagnostic options and privacy
 
 | Command | When to use it |

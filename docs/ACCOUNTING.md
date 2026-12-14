@@ -12,11 +12,17 @@ Session cost covers the full readable transcript and subtasks. For each unique m
 
 Built-in rates follow [Anthropic standard API pricing](https://platform.claude.com/docs/en/about-claude/pricing), checked on 2026-12-14 and stored offline. Haiku 5.5 uses its higher rate for the entire request above 100,000 input tokens including cache reads and writes. Custom rates take priority. Matching ignores case, a trailing `[1m]` and standard date suffixes. Proxy aliases require explicit rates. Estimates exclude tools, batch discounts, fast mode, regional and proxy multipliers.
 
-The daily total covers the current session and readable transcripts modified since local midnight under the active Claude configuration's `projects` folder, including subtasks. Message timestamps determine the date. Copied message IDs count once. Deleted files, unflushed events, imports with old modification times and other configuration roots are outside this scope. A message without an ID makes the daily total incomplete only if its timestamp falls today or is unknown. The daily total stays hidden while a scan catches up.
+The daily total covers the current session and readable transcripts modified since midnight in the saved budget timezone under the active Claude configuration's `projects` folder, including subtasks. The first valid usage event sets the date and price for the entire message, even across midnight. Copied message IDs count once. Files deleted before observation, unflushed events, imports with old modification times and other configuration roots are outside this scope. A message without an ID makes the daily total incomplete only if its timestamp falls today or is unknown. The daily total stays hidden while a scan catches up.
 
-When a final update omits a counter, the previous reading survives. An explicit zero replaces it. A zero-usage start can supply the model and timestamp for later updates. For copies of one message across forks, completed updates take priority, then higher output counts, then more complete billing details. Conflicting readings at the same stage and output count make the daily total incomplete and suspend budget warnings.
+When a final update omits a counter, the previous reading survives. An explicit zero replaces it. A zero-usage start can supply the model and timestamp for later updates. For copies of one message across forks, completed updates take priority, then higher output counts, then more complete billing details. Conflicting readings at the same stage and output count make the daily total incomplete and suspend exhaustion forecasts.
+
+`~` marks a local estimate. If no earlier rate is known, the earliest available price for the same model is marked `?`. An unknown model remains unpriced. The built-in price snapshot starts at midnight in Taipei on 2026-12-14, the date those rates were checked.
+
+If a counted log disappears, today's record keeps only message and source digests, model, timestamp, counters and completeness flags. Restored copies count once. Corrections at an existing path replace the previous contents. The first background refresh after rollover clears expired daily data. No timer runs while idle. Regular checkpoints for readable sessions can span days. See [clear commands](CONFIGURATION.md#relay-pricing).
 
 Local budgets and UTC gateway caps are independent. Incomplete daily data disables local budget forecasts. Partial amounts carry `+` or `?`. Fully unpriced sessions show `未定价`. While the background scan catches up, `$x*` can show Claude Code's estimate. The helper never switches sources automatically.
+
+If only the uncertain portion pushes a budget over its cap, the bar shows `可能超支` (possible overrun). When reliable charges alone reach the cap, it shows `已达预算`. Changing the timezone marks the transition day incomplete.
 
 ### Manual CC Switch fallback
 
@@ -37,7 +43,7 @@ removed entry can change the amount. The 30-day cutoff applies to estimated
 usage with a known date. A missing timestamp cannot establish a local date.
 Model prices and the 1.6 multiplier for one-hour cache writes use decimal arithmetic.
 
-The local daily total includes all Claude providers, daily rollups and this
+`含估` marks a total containing outstanding estimates. `全库` covers the shared database, possibly across profiles. It stays separate from local budgets and includes all Claude providers, daily rollups and this
 session's dated outstanding usage. Other sessions' outstanding usage is unavailable.
 The provider daily limit uses only attributable ledger and rollup amounts.
 A weekly or monthly gateway cap leaves the all-provider daily total visible when
@@ -52,7 +58,7 @@ The helper uses UTC calendar months. It considers the recent rate only after war
 and at least two positive changes over the last two half-lives. It keeps the latest
 eight changes and ignores the recent rate if one exceeds 90% of their sum.
 A gap over 15 minutes restarts sampling. The window average can still supply a forecast.
-The display counts down to an absolute time and hides an expired prediction until
+When only recent pace predicts exhaustion and the window average is safe, `偏快` appears first. An ETA requires three increases spanning at least a minute. The display counts down to an absolute time and hides an expired prediction until
 fresh data arrives. Only reported exhaustion shows `用尽`.
 
 Replay anonymous, completed windows locally with Python 3.9 or later.
@@ -75,7 +81,7 @@ Misses use observations in exhausted windows. Empty denominators return `null`.
 
 ## Checkpoints
 
-The v14 checkpoint keeps message IDs and usage across the main and child logs,
+The v15 checkpoint keeps message IDs and usage across the main and child logs,
 including IDs outside the 4,096-entry hot queue. Disk and memory use grow with
 distinct messages. A rotating 256 KiB checksum complements the cursor fingerprint.
 An earlier in-place edit in a large log may take several refreshes to detect.

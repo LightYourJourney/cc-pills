@@ -2,12 +2,12 @@
 
 [English](#english) · [返回中文说明](../README.zh.md)
 
-主栏直接使用 Claude Code 提供的 JSON。中转站默认本地计算，只有显式设置 `cost_source = ccswitch` 才读取 CC Switch。1.4.1 使用 v6 token 缓存和 v14 断点，升级后自动从日志重建。
+主栏直接使用 Claude Code 提供的 JSON。中转站默认本地计算，只有显式设置 `cost_source = ccswitch` 才读取 CC Switch。1.5.0 使用 v7 token 缓存和 v15 断点，升级后自动从日志重建。
 
 | 输入 | 覆盖版本 | 验证方式 |
 |---|---|---|
 | Claude Code 主栏与 Transcript | 2.1.90、2.1.251、2.1.346 三组格式 | 合成 JSON 和 JSONL，运行主栏与计数助手，检查剩余百分比回退、限额、缓存计数和消息去重 |
-| AgentRow 插件 | 2.1.330、2.1.341、2.1.346 | 分别安装真实 CLI，以空配置运行插件测试，校验版本和通过数 |
+| AgentRow 插件 | 2.1.330、2.1.341、2.1.346 | 分别安装真实 CLI，以空配置运行插件测试，校验版本和通过数。2.1.346 额外验证隔离本地市场的安装、升级和回退 |
 | CC Switch [3.10.0](https://github.com/farion1231/cc-switch/blob/v3.10.0/src-tauri/src/database/schema.rs) | schema 4 | 临时 SQLite 库，仅代理明细，无来源列、无日汇总表 |
 | CC Switch [3.12.0](https://github.com/farion1231/cc-switch/blob/v3.12.0/src-tauri/src/database/schema.rs) | schema 6 | 临时 SQLite 库，无来源列，有当日汇总 |
 | CC Switch [4.0.21](https://github.com/farion1231/cc-switch/blob/v4.0.21/src-tauri/src/database/schema.rs) | schema 23 | 临时 SQLite 库，区分代理和会话日志，验证当日总额与供应商限额分子 |
@@ -23,6 +23,8 @@
 - 新增格式时更新合成样本和独立预期，执行 `bash run_tests.sh compat`。新增 CLI 版本时同步修改 [CI 矩阵](../.github/workflows/tests.yml) 和 [发布检查](../tools/release.py)。每个版本的作业都必须通过。
 
 ## English
+
+The 2.1.346 job also installs, upgrades and downgrades AgentRow through an isolated local marketplace. This check covers user scope and a synthetic older manifest. Other CLI versions and external marketplaces have no automatic rollback guarantee.
 
 [Back to README](../README.md)
 

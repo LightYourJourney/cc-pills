@@ -55,13 +55,34 @@ daily_budget_usd = 20
 model_price = my-model,3,15,0.30,3.75,6
 ```
 
-模型 ID 后五列依次是输入、输出、缓存读取、5 分钟写入、1 小时写入，单位为美元/百万 token。模型 ID 取自 Transcript 的 `message.model`。同名最后一行有效。修改价格会按新价格重算历史用量。用量不足以定价时见[费用口径](ACCOUNTING.zh.md)。
+模型 ID 后五列依次是输入、输出、缓存读取、5 分钟写入、1 小时写入，单位为美元/百万 token。模型 ID 取自 Transcript 的 `message.model`。同名最后一行有效。未注明生效时间的改价从后台首次检测到变化时算起。用量不足以定价时见[费用口径](ACCOUNTING.zh.md)。
+
+已知生效时间时可补录多条 `model_price_at`，时间须带 `Z` 或 UTC 偏移。例如以下配置把模型输入单价从 2 调到 3。相同模型、同一生效秒以最后一条明确记录为准。
+
+```ini
+budget_timezone = Asia/Taipei
+model_price_at = 2026-12-01T00:00:00+08:00,my-model,2,15,0.30,3.75,6
+model_price_at = 2026-12-14T14:00:00+08:00,my-model,3,15,0.30,3.75,6
+```
+
+首次本地计费会保存系统时区，可用 IANA 名称覆盖。系统无法提供时区名时保存当时的 UTC 偏移。已检测到的价格历史会保留，移除配置行不会擦除旧版记录。内置价和自定义价均可导出，`explicit` 表示手动指定时间，`observed` 表示检测时间。
+
+```bash
+sl="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"
+bash "$sl" --history prices
+bash "$sl" --history prices > prices-backup.json
+bash "$sl" --history clear-day
+bash "$sl" --history clear-prices
+```
+
+最后两条分别清除当日留存或历史单价，并使相关缓存失效。仍可读的日志与当前配置会在下一次刷新时重新导入。清除后无法恢复已删除日志的费用或未备份的旧价格。
+记录位于 `${CLAUDE_CONFIG_DIR:-~/.claude}/.cc-pills/`，目录 0700，文件 0600。显式 `CLAUDE_SL_TMP` 将数据隔离到临时根的 `usage/`。配置文件本身依然由 XDG 用户目录共享。
 
 要恢复 1.3.0 的中转站计费，在同一配置文件将 `cost_source` 改为 `ccswitch`。仅此模式会读取 `~/.cc-switch/cc-switch.db`，并改用该库价格和供应商限额。改回 `local` 或删除该键即可恢复本地模式。切换后等待后台刷新，旧来源的金额和速率会隐藏。订阅模式不受影响。
 
 ## 缓存
 
-主栏与 subagent 面板共用同一个每用户私有目录 `${TMPDIR:-/tmp}/claude-sl-<uid>`
+自定义 Claude 配置目录会给缓存根加独立的路径摘要。主栏与 subagent 面板共用同一个每用户私有目录 `${TMPDIR:-/tmp}/claude-sl-<uid>`
 （目录 0700、文件 0600）：色板、git、token、状态页、刷新锁，以及面板的速率状态。
 读取前校验「属于本人、是普通文件、不是符号链接」——符号链接一律不跟随；写入一律
 `mktemp`（O_EXCL）+ 原子 `mv`，Python 侧用 `mkstemp` + `os.replace`。

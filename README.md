@@ -126,7 +126,24 @@ copies (and refuses if they differ from this checkout — edited locally, or not
 pull — add `--force` to remove them anyway).
 The script and new configuration directories must support hard links.
 Install and uninstall both reject the repository’s `src/` as a destination, even via a symlink or with `--force`.
-The installer leaves `settings.json` unchanged.
+The default installer leaves `settings.json` unchanged. To back it up and add a missing `statusLine`, run `bash install.sh --configure`. A different command stops the operation.
+
+### Updates and rollback
+
+After pulling the repository, manage the main line independently.
+
+```bash
+bash install.sh --manage update main
+bash install.sh --manage rollback main
+```
+
+Rollback restores the last complete set of regular files from before a replacement and keeps your configuration. Local edits block restoration. A first install has no previous snapshot.
+
+For a new plugin installation on Claude Code 2.1.346, you can choose `bash install.sh --manage install plugin` to register a managed local marketplace at user scope. Choose this or the GitHub marketplace above. Use `--manage update plugin` or `--manage rollback plugin`, then restart Claude Code. The tool leaves externally managed marketplaces alone. Use Claude Code directly on other CLI versions.
+
+Replace the target with `both` to process the components independently. Any failure produces a nonzero exit code and preserves the other component's success. Plain install and `--check` only manage scripts.
+
+Since 1.5.0, both upgrades and new installations default to offline status checks. Set `status_page = on` for service alerts. Local prices and today's usage live under `.cc-pills/` in the Claude configuration directory. See [viewing and clearing data](docs/CONFIGURATION.md#relay-pricing).
 
 ## Configure
 
@@ -159,6 +176,7 @@ Only use `--runtime` with trusted scripts. Check `--verbose` output for sensitiv
 ```
 src/statusline-command.sh     main renderer (bash)
 src/statusline-tokens.py      transcript aggregation, rates, quota pacing, relay ledger
+src/statusline-history.py     price history, budget timezone and daily records
 src/statusline-theme.py       palette generation and contrast validation
 src/subagent-statusline.sh    the agent panel's per-subagent lines (deprecated upstream; kept until upstream stops calling it)
 mods/agent-row/               AgentRow mod replacing subagentStatusLine
@@ -207,7 +225,7 @@ Use `--publish` to create and push the annotated version tag after all nine requ
 
 The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If the denominator is zero or a contributing message lacks a required input count, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available. An explicitly reported zero counts as a valid reading.
 
-On the first refresh after upgrading to checkpoint format v14, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
+On the first refresh after upgrading to checkpoint format v15, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
 
 Token counts, costs, `$/h`, hit rates and quota pacing are **client-side estimates**. Subscription mode shows Claude Code's equivalent cost. Local relay costs can differ from a provider's bill. Daily estimates combine readable sessions in the active Claude configuration directory. Incomplete daily data disables local budget forecasts.
 

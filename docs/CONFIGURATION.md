@@ -59,13 +59,34 @@ daily_budget_usd = 20
 model_price = my-model,3,15,0.30,3.75,6
 ```
 
-Use the transcript's `message.model` followed by USD per million tokens for input, output, cache reads, five-minute writes and one-hour writes, in that order. The last entry for a model wins. Price changes apply to historical usage. See [accounting rules](ACCOUNTING.md).
+Use the transcript's `message.model` followed by USD per million tokens for input, output, cache reads, five-minute writes and one-hour writes, in that order. The last entry for a model wins. Undated changes take effect when the background helper first observes them. See [accounting rules](ACCOUNTING.md).
+
+Use a dated rate to record or correct the time of a change. Include `Z` or an explicit UTC offset. The last explicit entry wins for the same model and second.
+
+```ini
+budget_timezone = Asia/Taipei
+model_price_at = 2026-12-01T00:00:00+08:00,my-model,2,15,0.30,3.75,6
+model_price_at = 2026-12-14T14:00:00+08:00,my-model,3,15,0.30,3.75,6
+```
+
+Local pricing remembers the initial system timezone, falling back to its UTC offset if no name is available. Override it with an IANA zone. Removing a config line preserves past rates. Exported events record an explicit timestamp (`explicit`) or detection time (`observed`).
+
+```bash
+sl="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"
+bash "$sl" --history prices
+bash "$sl" --history prices > prices-backup.json
+bash "$sl" --history clear-day
+bash "$sl" --history clear-prices
+```
+
+The last two commands clear daily records or price history and invalidate related caches. Readable logs and configured prices repopulate on refresh. Charges for deleted logs and unexported historical prices may be lost permanently.
+Each Claude configuration stores its private records in `.cc-pills/` (0700 directory, 0600 files). An explicit `CLAUDE_SL_TMP` keeps them under `usage/` in the isolated cache. The XDG settings file remains shared.
 
 To restore 1.3.0 relay accounting, change `cost_source` to `ccswitch`. Only this mode reads `~/.cc-switch/cc-switch.db` and uses its prices and provider limits. Change the value back to `local` or remove the key to return to local pricing. Source changes hide the previous amounts and rate until the background refresh completes. Subscription mode is unaffected.
 
 ## Cache
 
-The main line and the subagent panel share one per-user private directory,
+Custom Claude configuration directories have separate cache roots keyed by a path digest. The main line and the subagent panel share one per-user private directory,
 `${TMPDIR:-/tmp}/claude-sl-<uid>` (directory 0700, files 0600): palette, git, token, status
 page, refresh lock, and the panel's rate state. Every read checks that the file belongs to
 you, is a regular file, and is **not a symlink** — symlinks are never followed. Every write
