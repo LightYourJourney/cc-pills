@@ -4,6 +4,8 @@ from contextlib import closing
 from decimal import Decimal
 import json
 import os
+from pathlib import Path
+import runpy
 import random
 import sqlite3
 import sys
@@ -446,13 +448,14 @@ class LocalAccounting(fixtures.Base):
 
     def test_local_never_uses_ccswitch_and_has_no_30_day_cutoff(self):
         db = fixtures.Relay.make_db(self, self.now)
-        self.write('cfg/projects/a/main.jsonl', [self.row('m'), self.row('old', stamp=self.now - 40*86400)])
+        self.write('cfg/projects/a/main.jsonl', [self.row('m'), self.row('old', stamp=1577836800)])
         result = self.local('relay=' + db, 'cost=9999')
         self.assertEqual(result['rsource'], 'local')
         self.assertEqual(result['rcost'], '8.0000')
         self.assertEqual(result['rtoday'], '4.0000')
         self.assertEqual(result['rlimit'], '15.0000')
-        self.assertEqual(self.state('test')['trk']['cost']['ep'], 'local')
+        self.assertEqual(result['runcertain'], '1')
+        self.assertNotIn('cost', self.state('test')['trk'])
 
     def test_local_price_units_and_strict_model_matching(self):
         row = ['claude-sonnet-4-5-20250929', 1000000, 1000000, 1000000, 2000000, 1000000, self.now, 0]
@@ -494,7 +497,54 @@ class LocalAccounting(fixtures.Base):
         os.replace(self.write('replace', [self.row('b', count=500000)]), other)
         self.assertEqual(self.local()['rtoday'], '6.0000')
         os.remove(other)
+        self.assertEqual(self.local()['rtoday'], '6.0000')
+        self.assertFalse(os.path.exists(self.t.daily_checkpoint(other)))
+        self.write('cfg/projects/b/session.jsonl', [self.row('b', count=500000)])
+        self.assertEqual(self.local()['rtoday'], '6.0000')
+
+    def test_first_usage_decides_day_and_historical_price(self):
+        before = json.loads(self.row('shared', 'custom', self.start - 1))
+        before['message']['stop_reason'] = None
+        lines = [json.dumps(before), self.row('shared', 'custom', self.start + 1)]
+        self.write('cfg/projects/a/main.jsonl', lines)
+        dates = f'dated=2020-01-01T00:00:00Z,custom,2,0,0,0,0;{iso_utc(self.start)},custom,3,0,0,0,0'
+        result = self.local(dates)
+        self.assertEqual((result['rcost'], result['rtoday']), ('2.0000', '0.0000'))
+        self.write('cfg/projects/b/other.jsonl', lines)
+        self.write('cfg/projects/a/main.jsonl', [self.row('new', 'custom')])
+        self.assertEqual(self.local(dates)['rtoday'], '3.0000')
+
+    def test_deleted_log_repricing_retains_only_digests_and_numeric_inputs(self):
+        path = self.write('cfg/projects/b/private-name.jsonl', [self.row('secret-id', 'custom')])
+        self.assertEqual(self.local('dated=2020-01-01T00:00:00Z,custom,2,0,0,0,0')['rtoday'], '6.0000')
+        os.remove(path)
+        self.assertEqual(self.local('dated=2020-01-01T00:00:00Z,custom,3,0,0,0,0')['rtoday'], '7.0000')
+        root = Path(self.d) / 'usage'
+        text = (root / 'today.json').read_text()
+        for secret in ('secret-id', 'private-name', self.d):
+            self.assertNotIn(secret, text)
+        self.assertEqual((root / 'today.json').stat().st_mode & 0o777, 0o600)
+        history = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        history['manage'](root, Path(self.d), 'clear-day')
         self.assertEqual(self.local()['rtoday'], '4.0000')
+        history['expire'](root, Path(self.d), self.now + 90000)
+        self.assertFalse((root / 'today.json').exists())
+        self.assertTrue((root / 'prices.json').exists())
+
+    def test_undated_change_history_timezone_and_uncertain_cap(self):
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        root = Path(self.d) / 'rates'
+        with module['exclusive'](root):
+            first = module['History'](root, self.now, 'Asia/Taipei', {'x': (2,)*5}, '', {})
+            last = module['History'](root, self.now+60, '', {'x': (3,)*5}, '', {})
+            self.assertEqual(first.day, module['bounds'](self.now, 'Asia/Taipei'))
+            self.assertEqual(last.rates('x', 'x', self.now-1, False), ((2,)*5, True))
+            self.assertEqual(last.rates('x', 'x', self.now, False), ((2,)*5, False))
+            self.assertEqual(last.rates('x', 'x', self.now+60, False), ((3,)*5, False))
+        self.write('cfg/projects/b/other.jsonl', [self.row('u', 'custom')])
+        prices = 'dated=2099-01-01T00:00:00Z,custom,5,0,0,0,0'
+        self.assertEqual(self.local(prices, 'budget=7')['ralert'], 'possible')
+        self.assertEqual(self.local(prices, 'budget=3')['ralert'], 'reached')
 
     def test_unfinished_cross_session_scan_hides_only_today_and_recovers(self):
         self.write('cfg/projects/other/log.jsonl', [self.row('b')])
@@ -540,7 +590,7 @@ class LocalAccounting(fixtures.Base):
     def test_config_to_renderer_with_gateway_and_manual_rollback(self):
         from _util import SCRIPT
         import subprocess
-        with Sandbox(conf_extra='model_price = claude-opus-5-5,2,9,0.1,3,4\ndaily_budget_usd = 9.50') as sb:
+        with Sandbox(conf_extra='model_price_at = 2020-01-01T00:00:00Z,claude-opus-5-5,2,9,0.1,3,4\ndaily_budget_usd = 9.50') as sb:
             argv = ['bash', SCRIPT, '--refresh', sb.repo, self.tp, 'local', 'relay', '999']
             def refresh():
                 subprocess.run(argv, check=True, capture_output=True, env=sb.env, timeout=60)
@@ -561,6 +611,6 @@ class LocalAccounting(fixtures.Base):
             refresh()
             self.assertIn('$999.00*', render())
             with open(conf, 'a') as f:
-                f.write('cost_source = local\nmodel_price = claude-opus-5-5,3,9,0.1,3,4\n')
+                f.write('cost_source = local\nmodel_price_at = 2020-01-01T00:00:00Z,claude-opus-5-5,3,9,0.1,3,4\n')
             refresh()
             self.assertIn('$3.00/$9.50', render())

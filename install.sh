@@ -19,7 +19,7 @@ unset CDPATH
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DEST=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf
-FILES=(statusline-command.sh statusline-tokens.py statusline-theme.py)
+FILES=(statusline-command.sh statusline-tokens.py statusline-theme.py statusline-history.py)
 WITH_SUB=0; WITH_CONF=0; MODE=install; FORCE=0; VERBOSE=0
 # --doctor 只是别名：诊断实现在 tools/doctor.sh（只读，与安装无关），这里不重复逻辑
 if [ "${1:-}" = --doctor ]; then

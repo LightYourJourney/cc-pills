@@ -98,7 +98,7 @@ else
     "已改用 mod（cc-pills-agent-row）就删掉 $DEST/subagent-statusline.sh；继续用 bash 面板才写入 \"subagentStatusLine\": {\"type\": \"command\", \"command\": \"bash \\\"\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/subagent-statusline.sh\\\"\"}"
 fi
 
-for f in statusline-command.sh statusline-tokens.py statusline-theme.py subagent-statusline.sh; do
+for f in statusline-command.sh statusline-tokens.py statusline-theme.py statusline-history.py subagent-statusline.sh; do
   dst=$DEST/$f; src=$REPO/src/$f
   if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
     if [ "$f" = subagent-statusline.sh ]; then

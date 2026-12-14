@@ -217,7 +217,7 @@ JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
-TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial "
+TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -241,6 +241,8 @@ CCSWITCH_DB="$HOME/.cc-switch/cc-switch.db"
 COST_SOURCE=local
 DAILY_BUDGET=""
 MODEL_PRICES=""
+DATED_PRICES=""
+BUDGET_ZONE=""
 PRICE_RE='^[A-Za-z0-9_./:@+-]+(,[0-9]{1,6}(\.[0-9]{1,9})?){5}$'
 BUDGET_RE='^[0-9]{1,6}(\.[0-9]{1,2})?$'
 
@@ -279,6 +281,12 @@ if [ -f "$SL_CONF" ] && [ -r "$SL_CONF" ]; then
       cost_source) case "$v" in local|ccswitch) COST_SOURCE=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
       daily_budget_usd)
         if [[ $v =~ $BUDGET_RE && $v == *[1-9]* ]]; then DAILY_BUDGET=$v; else CONF_BAD="$CONF_BAD $k"; fi ;;
+      budget_timezone)
+        if [[ $v =~ ^[a-zA-Z0-9_+/.-]+$ && $v != /* && $v != *..* ]]; then BUDGET_ZONE=$v; else CONF_BAD="$CONF_BAD $k"; fi ;;
+      model_price_at)
+        if [[ ${v%%,*} =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$ && ${v#*,} =~ $PRICE_RE ]] && [ "${#v}" -le 1140 ] && [ "${#DATED_PRICES}" -lt 32000 ]; then
+          DATED_PRICES="${DATED_PRICES}${v};"
+        else CONF_BAD="$CONF_BAD $k"; fi ;;
       model_price)
         if [[ $v =~ $PRICE_RE ]] && [ "${#v}" -le 1104 ] && [ "${#MODEL_PRICES}" -lt 32000 ]; then
           MODEL_PRICES="${MODEL_PRICES}${v};"
@@ -336,6 +344,13 @@ if [ "$scope" != "$HOME/.claude" ]; then
   fi
   SLT_OK=0
   root_ok "$SLT" && SLT_OK=1
+fi
+
+DATA_ROOT="$scope/.cc-pills"
+if [ -n "${CLAUDE_SL_TMP:-}" ]; then DATA_ROOT="$SLT/usage"; fi
+if [ "${1:-}" = --history ]; then
+  if [ -n "${CLAUDE_SL_TMP:-}" ] && [ "$SLT_OK" != 1 ]; then exit 1; fi
+  exec python3 -I "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" "${2:-prices}"
 fi
 
 # 常规 ID 保留原名。特殊 ID 只用小写 ASCII，避免路径分隔、大小写与 Unicode 归一化混用。
@@ -570,8 +585,8 @@ git_data() {
 # 跨来源或调价时不沿用上次的金额与预测。默认配置不需要计算摘要。
 cost_key() {
   COST_KEY=$COST_SOURCE
-  if [ "$COST_SOURCE" = local ] && [ -n "$MODEL_PRICES$DAILY_BUDGET" ]; then
-    fnv64 "$MODEL_PRICES|$DAILY_BUDGET"
+  if [ "$COST_SOURCE" = local ] && [ -n "$MODEL_PRICES$DAILY_BUDGET$DATED_PRICES$BUDGET_ZONE" ]; then
+    fnv64 "$MODEL_PRICES|$DAILY_BUDGET|$DATED_PRICES|$BUDGET_ZONE"
     COST_KEY=local$PK
   fi
 }
@@ -688,7 +703,7 @@ if [ "${1:-}" = "--refresh" ]; then
     case "$lts" in ''|*[!0-9]*|???????????????????*) lts=0 ;; *) lts=$((10#$lts)) ;; esac
     not_future "$lts" lts
     if [ "$sig" != "$lsig" ] || [ $((now - lts)) -ge "$TOK_MIN_GAP" ] || ! cache_ok "$tokf0"; then
-      args=("th=${WARN_AT},${BAD_AT}" "fmt=${TOK_V}")
+      args=("th=${WARN_AT},${BAD_AT}" "fmt=${TOK_V}" "data=$DATA_ROOT")
       [ "$costraw" != "-" ] && args+=("cost=${costraw}")
       [ "$q5arg" != "-" ] && args+=("q5=${q5arg}")
       [ "$q7arg" != "-" ] && args+=("q7=${q7arg}")
@@ -697,7 +712,7 @@ if [ "${1:-}" = "--refresh" ]; then
         if [ "$COST_SOURCE" = ccswitch ]; then
           args+=("relay=$CCSWITCH_DB")
         else
-          args+=("local=$COST_KEY" "prices=$MODEL_PRICES" "budget=$DAILY_BUDGET")
+          args+=("local=$COST_KEY" "prices=$MODEL_PRICES" "budget=$DAILY_BUDGET" "dated=$DATED_PRICES" "zone=$BUDGET_ZONE")
         fi
       fi
       tok=$(CLAUDE_SL_TMP=$SLT python3 "${HERE}/statusline-tokens.py" "$tp" "$sid" "${args[@]}" 2>/dev/null)
@@ -1030,7 +1045,9 @@ refresh_eta "$q5eta" q5lv q5out
 refresh_eta "$q7eta" q7lv q7out
 refresh_eta "$speta" splv spout
 refresh_eta "$deta" dlv dout
-if [ -n "$rdate" ]; then
+if [[ $r_end =~ ^[0-9]{1,12}$ ]]; then
+  (( now < 10#$r_end )) || { r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; }
+elif [ -n "$rdate" ]; then
   printf -v today '%(%Y%m%d)T' "$now"
   [ "$rdate" = "$today" ] || { r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; }
 fi
