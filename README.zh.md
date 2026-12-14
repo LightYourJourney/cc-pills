@@ -289,7 +289,7 @@ claude plugin test mods/agent-row          # 本机 CLI 支持 plugin test 时�
 UPDATE_GOLDEN=1 bash run_tests.sh render   # 有意改变渲染结果后更新金样
 ```
 
-CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 PATH 里的 bash 换成源码编译的 4.2.0、把 python3 换成 3.9、把 jq 换成 1.6 再跑一遍（mod 的测试不在 CI 里：runner 上没有 `claude` CLI）。Linux、bash 4.2、Python 3.9 与 jq 1.6 的实测结论见上面的兼容性矩阵；其中
+CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 PATH 里的 bash 换成源码编译的 4.2.0、把 python3 换成 3.9、把 jq 换成 1.6 再跑一遍。独立的 plugin 作业在空配置下用固定版本的 Claude Code 运行插件测试。Linux、bash 4.2、Python 3.9 与 jq 1.6 的实测结论见上面的兼容性矩阵；其中
 「多进程并发写面板状态」用例在四个 ubuntu 作业上跳过——该 runner 的跨进程 `mkdir`
 可见性异常，锁语义无法在那里验证；另有 5 个要求 `/bin/bash` 是 3.x 的用例也只在 macOS
 上真跑（证据见 [docs/DECISIONS.md](docs/DECISIONS.md)）。

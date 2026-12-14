@@ -342,7 +342,7 @@
   - **最低版本 2.1.330**：`AgentRow` 在该版本的二进制里首次确认；更早的版本未核实。
   - **测试**：`claude plugin test mods/agent-row`（引擎那一层由测试钩子代替，断言
     写进 `body` 的字符串）。`run_tests.sh` 在 claude CLI 支持 `plugin test` 时顺带跑（探针 30 s、
-    实跑 600 s 超时，超时按失败），CI runner 没有这个 CLI，所以 CI 不覆盖 mod。
+    实跑 600 s 超时，超时按失败），另有独立的 plugin 作业，强制执行测试。
   - **bash 面板与 mod 口径对齐**（11-28 用户裁定）：`waiting` 均视为活跃并参与速率与状态持久化；
     `tokenCount == 0` 表示尚无用量读数。双方隐藏 `tok` 与 `ctx`，首个正读数只作增速基线；`kfmt` 与 `↑x.yk/s` 速率格式统一，且时长 `>= 24h` 均显示 `XdYh`。
 - **速率基线是读数的变化点**（11-30，两套实现相同）：条目记 tokenCount 上次变化的 `(t, k)` 与
@@ -653,7 +653,7 @@
 - `TMPDIR` 尾斜杠归一（`${TMPDIR%/}`），含空格 / 中文的路径有回归测试；`stat` 用「macOS 用
   `/usr/bin/stat -f`，其余先 GNU 后 BSD」。
 - **不为未验证的环境牺牲已验证行为**：先验证，发现差异再按「macOS 不减功能、Linux 尽力兼容」裁定。
-- **CI 五个作业**（`.github/workflows/tests.yml`）：
+- **CI 六个作业**（`.github/workflows/tests.yml`）：
   - macOS：全量。
   - Linux：全量 + shellcheck（11-17 起全量，取代 10-31 的子集）。shellcheck 为 warning 级，
     SC2034 / SC2154 整类关掉（变量靠 read 名单、`printf -v` 与跨文件 source 赋值）。
@@ -664,7 +664,8 @@
     校验后跑全量。jq 1.7 才放宽对象字面量里的表达式语法，1.6 对 `{k: $n + 1}` 直接报语法错误——
     加面板宽度函数时真踩到过，面板一行都不出。
   - actions 一律钉到完整 SHA、行尾注明版本（11-30 用户裁定）：标签可以被上游改指向。
-  - 各作业 `timeout-minutes: 30`；测试里单次渲染 / 刷新另有 60 s 超时，挂住时用例失败而不是空等。
+  - plugin 在 GitHub 托管的 Ubuntu 上临时安装 Claude Code 2.1.346，空配置、无账号密钥。要求测试数为正且失败数为零。
+  - 插件作业限时 15 分钟，其余各作业 `timeout-minutes: 30`；测试里单次渲染 / 刷新另有 60 s 超时，挂住时用例失败而不是空等。
 - **ubuntu 上的四个作业跳过并发写面板状态的用例**（10-31 实测）：`ubuntu-latest` 上两个独立进程能在约 2 µs
   内**都** `mkdir` 同一条路径成功，本地 Debian / Ubuntu 容器复现不出。Linux、bash 4.2、python 3.9、jq 1.6
   四个作业都设 `CCPILLS_SKIP_CONCURRENCY=1` 跳过 `test_concurrent_writes_do_not_lose_entries`，该用例由 macOS 全量

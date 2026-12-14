@@ -322,8 +322,7 @@ UPDATE_GOLDEN=1 bash run_tests.sh render   # after an intentional rendering chan
 ```
 
 CI runs the full suite on macOS and on `ubuntu-latest`, plus once more with a source-built
-bash 4.2.0 first in PATH, once on Python 3.9, and once on jq 1.6 (the mod's tests are not in CI:
-the runners have no `claude` CLI). Linux, bash 4.2, Python 3.9 and jq 1.6 results are in the
+bash 4.2.0 first in PATH, once on Python 3.9, and once on jq 1.6. A separate plugin job runs the mod tests with a pinned Claude Code CLI and empty configuration. Linux, bash 4.2, Python 3.9 and jq 1.6 results are in the
 compatibility matrix above; the concurrent panel-write case is skipped on the four ubuntu
 jobs because that runner's cross-process `mkdir` visibility is not POSIX-consistent, and the
 five system-bash-3.2 cases only run on macOS (evidence in [docs/DECISIONS.md](docs/DECISIONS.md)).
