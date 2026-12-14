@@ -175,6 +175,15 @@ CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 P
 可见性异常，锁语义无法在那里验证；另有 5 个要求 `/bin/bash` 是 3.x 的用例也只在 macOS
 上真跑（证据见 [docs/DECISIONS.md](docs/DECISIONS.md)）。
 
+## 性能基准与发布
+
+运行 `python3 -I tools/benchmark.py > benchmark.json`，每个场景采样 25 次。快速检查可加
+`--samples 5 --rows 20000`。每周及手动触发的 benchmark 作业保存环境、提交、原始样本、中位数与 P95，
+报告保留 90 天。请在相近硬件和负载下比较。结果错误会令基准作业失败，耗时变化不阻断发布。
+
+推送 main 后，用已登录的 GitHub CLI 运行 `python3 -I tools/release.py` 预检。
+六项必要作业通过后，加 `--publish` 创建并推送版本注解标签。
+
 ## 精度声明
 
 `hit` 是主会话及子任务的缓存读取 token 占全部输入 token 的比例。分母为零，或有输入的消息缺少有效读取计数时，改用带「进程」标记的进程级命中率；两者都不可用时隐藏。显式上报的零正常参与计算。

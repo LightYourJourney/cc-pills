@@ -191,6 +191,16 @@ compatibility matrix above; the concurrent panel-write case is skipped on the fo
 jobs because that runner's cross-process `mkdir` visibility is not POSIX-consistent, and the
 five system-bash-3.2 cases only run on macOS (evidence in [docs/DECISIONS.md](docs/DECISIONS.md)).
 
+## Benchmarks and releases
+
+Run `python3 -I tools/benchmark.py > benchmark.json` for 25 samples per case. Use
+`--samples 5 --rows 20000` for a short check. The weekly and manual benchmark workflow saves
+the raw samples, median, P95, commit and environment for 90 days. Compare runs on similar hardware.
+Incorrect output fails the benchmark. Timing changes do not block releases.
+
+After pushing main, run `python3 -I tools/release.py` with an authenticated GitHub CLI.
+Use `--publish` to create and push the annotated version tag after all six required jobs pass.
+
 ## Accuracy caveats
 
 The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If the denominator is zero or a contributing message lacks a valid cache-read count, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available. An explicitly reported zero counts as a valid reading.

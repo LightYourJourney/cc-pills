@@ -318,5 +318,18 @@ class ReleaseGate(unittest.TestCase):
                 verify('abc', workflow, altered)
 
 
+class Benchmark(unittest.TestCase):
+    def test_results_and_invalid_sample(self):
+        import runpy
+        benchmark = runpy.run_path(os.path.join(REPO, 'tools/benchmark.py'))
+        with self.assertRaises(ValueError):
+            benchmark['measure'](lambda: 0, bool, 2)
+        result = benchmark['ledger'](5, 2)
+        self.assertEqual(set(result), {'ledger_5_global', 'ledger_5_limit'})
+        for stats in [*result.values(), benchmark['render'](80, 2)]:
+            self.assertEqual(len(stats['samples_ms']), 2)
+            self.assertGreaterEqual(stats['p95_ms'], stats['median_ms'])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,28 @@
+name: benchmark
+
+on:
+  schedule:
+    - cron: '23 2 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - name: 校验渲染与账本结果并记录耗时
+        run: |
+          python3 -I tools/benchmark.py > "$RUNNER_TEMP/benchmark.json"
+          jq -r '.results | to_entries[] | [.key, .value.median_ms, .value.p95_ms] | @tsv' "$RUNNER_TEMP/benchmark.json"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f  # v7.0.0
+        with:
+          name: cc-pills-benchmark-${{ github.sha }}
+          path: ${{ runner.temp }}/benchmark.json
+          if-no-files-found: error
+          retention-days: 90
