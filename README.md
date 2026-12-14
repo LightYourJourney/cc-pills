@@ -180,7 +180,7 @@ install.sh  run_tests.sh
 
 ```bash
 bash run_tests.sh              # parallel shards; ~1 min on an 8-core machine, fully isolated (no live caches, no network)
-bash run_tests.sh tokens       # one module: render / tokens / theme / cache / subagent / freshness / install / doctor / parallel / infra
+bash run_tests.sh tokens       # one module: render / tokens / accounting / theme / cache / subagent / freshness / install / doctor / parallel / infra
 claude plugin test mods/agent-row          # also run by run_tests.sh when the CLI supports plugin test
 UPDATE_GOLDEN=1 bash run_tests.sh render   # after an intentional rendering change
 ```
@@ -203,16 +203,17 @@ Use `--publish` to create and push the annotated version tag after all six requi
 
 ## Accuracy caveats
 
-The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If the denominator is zero or a contributing message lacks a valid cache-read count, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available. An explicitly reported zero counts as a valid reading.
+The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If the denominator is zero or a contributing message lacks a required input count, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available. An explicitly reported zero counts as a valid reading.
 
-On the first refresh after upgrading to checkpoint format v12, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
+On the first refresh after upgrading to checkpoint format v13, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
 
 Token counts, costs, `$/h`, hit rates and quota pacing are **client-side estimates**, not
-billing records. On a relay, the ledger comes from CC Switch's database (≈30-day retention) and is reconciled with its
-usage page. The daily limit requires a unique current provider with an attributable ID.
+billing records. Relay estimates cover about 30 days. Matching ledger entries once per session
+can produce different totals from CC Switch. A `?` flags uncertain estimates.
+See [accounting and forecast checks](docs/ACCOUNTING.md). The daily limit requires a unique current provider with an attributable ID.
 Without one, the daily amount covers all providers and the limit and forecast are hidden.
 The helper adds ledger entries and daily totals in decimal before rounding to cents for display.
-A `+` marks a lower bound when pending usage has no price, including model names over 1024 characters.
+A `+` flags pending usage without a price, including model names over 1024 characters.
 If the ledger is unavailable,
 the session cost falls back to the Claude Code estimate marked with `*`, and the hourly rate is hidden.
 

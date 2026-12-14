@@ -392,7 +392,7 @@ class Robustness(unittest.TestCase):
     def test_money_keeps_exponents_and_carries_across_cents(self):
         with Sandbox() as sb:
             out = strip(sb.render('{"cost":{"total_cost_usd":1e2}, "rate_limits":{"spend_limit":'
-                                  '{"period":"daily","used_percentage":10,"used_usd":1.25e2,"limit_usd":1e3}}}'))
+                                  '{"period":"daily","used_percentage":12.5,"used_usd":1.25e2,"limit_usd":1e3}}}'))
             self.assertIn('$100.00', out)
             self.assertIn('今日 $125.00/$1000.00', out)
             # 进位贯穿整数部分的连续 9（一百万美元以上按不可信隐藏，见 test_absurd_api_duration_and_money_are_hidden）
@@ -980,7 +980,7 @@ class Robustness(unittest.TestCase):
                 if gone:
                     self.assertNotIn(gone, o, f'relay {rc} {rt} {rl}')
             # 网关花费限额：已用 / 限额任一不可信，退回百分比
-            for used, limit, want in ((5, 5000, '本周 $5.00/$5000.00'), (1e300, 5000, '本周 40%'),
+            for used, limit, want in ((2000, 5000, '本周 $2000.00/$5000.00'), (1e300, 5000, '本周 40%'),
                                       (5, 1e300, '本周 40%'), (10 ** 6, 5000, '本周 40%')):
                 sp = {'used_percentage': 40, 'used_usd': used, 'limit_usd': limit, 'period': 'weekly'}
                 o = strip(sb.render(sb.stdin('mo3', spend=sp), 400, env=relay))

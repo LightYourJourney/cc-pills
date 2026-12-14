@@ -1,5 +1,6 @@
 """Reproducible warm renders and synthetic SQLite reconciliation. JSON on stdout."""
 import argparse
+from decimal import Decimal
 import json
 import math
 import os
@@ -40,9 +41,11 @@ def render(columns, count):
             raise ValueError('Missing warm Git cache')
 
         def check(result):
-            line = result.stdout.rstrip('\n')
+            line = result.stdout
+            required = ['demo', 'main', 'Opus 5.5', 'ctx 42% 419k', '5h 21%', '$17.54', '↑30.1M']
+            required += ['97%'] if columns == 80 else ['7d 50%', '$4.9/h', 'hit 97.4%', '↓290k', 'api 52m']
             return (result.returncode == 0 and not result.stderr and len(line.splitlines()) == 1
-                    and 'ctx 42%' in strip(line) and width(line) <= columns - 4)
+                    and all(label in strip(line) for label in required) and width(line) <= columns - 4)
 
         return measure(lambda: sb.render(payload, columns, raw=True), check, count)
 
@@ -62,7 +65,7 @@ def ledger(size, count):
             """)
             conn.executemany("INSERT INTO proxy_request_logs VALUES ('s','B','claude',?,?,10,20)",
                              ((now, ('0.03', '0.005')[i % 2]) for i in range(size)))
-            expected = (size // 2 * 35 + size % 2 * 30) / 1000
+            expected = Decimal(size // 2 * 35 + size % 2 * 30) / 1000
             scenarios = {}
             for limited in (False, True):
                 conn.execute('UPDATE providers SET limit_daily_usd=?', ('50' if limited else '',))
@@ -82,6 +85,46 @@ def ledger(size, count):
             conn.close()
 
 
+def backlog(count):
+    """5,000 messages share one usage signature. Only 2,500 have local proxy rows."""
+    now = int(time.time())
+    bounds = TOKENS.day_bounds(now)
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, 'backlog.db')
+        conn = sqlite3.connect(db)
+        try:
+            conn.executescript("""
+                CREATE TABLE proxy_request_logs(request_id TEXT, session_id TEXT, provider_id TEXT,
+                    app_type TEXT, data_source TEXT, status_code INTEGER, created_at INTEGER,
+                    input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+                    cache_creation_tokens INTEGER, total_cost_usd TEXT);
+                CREATE INDEX session_idx ON proxy_request_logs(session_id);
+                CREATE TABLE model_pricing(model_id TEXT, input_cost_per_million TEXT,
+                    output_cost_per_million TEXT, cache_read_cost_per_million TEXT,
+                    cache_creation_cost_per_million TEXT);
+                INSERT INTO model_pricing VALUES('demo','5','25','0','0');
+                CREATE TABLE providers(id TEXT, app_type TEXT, is_current INTEGER, limit_daily_usd TEXT, meta TEXT);
+                INSERT INTO providers VALUES('A','claude',1,'100','{}');
+                CREATE TABLE usage_daily_rollups(date TEXT, app_type TEXT, provider_id TEXT, total_cost_usd TEXT);
+            """)
+            conn.executemany("INSERT INTO proxy_request_logs VALUES (?, ?, ?, 'claude','proxy',200,?,1000,200,0,0,'0.02')",
+                             ((str(i), 'local' if i < 2500 else 'other', 'A' if i < 2500 else 'B', now)
+                              for i in range(10000)))
+            conn.execute("INSERT INTO usage_daily_rollups VALUES (?,'claude','A','1.25')",
+                         (time.strftime('%Y-%m-%d', time.localtime(now)),))
+            conn.commit()
+            st = {'unl': {str(i): ['demo', 1000, 200, 0, 0, 0, now, 0] for i in range(5000)}}
+
+            def check(result):
+                return (result['cost'] == 75 and result['today_global'] == Decimal('226.25')
+                        and result['today_cur'] == Decimal('51.25') and result['uncertain']
+                        and len(st['unl']) == len(st['matched']) == 2500)
+
+            return measure(lambda: TOKENS.relay_ledger(db, 'local', st, now, *bounds), check, count)
+        finally:
+            conn.close()
+
+
 def command(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True, timeout=10).splitlines()[0]
 
@@ -97,6 +140,7 @@ def main():
                arch=platform.machine(), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
                bash=command('bash', '--version'), jq=command('jq', '--version'))
     results = {f'render_{cols}': render(cols, args.samples) for cols in (80, 220)}
+    results['reconcile_5000'] = backlog(args.samples)
     for size in args.rows:
         results.update(ledger(size, args.samples))
     print(json.dumps(dict(environment=env, results=results), indent=2))

@@ -1,6 +1,7 @@
 """statusline-tokens.py 单元测试：计数去重、追踪器、节奏分级、花费限额、中转站对账。"""
 from collections import OrderedDict
 import contextlib
+from decimal import Decimal
 import importlib.util
 import io
 import json
@@ -414,14 +415,17 @@ class Counting(Base):
             self.assertFalse(self.t.valid_state(st), f'unl 的{why}含孤立代理项，却没被判无效')
 
     def test_valid_state_requires_message_count_and_last_id_to_agree(self):
-        """msgs 与 last_id 要成对：计数为 0 却记着 last_id 时，下一行同 id 的消息不会被计数；
-        计数非 0 却没有 last_id 时，同一条消息的后续行会再计一次。"""
+        """每个文件的新身份计数与 last_id 成对，所有文件合计应等于身份索引大小。"""
         def with_file(msgs, last_id):
             st = json.loads(json.dumps(self.t.EMPTY))
             st['files'] = {'/t.jsonl': {'off': 0, 'fp': 0, 'msgs': msgs, 'last_id': last_id}}
+            st['pend'] = [[mid, [[0, 0, 0, 0, 0], False]] for mid in ('b', 'a')[:msgs]]
             return st
         for msgs, last_id in ((0, None), (2, 'a')):
             self.assertTrue(self.t.valid_state(with_file(msgs, last_id)), '前提：成对的写法是合法的')
+        damaged = with_file(2, 'a')
+        damaged['pend'].pop()
+        self.assertFalse(self.t.valid_state(damaged))
         for msgs, last_id in ((0, 'a'), (1, None), (1, ''), (1, 7)):
             self.assertFalse(self.t.valid_state(with_file(msgs, last_id)), (msgs, last_id))
 
@@ -803,7 +807,8 @@ class Pace(Base):
         hl, _ = self.t.TRACK[key]
         t0 = now - 1000
         w = 1 - math.exp(-(now - t0) * math.log(2) / hl)
-        return {'ew': rate * w, 'lt': now, 'lv': 50.0, 't0': t0, 'ep': 1}
+        return {'ew': rate * w, 'lt': now, 'lv': 50.0, 't0': t0, 'ep': 1,
+                'changes': [[now - 60, 1], [now, 1]]}
 
     def test_urgent_thresholds_for_day_and_sp_are_one_hour(self):
         """URGENT 里 day / sp 的阈值是 3600 秒：2900 秒外用完判 bad，4000 秒外只判 warn。
@@ -1183,26 +1188,22 @@ class Relay(Base):
         self.assertTrue(out, '毒时间戳让会话永久不出数')
         self.assertNotEqual(out[IDX['rcost']], '-', '毒时间戳在 sqlite 绑定处吞掉了账本')
 
-    def test_unmatched_old_message_is_settled_as_direct_and_skips_dedup(self):
-        """消息发出超过 PROXY_SETTLE 仍匹配不到代理行 → 定为直连并记住（U_DIRECT）。
-        不记直连时每轮都对着账本重查；不跳过直连时，之后才出现的同 token 代理行会把它
-        顶替成已入账，尾部费用凭空少一截（这里账本 +0.5 而尾部 0.0075 消失）。"""
+    def test_delayed_proxy_replaces_estimate(self):
+        """超过旧的 15 分钟阈值后仍然核对同会话的延迟账单。"""
         now = int(time.time())
         db = self.make_db(now)
-        ts = now - self.t.PROXY_SETTLE - 60
+        ts = now - 960
         tp = self.write('dr.jsonl', [line('m1', 1000, 100, 'end_turn', ts=iso_utc(ts))])
         self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
-        self.assertEqual(self.state('r1')['unl']['m1'][self.t.U_DIRECT], 1,
-                         '久未匹配的消息没有被定为直连')
+        self.assertIn('m1', self.state('r1')['unl'])
         c = sqlite3.connect(db)                    # 直连消息之后才补记的代理行
         c.execute("insert into proxy_request_logs values('p1', 'r1', 'B', 'claude', 'proxy', 200, ?, "
                   "1000, 100, 0, 0, '0.5')", (ts,))
         c.commit()
         c.close()
         out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
-        self.assertIn('m1', self.state('r1')['unl'], '直连消息又被代理行顶替成已入账')
-        self.assertAlmostEqual(float(out[IDX['rcost']]), 30 + 0.5 + (1000 * 5 + 100 * 25) / 1e6,
-                               places=6, msg='直连消息的尾部费用没有保留')
+        self.assertNotIn('m1', self.state('r1')['unl'])
+        self.assertEqual(out[IDX['rcost']], '30.5000')
 
     def test_lone_surrogate_message_id_does_not_break_ledger(self):
         """JSON 里的 "\\ud800" 不能编码成 UTF-8，绑定 sqlite 会抛 UnicodeEncodeError；
@@ -1290,7 +1291,7 @@ class Relay(Base):
             conn.execute("update proxy_request_logs set total_cost_usd = '1e999'")
         tp = self.write('direct.jsonl', [line('d', 4, 8, 'end_turn', ts=iso_utc(now - 1800))])
         self.run_tok(tp, 'r1', f'relay={db}')
-        self.assertEqual(self.state('r1')['unl']['d'][self.t.U_DIRECT], 0)
+        self.assertIn('d', self.state('r1')['unl'])
 
     def test_ledger_adds_decimal_amounts_before_rounding_to_cents(self):
         now = int(time.time())
@@ -1314,7 +1315,7 @@ class Relay(Base):
             self.assertEqual(out[IDX[key]], '1.23496')
 
     def test_large_per_million_price_has_finite_message_cost(self):
-        self.assertAlmostEqual(self.t.msg_cost([1e300, 0, 0, 0], ['m', 10**9, 0, 0, 0, 0, 0, 0]) / 1e303, 1)
+        self.assertAlmostEqual(self.t.msg_cost([1e300, 0, 0, 0], ['m', 10**9, 0, 0, 0, 0, 0, 0]) / Decimal('1e303'), 1)
 
     def test_nonfinite_tail_cost_hides_ledger_fields(self):
         """账本费用超出可表示范围时隐藏相关字段。"""
@@ -1598,7 +1599,7 @@ class Relay(Base):
                                msg='1h 缓存写入应按 6.25 × 1.6 = $10/M')
         self.assertAlmostEqual(priced(0, 0, 0, 0, 0), 0.0, places=9)
         self.assertAlmostEqual(priced(1000, 100, 2000, 0, 0),
-                               (1000 * 5 + 100 * 25 + 2000 * 0.5) / 1e6, places=9)
+                               Decimal('0.0085'), places=9)
         self.assertAlmostEqual(priced(0, 0, 0, 1000000, 3000000), 10.0, places=6,
                                msg='cw1 超过 cw 时应按 cw 截住，不能算出负数')
 
@@ -1621,9 +1622,7 @@ class Relay(Base):
         self.assertAlmostEqual(float(out[IDX['rcost']]), 30.0, places=6,
                                msg='无价格的消息不能凭空折算出花费')
 
-    def test_tail_unpriced_only_counts_messages_with_input_or_output(self):
-        """尾部未计价只算 in + out > 0：只有缓存 token（如纯缓存读）的消息没有任何可折算的
-        主 token，算进未计价会让 `+` 下限标记凭空出现、且没有任何花费能对上。"""
+    def test_cache_only_usage_with_unknown_price_is_unpriced(self):
         now = int(time.time())
         db = self.make_db(now)
         o = json.loads(line('m0', 0, 0, 'end_turn', ts=iso_utc(now - 60)))
@@ -1631,7 +1630,7 @@ class Relay(Base):
         o['message']['model'] = 'mystery-9'       # 价格表里查不到，且 in + out = 0
         tp = self.write('u0.jsonl', [json.dumps(o)])
         out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
-        self.assertEqual(out[IDX['runpriced']], '0', '纯缓存消息被算进了未计价条数')
+        self.assertEqual(out[IDX['runpriced']], '1', '纯缓存消息也有费用')
 
     def test_tail_today_excludes_messages_before_local_midnight(self):
         """今日尾部只算本地零点之后的消息：昨天（甚至更早）未入账的消息属于昨日花费，
@@ -1781,7 +1780,7 @@ class DailyLimit(Base):
 
         with mock.patch.object(self.t.sqlite3, 'connect', trace):
             result = self.t.relay_ledger(db, 'sess', {'unl': {}}, now, *self.t.day_bounds(now))
-        self.assertEqual((result['today_cur'], result['today_global']), (5.005, 42.005))
+        self.assertEqual((result['today_cur'], result['today_global']), (Decimal('5.005'), Decimal('42.005')))
         self.assertEqual(sum('created_at >=' in q for q in queries), 1, queries)
         self.assertEqual(sum('FROM usage_daily_rollups' in q for q in queries), 1, queries)
 
@@ -1938,7 +1937,7 @@ class DailyLimit(Base):
                          "200,?,0,0,0,0,'19')", (tomorrow,))
         st = {'unl': {'pending': ['claude-opus-5-5', 1000, 100, 0, 0, 0, tomorrow, False]}}
         result = self.t.relay_ledger(db, 'sess', st, now, midnight, tomorrow)
-        self.assertAlmostEqual(result['cost'], 24.0075)
+        self.assertEqual(result['cost'], Decimal('24.0075'))
         self.assertEqual(result['today_cur'], 5)
         self.assertEqual(result['today_global'], 42)
 

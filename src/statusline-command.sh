@@ -58,7 +58,7 @@
 #   都没有 → 按订阅处理（订阅会话首个 API 响应之前还没有 rate_limits）。
 #   - 订阅：显示 $x——Claude Code 按标价估算的【等价价值】，订阅用户并不为它付费。
 #   - 中转站：CC Switch 账本 + 尚未入账的尾部（实时），由 statusline-tokens.py 计算。
-#     账本两源（代理行 / 会话日志行）互补、已由 CC Switch 去重；尾部按 CC Switch 的价格表
+#     账本与尾部按会话身份一对一核对，候选归属不明时标 ?。尾部按 CC Switch 的价格表
 #     与计价规则自算。有未计价消息（模型不在价格表）时显示「$x+」下限。另显示今日
 #     中转站花费（无标签，紧跟在会话费用之后）；CC Switch 给当前供应商设了日限额
 #     （providers.meta.limitDailyUsd，旧库回落 limit_daily_usd 列）时显示「$x/$限额」。
@@ -182,7 +182,7 @@ fi
 umask 077
 unset CDPATH   # 相对工作目录按调用位置解析，忽略交互 shell 的目录搜索路径
 
-VERSION=1.1.0           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
+VERSION=1.2.0           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
 # ── 可调参数 ────────────────────────────────────────────────────────────
 THEME=auto               # auto | tokyonight | dracula | catppuccin | onedark | nord
 GLYPHS=nerd              # nerd | ascii（终端字体没有 Nerd Font 时用 ascii）
@@ -210,9 +210,9 @@ PALETTE_V=5              # 色板缓存格式版本：theme.py 新增 / 改名�
                          # v5：新增 X_*（256 色复核后的备用色号）
 JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
-TOK_V=3                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
+TOK_V=4                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
-TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate "
+TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -811,7 +811,11 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
     (if ($sl.used_percentage | num) == null or ($sl.resets_at | num) == null or $sl.period == null then "-"
      else "\($sl.used_percentage),\($sl.resets_at + 0),\($sl.period)" end),
     ($sl.period // "-"),
-    ($sl.used_usd | usd),
+    # 网关金额更新慢于百分比。跨越用尽边界或相差超过一个百分点时只显示当前百分比。
+    (if ($sl.used_usd | nn) != null and ($sl.limit_usd | nn) > 0 and ($sl.used_percentage | num) != null
+          and ((($sl.used_usd >= $sl.limit_usd) != ($sl.used_percentage >= 100))
+               or (($sl.used_usd / $sl.limit_usd * 100 - $sl.used_percentage) | fabs) > 1)
+     then "-" else ($sl.used_usd | usd) end),
     (if ($sl.limit_usd | nn) == null or $sl.limit_usd <= 0 then "-" else ($sl.limit_usd | usd) end)
   ] | map(tostring | gsub("[\t\n]"; " ") | gsub("\\p{Cc}"; "")   # 约束 16：按 Unicode 剔除控制字符（含 C1，
          | if . == "" then "-" else . end)                         # C locale 下 bash 的 [[:cntrl:]] 认不出）；空串也占位
@@ -947,9 +951,29 @@ check_window() {  # 当前百分比、当前标识、缓存标识、等级变量
 check_window "$q5" "${q5arg#*,}" "$q5reset" q5lv q5out
 check_window "$q7" "${q7arg#*,}" "$q7reset" q7lv q7out
 check_window "$sp" "${sparg#*,}" "$spwindow" splv spout
+# 预测用绝对时间。过期预测不代表已用尽，同时清除旧告警，百分比仍由当前帧决定。
+refresh_eta() {
+  local deadline=$1 level=$2 output=$3 secs label
+  [ -n "$deadline" ] && [ -n "${!output}" ] || return 0
+  if [[ ! $deadline =~ ^[0-9]{1,12}$ ]] || (( 10#$deadline <= now || 10#$deadline > now + 31536000 )); then
+    printf -v "$output" '%s' ''
+    printf -v "$level" '%s' ''
+    return 0
+  fi
+  secs=$((10#$deadline - now))
+  if (( secs < 60 )); then label=${secs}s
+  elif (( secs < 3600 )); then label=$((secs/60))m
+  elif (( secs < 86400 )); then printf -v label '%dh%02dm' "$((secs/3600))" "$((secs%3600/60))"
+  else label="$((secs/86400))d$((secs%86400/3600))h"; fi
+  printf -v "$output" '%s' "$label"
+}
+refresh_eta "$q5eta" q5lv q5out
+refresh_eta "$q7eta" q7lv q7out
+refresh_eta "$speta" splv spout
+refresh_eta "$deta" dlv dout
 if [ -n "$rdate" ]; then
   printf -v today '%(%Y%m%d)T' "$now"
-  [ "$rdate" = "$today" ] || { r_today=""; r_limit=""; dlv=""; dout=""; }
+  [ "$rdate" = "$today" ] || { r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; }
 fi
 # rate 与同一份缓存里的 rcost 同源。模式刚切换时隐藏另一种口径的速率。
 if [ "$mode" = sub ]; then
@@ -1330,19 +1354,22 @@ fi
 [[ -z $p_rate || $p_rate =~ ^\$[0-9]{1,6}(\.[0-9]+)?/h$ ]] || p_rate=""
 if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   money "$r_cost"; c=$MONEY; [ -n "$c" ] && [ "${r_unpriced:-0}" -gt 0 ] 2>/dev/null && c="${c}+"
+  [ -n "$c" ] && [ "$r_uncertain" = 1 ] && c="${c}?"
   item cost usd ACC "$c"
   item rate usd SEC "${c:+$p_rate}"
-  # 网关花费限额优先于 CC Switch 日限额（见下）。按日的网关限额与「今日」说的是同一件事，只留
+  # 网关花费限额优先于 CC Switch 日限额（见下）。按日的网关限额标 UTC，仅保留
   # 限额那一项；按周 / 按月（或周期未知）时今日金额照常显示，否则看不到今天花了多少
   if [ -n "$sp" ] && [ "$spper" = daily ]; then
     :
   elif [ -n "$r_today" ]; then
-    money "$r_today"; t1=$MONEY; money "$r_limit"
+    if [ -n "$sp" ] && [ -n "$r_global" ]; then money "$r_global"; else money "$r_today"; fi
+    t1=$MONEY; money "$r_limit"
     if [ -n "$t1" ] && [ -z "$sp" ] && [ -n "$MONEY" ]; then
       pl "$dlv"; item day day "$R" "${t1}/${MONEY}"
       al "$dlv"; outtxt "$dout"; item dout day "$R" "$OT" "!"
       risky "$dlv" && NODROP[day]=1
     else
+      [ -n "$t1" ] && [ "$r_uncertain" = 1 ] && t1="${t1}?"
       item today usd SEC "$t1"
     fi
   fi
@@ -1355,7 +1382,7 @@ fi
 # 网关花费限额 rate_limits.spend_limit：今日 / 本周 / 本月 $已用/$限额，
 # 缺美元时显示百分比；着色与 5h / 7d 同规则，节奏由 statusline-tokens.py 按 period 窗口外推
 if [ -n "$sp" ]; then
-  case "$spper" in daily) pn=今日 ;; weekly) pn=本周 ;; monthly) pn=本月 ;; *) pn=限额 ;; esac
+  case "$spper" in daily) pn="UTC 今日" ;; weekly) pn=本周 ;; monthly) pn=本月 ;; *) pn=限额 ;; esac
   t1=""
   if [ -n "$spusd" ] && [ -n "$splim" ]; then
     money "$spusd"; t1=$MONEY; money "$splim"

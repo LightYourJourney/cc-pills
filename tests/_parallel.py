@@ -23,7 +23,7 @@ def _mods(name, default):
 PARALLEL = _mods('CCP_PARALLEL', ['test_render', 'test_theme', 'test_cache',
                                   'test_freshness', 'test_install', 'test_doctor', 'test_parallel',
                                   'test_infra'])
-SERIAL = _mods('CCP_SERIAL', ['test_tokens', 'test_subagent'])
+SERIAL = _mods('CCP_SERIAL', ['test_tokens', 'test_accounting', 'test_subagent'])
 
 
 def test_ids(mods):

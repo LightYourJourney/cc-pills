@@ -24,18 +24,13 @@
      （滑动窗口反而更跳：单笔花费进出窗口即阶跃）。
   3. 主对话 compact 次数（主 transcript 的 system/compact_boundary 且非 sidechain）。
   4. 中转站会话花费 =【CC Switch 账本】+【尚未入账的尾部】。
-     账本 = proxy_request_logs 中本会话的全部行。代理行（data_source='proxy'，上游模型价
-     × 供应商倍率，实时）与会话日志行（'session_log'，CC Switch 每 10 分钟回扫 transcript
-     补记直连请求，倍率恒为 1）两源互补——CC Switch 写会话日志前按「四种 token 全等、2xx、
-     ±10 分钟」与代理行去重（usage_stats.rs has_matching_proxy_usage_log）。
-     尾部 = transcript 中 request_id「session:<message.id>」不在账本、且匹配不到代理行的
-     消息，用 CC Switch 的价格表与计价规则自算（calculator.rs：1h 缓存写入按 5m 单价 ×1.6；
-     会话日志路径倍率 1），故显示值实时，且在 CC Switch 下一轮同步后与其用量页一致。
-     CC Switch 只保留约 30 天：早于库内最早记录的消息不计入尾部、直接移出未入账集合，
-     与用量页同口径（否则老会话一旦重建状态，会把已被清掉的消息当未入账重新自算）。
+     只读取本会话 Claude 账单。先按 session:<message.id> 匹配，再将成功代理请求与
+     四种 token 相同且时间相差不超过 10 分钟的消息按时间顺序一对一匹配。
+     缺少会话归属的候选不抵扣，标 ?。每轮重放最近 30 天的候选，允许迟到账单和删除。
+     未入账尾部用 Decimal 按价格表自算（1h 写入按 5m 价格 ×1.6）。与上游用量页可有差异。
      今日分三个口径（2026-10-29 与 CC Switch 4.0.21 check_provider_limits 对齐）：
        global = 本地零点以来全部 Claude 明细（含无头会话）+ 当日汇总 + 本会话尾部；Codex 不计。
-                没有日限额时，today 项显示它。
+                没有日限额或网关周/月限额覆盖供应商日限额时，today 项显示它。
        cur    = 当前供应商可归属 = provider_id=当前供应商 的 proxy 明细 + 当日 rollup。
                 有日限额时，日限额项与「out」用它做分子（上游同口径）。
        unattr = global - cur = 其它供应商 + provider_id='_session' 的会话日志 + 尾部。
@@ -59,7 +54,7 @@
      24h 连续外推一整周会系统性高估（实测：开窗 6.9h 用 30% 即被判「16 小时后用完」）。
 
   6. 会话级缓存命中率 = cache 读 ÷（input + cache 读 + cache 写），由 1 的累计量算出。
-     有输入或缓存写入的消息缺少有效缓存读取量时，整场会话的累计比例未知。主栏回退到
+     输入分母所需的任一计数缺失时，整场会话的累计比例未知。主栏回退到
      stdin 的 prompt_cache.hit_ratio 并标「进程」；两者皆未知时隐藏。
 
 输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个 FIELDS 指标；拿不到的指标整行不写（不用占位符）。
@@ -88,10 +83,10 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
   4. 同一 API 响应会以多行重复出现（每内容块一行），后写的行会修正 usage（首行可为全 0
      占位）。去重按 message.id（CC Switch session_usage.rs:831 同规则）：新行有 stop_reason
      而旧行没有 → 替换；两者同有或同无 → 取 output 更大者；同优先级、其余用量相同时
-     允许补全缺失的缓存读取量。按差值修正总量；pending 映射 FIFO 上限 PEND_KEEP，
-     挤出的贡献冻结。
+     允许补全缺失用量和计价信息。按差值修正总量，热队列之外的消息保留在 history 中，
+     两层索引共享身份，支持跨文件、跨刷新和延迟修正。
   5. 状态版本只认文件自身的 v：EMPTY 自带 v，先 update 再判版本恒为真。
-  6. 每个文件记录设备号、inode 和游标前 FP_BYTES 字节的 crc32；文件被替换、变短或指纹改变时，
+  6. 每个文件记录设备号、inode、分块及游标前 FP_BYTES 字节的 CRC32；文件被替换、变短或指纹改变时，
      整体重扫。已记账的文件消失（subagent 目录被清理）同样整体重扫，总量只算还在的文件。
   7. 只读打开 CC Switch 数据库（mode=ro），且只在中转站模式下访问。
   8. 预筛子串只用来跳过不相干的行：含 "compact_boundary" 的行先确认真是 compact 行才跳过，
@@ -103,9 +98,10 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
      已缓冲的前几行照常刷出，bash 侧就拿半截输出覆盖了完整的旧缓存（12-10）。
 """
 import calendar
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict, deque
+from itertools import chain
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import glob
 import json
 import math
@@ -128,17 +124,17 @@ TOK_MAX = 2 ** 53
 SUM_MAX = 2 ** 100
 MODEL_MAX = 1024              # 限制查价候选展开和 SQLite LIKE 模式的长度，超长模型记为未计价。
 FP_BYTES = 64                 # 尾部指纹字节数（约束 6）
-STATE_V = 12                  # v12 按完整会话身份隔离断点，旧断点可能归属不明
+STATE_V = 13                  # 重建跨文件身份索引、可重放账本与历史校验信息
 PROXY_DEDUP_WINDOW = 600      # 与 CC Switch SESSION_PROXY_DEDUP_WINDOW_SECONDS 一致
-PROXY_SETTLE = 900            # 消息发出超过此秒数仍匹配不到代理行，不再反复查
+TAIL_AGE = 30 * 86400         # 仅约束自算尾部。已入账的明细照常计入。
 
 # 各追踪器：(EWMA 半衰期秒, 预热秒)
 TRACK = {'cost': (1200, 120), 'q5': (900, 300), 'day': (600, 120), 'sp': (900, 300)}
 # 额度窗口：(窗口秒数, 窗口均速至少需已过的秒数, 是否并用近期速率)
 WINDOW = {'q5': (18000, 1800, True), 'q7': (604800, 86400, False)}
-# 网关花费限额按 period 取窗口（月按 30 天）；日限额并用近期速率，周 / 月同 7d 只用窗口均速
+# 网关花费限额按 period 取窗口（月按 UTC 自然月）；日限额并用近期速率，周 / 月同 7d 只用窗口均速
 SP_WINDOW = {'daily': (86400, 1800, True), 'weekly': (604800, 86400, False),
-             'monthly': (2592000, 86400, False)}
+             'monthly': (None, 86400, False)}
 # 预计用完倒计时短于此值即判 bad（「很快用完」）
 URGENT = {'q5': 1800, 'q7': 21600, 'day': 3600, 'sp': 3600}
 EXHAUSTED = '用尽'            # 已用 ≥ 100% 时的「用完倒计时」段
@@ -148,16 +144,16 @@ TMP = os.environ.get('CLAUDE_SL_TMP') or os.path.join(
 RESET_DROP = 0.5              # 追踪值回落超过一半才视为重置；小幅回落（重启后费用重算）只更新基准
 
 EMPTY = {'v': STATE_V, 'files': {}, 'in': 0, 'out': 0, 'cw': 0, 'cr': 0,
-         'unknown_reads': 0, 'comp': 0, 'pend': [], 'trk': {}, 'unl': {}}
+         'unknown_reads': 0, 'comp': 0, 'pend': [], 'trk': {}, 'unl': {}, 'matched': {}, 'anonymous': 0, 'history': {}, 'missing': {}}
 KEYS = ('in', 'out', 'cw', 'cr', 'unknown_reads')
 # st['unl'][message.id] 的列（状态文件里按位置存，改顺序要升 STATE_V）
-U_MODEL, U_IN, U_OUT, U_CR, U_CW, U_CW1, U_TS, U_DIRECT = range(8)
+U_MODEL, U_IN, U_OUT, U_CR, U_CW, U_CW1, U_TS, U_INCOMPLETE = range(8)
 # 状态文件的临时名：落在 .claude-sl-* 下，被杀进程的遗留由主栏每日清理收走
 TMP_PREFIX = '.claude-sl-state.'
 # 输出的键（各自一行「键=值」）；bash 侧的 TOK_MAP 要认全这些键，由 tests/test_tokens.py 的契约测试守护
 FIELDS = ('in', 'out', 'rate', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
           'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0',
-          'q5reset', 'q7reset', 'spwindow', 'rdate')
+          'q5reset', 'q7reset', 'spwindow', 'rdate', 'rglobal', 'runcertain', 'q5eta', 'q7eta', 'deta', 'speta')
 
 
 def fmt(n):
@@ -189,8 +185,11 @@ def fmt_usd(r):
 
 def ledger_amount(value):
     """缓存保留账本金额的有效小数，显示到分时才舍入。兼容旧缓存的四位小数写法。"""
-    whole, _, fraction = format(Decimal(str(value)), 'f').partition('.')
-    return whole + '.' + fraction.ljust(4, '0')
+    amount = Decimal(str(value))
+    if amount.adjusted() < -60:
+        return '0.0000'
+    whole, _, fraction = format(amount, 'f').partition('.')
+    return whole + '.' + fraction.rstrip('0').ljust(4, '0')
 
 
 def argv_text(s):
@@ -236,6 +235,42 @@ def transcript_files(path):
     return [path] + sorted(subs)
 
 
+VERIFY_BLOCK = 256 * 1024
+
+
+def record_blocks(fs, data):
+    """对已消费的前缀按固定大小累计 CRC，不保存日志正文。"""
+    checks = fs.setdefault('blocks', [])
+    offset = fs['off']
+    view = memoryview(data)
+    while view:
+        within = offset % VERIFY_BLOCK
+        if not within:
+            checks.append(0)
+        part = view[:VERIFY_BLOCK - within]
+        checks[-1] = zlib.crc32(part, checks[-1])
+        offset += len(part)
+        view = view[len(part):]
+    fs['off'] = offset
+
+
+def prefix_ok_at(path, fs, size):
+    """小日志追加时核对完整旧前缀，大日志每轮轮换核对一个区块。"""
+    off = fs['off']
+    blocks = fs.get('blocks', [])
+    if not isinstance(blocks, list) or len(blocks) != (off + VERIFY_BLOCK - 1) // VERIFY_BLOCK:
+        return False
+    if not blocks or (len(blocks) == 1 and size == off):
+        return True
+    index = fs.get('verify', 0)
+    if not nn_int(index) or index >= len(blocks):
+        return False
+    fs['verify'] = (index + 1) % len(blocks)
+    with open(path, 'rb') as f:
+        f.seek(index * VERIFY_BLOCK)
+        return zlib.crc32(f.read(min(VERIFY_BLOCK, off - f.tell()))) == blocks[index]
+
+
 def tail_fp(path, off):
     if off <= 0:
         return 0
@@ -276,8 +311,8 @@ def parse_ts(s):
             try:
                 stamp = datetime.strptime(wall + zone, '%Y-%m-%dT%H:%M:%S%z')
             except ValueError:
-                # 认不出的后缀（如「 UTC」）按 UTC 读前 19 位：返回 None 时调用方改用扫描时刻，
-                # 旧消息会被当成刚发生，躲过「早于库内最早记录不自算」并计进今日
+                # 认不出的后缀（如「 UTC」）按 UTC 读前 19 位。
+                # 已知 UTC 墙钟仍可用于费用日期归属
                 pass
         if stamp is None:
             stamp = datetime.fromisoformat(wall)
@@ -298,16 +333,16 @@ def scan_chunk(path, fs, st, pend, main, track_unl):
     if skip_prefix:
         first = raw.find(b'\n')
         if first < 0:
-            fs['off'] += len(raw)
+            record_blocks(fs, raw)
             return caught_up
-        fs['off'] += first + 1
+        record_blocks(fs, raw[:first + 1])
         raw = raw[first + 1:]
     nl = raw.rfind(b'\n')                      # 末尾不完整行留给下次
     if nl < 0 and len(raw) == MAX_CHUNK:       # 单行占满一整片：跳过，否则游标永不前进
-        fs['off'] += len(raw)
+        record_blocks(fs, raw)
         return False
     raw = raw[:nl + 1] if nl >= 0 else b''
-    fs['off'] += len(raw)
+    record_blocks(fs, raw)
 
     for line in raw.split(b'\n'):
         obj = None
@@ -337,16 +372,18 @@ def scan_chunk(path, fs, st, pend, main, track_unl):
         # 守卫之外的意外（将来加字段漏了守卫）只丢这一行，不会留下改了一半的状态
         try:
             u = msg['usage']
-            inp = nonneg(u.get('input_tokens'))
-            cw = nonneg(u.get('cache_creation_input_tokens'))
+            inp = nonneg(u.get('input_tokens'), None)
+            cw = nonneg(u.get('cache_creation_input_tokens'), None)
             cr = nonneg(u.get('cache_read_input_tokens'), None)
-            unknown_read = cr is None and (inp > 0 or cw > 0)
-            vals = (inp, nonneg(u.get('output_tokens')), cw, cr or 0, int(unknown_read))
+            out = nonneg(u.get('output_tokens'), None)
+            missing = (int(cr is None and bool(inp or cw)) | (2 if inp is None else 0)
+                       | (4 if cw is None else 0) | (8 if out is None else 0))
+            vals = (inp or 0, out or 0, cw or 0, cr or 0, int(bool(missing & 7)))
             stop = msg.get('stop_reason') is not None
             mid = msg.get('id')
             mid = mid if isinstance(mid, str) and utf8_ok(mid) else None
             row = None
-            if track_unl and mid and any(vals):    # 中转站：未入账集合的一行（零用量的合成消息不记）
+            if track_unl and mid and any(vals[:4]):    # 中转站：未入账集合的一行（零用量的合成消息不记）
                 cc = u.get('cache_creation')
                 cw1 = nonneg(cc.get('ephemeral_1h_input_tokens')) if isinstance(cc, dict) else 0
                 model = msg.get('model')
@@ -354,33 +391,59 @@ def scan_chunk(path, fs, st, pend, main, track_unl):
                 if not isinstance(model, str) or len(model) > MODEL_MAX or not utf8_ok(model):
                     model = ''
                 row = [model, vals[0], vals[1], vals[3], vals[2],
-                       cw1, time.time() if stamp is None else stamp, 0]
+                       cw1, -1 if stamp is None else stamp, int(bool(missing))]
         except Exception:
             continue
-        # 消息数：同一个 message.id 的行在 transcript 里连续出现（本机实测非连续复现 0 次），
-        # 按 id 变化计数即精确值——不必存 id 表，状态只多两个标量
-        if mid and mid != fs.get('last_id'):
-            fs['last_id'] = mid
-            fs['msgs'] = fs.get('msgs', 0) + 1
-        if mid and mid in pend:                # 约束 4：stop_reason 优先，其次 output 最大
-            old, ostop = pend[mid]
-            # 同一优先级、其它用量相同时，允许后续块补全此前缺失的读取量（含显式零）。
-            fills_read = old[4] and cr is not None and vals[:3] == tuple(old[:3])
-            if not ((stop and not ostop) or (stop == ostop and (vals[1] > old[1] or fills_read))):
+        history = st['history']
+        prior = (pend.get(mid) or history.get(mid)) if mid else None
+        if prior:
+            old, ostop = prior
+            previous = st['unl'].get(mid) or st['matched'].get(mid)
+            if (stop, vals[1]) < (ostop, old[1]):
                 continue
+            if row and previous and row[U_CW] == previous[U_CW]:
+                # 后续内容块可能只更新输出，沿用已有的 1h 写入明细。
+                row[U_CW1] = row[U_CW1] or previous[U_CW1]
+            if (stop, vals[1]) == (ostop, old[1]):
+                # 同优先级只补全缺失字段，不用冲突的已知读数覆盖旧值。
+                mask = st['missing'].get(mid, 0)
+                if any(not (mask | missing) & bit and v != o
+                       for bit, v, o in zip((2, 8, 4, 1), vals, old)):
+                    continue
+                if missing & ~mask:
+                    continue
+                if row and previous:
+                    row[U_MODEL] = row[U_MODEL] or previous[U_MODEL]
+                    if previous[U_TS] >= 0:
+                        row[U_TS] = previous[U_TS]
+                if missing == mask and (not row or row == previous):
+                    continue
             for k, nv, ov in zip(KEYS, vals, old):
                 st[k] += nv - ov
         else:
             for k, v in zip(KEYS, vals):
                 st[k] += v
+            if mid:
+                fs['last_id'] = mid
+                fs['msgs'] = fs.get('msgs', 0) + 1
+            elif track_unl and any(vals[:4]):
+                st['anonymous'] += 1
         if mid:
+            if missing:
+                st['missing'][mid] = missing
+            else:
+                st['missing'].pop(mid, None)
+            history.pop(mid, None)
             pend[mid] = (vals, stop)
             if len(pend) > PEND_KEEP:
-                pend.popitem(last=False)
-            if row:
-                st['unl'][mid] = row
-            elif track_unl:
-                st['unl'].pop(mid, None)
+                key, record = pend.popitem(last=False)
+                history[key] = record
+            if track_unl:
+                st['matched'].pop(mid, None)
+                if row:
+                    st['unl'][mid] = row
+                else:
+                    st['unl'].pop(mid, None)
     return caught_up
 
 
@@ -485,10 +548,10 @@ def find_pricing(conn, model, cache):
     prices = None
     if row:
         try:
-            vals = [float(x) for x in row]
+            vals = [Decimal(str(x)) for x in row]
             if all(math.isfinite(x) and x >= 0 for x in vals):
                 prices = vals
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, InvalidOperation):
             prices = None
     cache[model] = prices
     return cache[model]
@@ -498,20 +561,16 @@ def msg_cost(p, e):
     """calculator.rs 的 Claude 语义：input 不含缓存；1h 缓存写入按 5m 单价 ×1.6；倍率 1。"""
     inp, out, cr, cw, cw1 = e[U_IN:U_CW1 + 1]
     cw1 = min(cw1, cw)
-    # 单价以百万 token 为单位，先换算用量，避免最终金额有限但中间乘积溢出。
-    return (inp / 1e6 * p[0] + out / 1e6 * p[1] + cr / 1e6 * p[2]
-            + ((cw - cw1) + cw1 * 1.6) / 1e6 * p[3])
+    pi, po, pr, pw = (x if isinstance(x, Decimal) else Decimal(str(x)) for x in p)
+    return (inp*pi + out*po + cr*pr + (cw - cw1 + cw1*Decimal('1.6'))*pw) / 1_000_000
 
 
 def _limit_usd(v):
-    """限额字符串 → 正数；空 / 布尔 / 非数字 / 0 与负数视为未设置（不猜）。"""
-    if isinstance(v, bool):
-        return None
     try:
-        f = float(v)
-    except (TypeError, ValueError, OverflowError):   # 401 位整数：float() 抛 OverflowError
+        amount = Decimal(str(v))
+    except InvalidOperation:
         return None
-    return f if math.isfinite(f) and f > 0 else None
+    return amount if amount.is_finite() and amount > 0 and 0 < float(amount) < math.inf else None
 
 
 def current_rows(conn):
@@ -539,7 +598,7 @@ def limit_state(col, meta):
     lim = col
     if meta:
         try:
-            m = json.loads(meta)
+            m = json.loads(meta, parse_float=Decimal)
         except Exception:
             return 'bad', None
         if not isinstance(m, dict):
@@ -602,11 +661,11 @@ def _decimal_usd(value):
 
 
 def _ledger_sum(v):
-    """合并明细、汇总与尾部后才转为速率计算使用的浮点数。非有限总额按读库失败处理。"""
+    """金额一直保留十进制，拒绝速率计算无法表示的总额。"""
     f = float(v)
     if not math.isfinite(f):
         raise ValueError('nonfinite ledger sum')
-    return f
+    return v
 
 
 def daily_amounts(conn, query, params, pid, initial=Decimal(0)):
@@ -645,63 +704,100 @@ def today_totals(conn, pid, midnight, next_midnight, day, tail):
     return _ledger_sum(total), _ledger_sum(current) if current is not None else None
 
 
+def reconcile(conn, sid, rows):
+    """先按明确身份匹配，再按四种用量分组，时间有序的两端一对一消耗。
+    每轮从同一快照重放，账单延迟写入、删除或换库都不依赖上轮判定。
+    """
+    if not rows:
+        return {}, False
+    signatures = {tuple(e[U_IN:U_CW+1]) for e in rows.values()}
+    proxies = defaultdict(list)
+    exact = set()
+    unidentified = set()
+    unknown = defaultdict(list)
+    # 不为每条消息单独查库。空 session 的候选只作风险提示。
+    query = """SELECT session_id, request_id, created_at, input_tokens, output_tokens,
+                      cache_read_tokens, cache_creation_tokens, COALESCE(data_source,'proxy'), status_code
+               FROM proxy_request_logs WHERE app_type='claude'
+               AND (session_id=? OR session_id IS NULL OR session_id='')"""
+    for owner, rid, ts, inp, out, cr, cw, source, status in conn.execute(query, (sid,)):
+        if isinstance(rid, str) and rid.startswith('session:'):
+            if rid[8:] in rows:
+                (exact if owner == sid else unidentified).add(rid[8:])
+            continue
+        if source != 'proxy' or not num(status) or not 200 <= status < 300 or not num(ts):
+            continue
+        signature = inp, out, cr, cw
+        if signature in signatures:
+            dest = proxies if owner == sid else unknown
+            dest[signature].append(ts)
+
+    groups = defaultdict(list)
+    tail = {}
+    uncertain = False
+    for mid, e in rows.items():
+        if mid in exact:
+            continue
+        if e[U_TS] < 0 or e[U_INCOMPLETE]:
+            uncertain = True
+            tail[mid] = e
+        else:
+            groups[tuple(e[U_IN:U_CW+1])].append((e[U_TS], mid))
+    for key, messages in groups.items():
+        # 所有候选的容差相同，先用最早可选账单，给后面的消息留足匹配空间。
+        known = deque(sorted(proxies[key]))
+        loose = deque(sorted(unknown[key]))
+        previous = None
+        for ts, mid in sorted(messages):
+            low, high = ts - PROXY_DEDUP_WINDOW, ts + PROXY_DEDUP_WINDOW
+            for queue in (known, loose):
+                while queue and queue[0] < low:
+                    queue.popleft()
+            if known and known[0] <= high:
+                previous = known.popleft()
+            else:
+                tail[mid] = rows[mid]
+                if mid in unidentified or (loose and loose[0] <= high) or (previous is not None and previous >= low):
+                    uncertain = True
+    return tail, uncertain
+
+
 def relay_ledger(db, sid, st, now, midnight, next_midnight):
-    """→ dict（会话花费 / 未计价数 / 全局今日 / 当前供应商今日 / 日限额 / 供应商 id），
-    同时把已入账消息移出 st['unl']。"""
-    conn = sqlite3.connect(ro_uri(db), uri=True, timeout=1)   # 约束 7
+    """只读快照内计算会话和本地今日金额，全部成功后提交对账状态。"""
+    conn = sqlite3.connect(ro_uri(db), uri=True, timeout=1)
     try:
-        # 下面几条 SELECT 放进同一个读事务：autocommit 下每条各看各的已提交状态，CC Switch 在
-        # 「是否已入账」与「求和」之间提交一批会话日志时，同一批消息会被账本与自算尾部各算一次
         conn.execute('BEGIN')
-        # 读事务保证查询口径一致。内存里也先保留旧尾部，整轮对账成功再提交改动。
-        unl = st['unl'].copy()
-        ids = list(unl)
-        for i in range(0, len(ids), 500):      # 会话日志已入账：request_id = 'session:<message.id>'
-            chunk = ids[i:i + 500]
-            q = ("SELECT request_id FROM proxy_request_logs WHERE app_type = 'claude' "
-                 "AND request_id IN (%s)" % ','.join('?' * len(chunk)))
-            for (rid,) in conn.execute(q, ['session:' + x for x in chunk]):
-                unl.pop(rid[8:], None)
-        # CC Switch 只保留约 30 天：早于库内最早记录的消息与用量页同口径，不再自算（见文档 4）
-        oldest = conn.execute('SELECT MIN(created_at) FROM proxy_request_logs').fetchone()[0]
-        if oldest is not None:
-            for mid in [m for m, e in unl.items() if e[U_TS] < oldest]:
-                unl.pop(mid)
-        for mid, e in list(unl.items()):       # 代理已记账：按 CC Switch 去重键匹配
-            if e[U_DIRECT]:
-                continue
-            # app_type + COALESCE(data_source) 与索引 idx_request_logs_dedup_lookup_expr 一致：
-            # 每条 19 ms → 0.01 ms（30 万行实测）；且只与 Claude 的代理行匹配
-            hit = conn.execute(
-                "SELECT 1 FROM proxy_request_logs WHERE app_type = 'claude' "
-                "AND COALESCE(data_source, 'proxy') = 'proxy' AND status_code BETWEEN 200 AND 299 "
-                'AND created_at BETWEEN ? AND ? AND input_tokens = ? AND output_tokens = ? '
-                'AND cache_read_tokens = ? AND cache_creation_tokens = ? LIMIT 1',
-                (e[U_TS] - PROXY_DEDUP_WINDOW, e[U_TS] + PROXY_DEDUP_WINDOW,
-                 e[U_IN], e[U_OUT], e[U_CR], e[U_CW])).fetchone()
-            if hit:
-                unl.pop(mid)
-            elif now - e[U_TS] > PROXY_SETTLE:
-                direct = list(e)                      # 久未匹配：暂按直连，只等会话日志入账
-                direct[U_DIRECT] = 1
-                unl[mid] = direct
-        cost, unpriced = Decimal(0), 0
-        for value, used in conn.execute(
-                "SELECT total_cost_usd, input_tokens + output_tokens > 0 FROM proxy_request_logs "
+        rows = {**st.get('matched', {}), **st['unl']}
+        rows = {mid: e for mid, e in rows.items() if e[U_TS] < 0 or e[U_TS] >= now - TAIL_AGE}
+        unl, uncertain = reconcile(conn, sid, rows)
+        cost, unpriced = Decimal(0), st.get('anonymous', 0)
+        # 旧版账本可能没有缓存列。只拼接这里枚举过的固定列名。
+        columns = {r[1] for r in conn.execute('PRAGMA table_info(proxy_request_logs)')}
+        usage = ['input_tokens', 'output_tokens']
+        usage += [k for k in ('cache_read_tokens', 'cache_creation_tokens') if k in columns]
+        used_sql = ' OR '.join(k + ' > 0' for k in usage)
+        last = int(st.get('trk', {}).get('cost', {}).get('lt', now))
+        fresh = Decimal(0)
+        for value, used, stamp in conn.execute(
+                f"SELECT total_cost_usd, {used_sql}, created_at FROM proxy_request_logs "
                 "WHERE session_id = ? AND app_type = 'claude'", (sid,)):
             amount = _decimal_usd(value)
             cost += amount
+            if type(stamp) in (int, float) and last <= stamp <= now:
+                fresh += amount
             if not amount and used:
                 unpriced += 1
         tail_today = Decimal(0)
         cache = {}
         for e in unl.values():
-            p = find_pricing(conn, e[U_MODEL], cache)
-            if p is None:
-                unpriced += 1 if e[U_IN] + e[U_OUT] > 0 else 0
+            prices = find_pricing(conn, e[U_MODEL], cache)
+            if prices is None:
+                unpriced += 1
                 continue
-            c = _decimal_usd(msg_cost(p, e))
+            c = msg_cost(prices, e)
             cost += c
+            if last <= e[U_TS] <= now:
+                fresh += c
             if midnight <= e[U_TS] < next_midnight:
                 tail_today += c
         # 今日费用分三个口径（见文档 4）：
@@ -721,12 +817,15 @@ def relay_ledger(db, sid, st, now, midnight, next_midnight):
         total = _ledger_sum(cost)
         result = {
             'cost': total,
+            'fresh': fresh,
+            'uncertain': uncertain,
             'unpriced': int(unpriced),
             'today_global': today_global,
             'today_cur': cur,
             'limit': lim,
             'provider_id': pid,
         }
+        st['matched'] = {k: v for k, v in rows.items() if k not in unl}
         st['unl'] = unl
         return result
     finally:
@@ -742,9 +841,15 @@ def track(st, key, value, now, epoch=None):
     hl = TRACK[key][0]
     t = st['trk'].get(key)
     if (t is None or t.get('ep') != epoch or value < t['lv'] * RESET_DROP
-            or now < t['t0'] or now < t['lt']):
-        st['trk'][key] = {'ew': 0.0, 'lt': now, 'lv': value, 't0': now, 'ep': epoch}
+            or now < t['t0'] or now < t['lt'] or (key != 'cost' and now - t['lt'] > 900)):
+        st['trk'][key] = {'ew': 0.0, 'lt': now, 'lv': value, 't0': now, 'ep': epoch, 'changes': []}
         return
+    if key != 'cost' and now > t['lt']:
+        # 单次突增不足以代表趋势。仅保留最近两个半衰期内的八次正增量。
+        changes = t.get('changes', [])
+        if value > t['lv']:
+            changes.append([now, value - t['lv']])
+        t['changes'] = [v for v in changes[-8:] if now - v[0] <= 2 * hl]
     if value < t['lv']:                        # 小幅回落：这段时间按斜率 0 衰减，再挪基准
         if now > t['lt']:
             t['ew'] *= math.exp(-(now - t['lt']) * math.log(2) / hl)
@@ -782,22 +887,25 @@ def dur(sec):
     return f'{sec // 86400}d{sec % 86400 // 3600}h'
 
 
-def pace(used, cap, left, rates, th, urgent):
+def pace(used, cap, left, rates, th, urgent, *, deadline=None):
     """额度节奏 → (等级, 用完倒计时)。used/cap 同单位；left = 距重置秒数；
     rates = 可得的速率列表（单位/秒），取最大者外推；分级见文档第 5 条。"""
     if cap <= 0:
         return 'ok', '-'
     if used >= cap:
         return 'bad', EXHAUSTED
-    pct = used / cap * 100
+    high = Decimal(str(used)) * 100 >= Decimal(str(cap)) * Decimal(str(th[1]))
     r = max(rates, default=0)
     # 直接比较两个时长，避免使用量接近上限时，加法舍入把重置后的用尽时间提前。
-    eta_s = (cap - used) / r if r > 0 else None
+    eta_s = float(cap - used) / r if r > 0 else None
     if eta_s is not None and eta_s > left:
         eta_s = None
+    if eta_s is not None and deadline is not None:
+        output, key, sampled = deadline
+        output[key] = str(math.ceil(sampled + eta_s))
     if eta_s is not None and eta_s < urgent:
         lvl = 'bad'
-    elif pct >= th[1]:
+    elif high:
         lvl = 'high'
     elif eta_s is not None:
         lvl = 'warn'
@@ -806,12 +914,32 @@ def pace(used, cap, left, rates, th, urgent):
     return lvl, dur(eta_s) if eta_s is not None else '-'
 
 
-def window_pace(st, key, used, cap, left, el, minel, recent, now, th):
+def window_pace(st, key, used, cap, left, el, minel, recent, now, th, output=None):
     """额度窗口的节奏 → (等级, 用完倒计时)。速率取「窗口均速」（已用 ÷ 窗口已过 el 秒，el 不足
     minel 不算——刚开窗时一笔就能外推成很快用完）与 key 追踪器的近期速率（recent 时）两者，交给 pace。"""
-    rates = [x for x in (used / el if el >= minel and used > 0 else None,
+    if recent:
+        changes = st['trk'].get(key, {}).get('changes', [])
+        deltas = [v for when, v in changes if 0 <= now - when <= 2 * TRACK[key][0]]
+        recent = len(deltas) >= 2 and max(deltas) <= 0.9 * sum(deltas)
+    rates = [x for x in (float(used) / el if el >= minel and used > 0 else None,
                          rate(st, key, now) if recent else None) if x is not None]
-    return pace(used, cap, left, rates, th, URGENT[key])
+    field = 'deta' if key == 'day' else key + 'eta'
+    return pace(used, cap, left, rates, th, URGENT[key],
+                deadline=(output, field, now) if output is not None else None)
+
+
+def forecast(st, kind, pct, reset, now, th, output):
+    """预测百分比窗口。在线状态栏和离线历史回放共用同一算法。"""
+    key = kind if kind in WINDOW else 'sp'
+    win, minel, recent = WINDOW[kind] if key != 'sp' else SP_WINDOW[kind]
+    if win is None:
+        try:
+            previous = time.gmtime(reset - 1)
+            win = calendar.monthrange(previous.tm_year, previous.tm_mon)[1] * 86400
+        except (ValueError, OverflowError, OSError):
+            win = 0
+    left = min(reset - now, win)
+    return window_pace(st, key, pct, 100, left, win - left, minel, recent, now, th, output)
 
 
 def day_bounds(now):
@@ -857,8 +985,12 @@ def valid_state(d):
         return False
     pending_ids = set()
     pending_totals = [0] * len(KEYS)
-    for e in pend:                             # [message.id, [四列用量和读取量缺失标记, stop_reason]]
-        if not (isinstance(e, list) and len(e) == 2 and isinstance(e[0], str) and e[0]
+    if not isinstance(d['history'], dict) or not isinstance(d['missing'], dict):
+        return False
+    if any(not nn_int(mask) or mask > 15 for mask in d['missing'].values()):
+        return False
+    for e in chain(pend, d['history'].items()):                             # [message.id, [四列用量和读取量缺失标记, stop_reason]]
+        if not (isinstance(e, (list, tuple)) and len(e) == 2 and isinstance(e[0], str) and e[0]
                 and isinstance(e[1], list) and len(e[1]) == 2
                 and isinstance(e[1][1], bool)
                 and isinstance(e[1][0], list) and len(e[1][0]) == len(KEYS)
@@ -870,6 +1002,10 @@ def valid_state(d):
         for i, value in enumerate(e[1][0]):
             pending_totals[i] += value
     # 去重替换会从累计量扣回旧块。仍在队列里的用量必须已经包含在累计量中。
+    if files and sum(fs['msgs'] for fs in files.values()) != len(pending_ids):
+        return False
+    if not d['missing'].keys() <= pending_ids:
+        return False
     if any(value > d[key] for key, value in zip(KEYS, pending_totals)):
         return False
     trk = d['trk']
@@ -879,17 +1015,23 @@ def valid_state(d):
         if not (isinstance(t, dict) and all(num(t.get(x)) for x in ('ew', 'lt', 'lv', 't0'))
                 and t['lt'] >= t['t0'] and t['lv'] >= 0):
             return False
+        changes = t.get('changes', [])
+        if not isinstance(changes, list) or len(changes) > 8 or not all(
+                isinstance(pair, list) and len(pair) == 2 and all(num(x) for x in pair)
+                and pair[1] > 0 for pair in changes):
+            return False
     unl = d['unl']
-    if not isinstance(unl, dict):
+    if (not isinstance(unl, dict) or not isinstance(d['matched'], dict) or not nn_int(d['anonymous'])
+            or unl.keys() & d['matched'].keys()):
         return False
-    for mid, row in unl.items():               # 按位置存 8 列，见 U_*
+    for mid, row in chain(unl.items(), d['matched'].items()):               # 按位置存 8 列，见 U_*
         if not (utf8_ok(mid) and isinstance(row, list) and len(row) == 8
                 and isinstance(row[U_MODEL], str) and utf8_ok(row[U_MODEL])
                 and all(nn_int(row[i]) and row[i] < TOK_MAX for i in range(U_IN, U_CW1 + 1))
                 # 时间戳也要上界：10^20 过得了 num()，绑定 sqlite 的 created_at 时抛
                 # OverflowError，账本每轮死在同一处
                 and num(row[U_TS]) and abs(row[U_TS]) < TOK_MAX
-                and isinstance(row[U_DIRECT], (int, bool))):
+                and row[U_INCOMPLETE] in (0, 1)):
             return False
     return True
 
@@ -940,24 +1082,25 @@ def main():
         pass
     file_stats = {p: os.stat(p) for p in transcript_files(path)}
     # 路径移走但旧文件仍在，或首次接入账本时，旧游标不再代表这次要统计的文件与尾部。
-    rebuild_ledger = db and (db != st.get('ledger_db') or st.get('ledger_v') != 1)
+    rebuild_ledger = db and (db != st.get('ledger_db') or st.get('ledger_v') != 2)
     if not st['files'].keys() <= file_stats.keys() or rebuild_ledger:
         st = dict(EMPTY)
     for p, info in file_stats.items():         # 约束 6：替换、变短或游标处的内容变化 → 整体重扫
         fs = st['files'].get(p)
         if fs and (fs.get('file_id') != [info.st_dev, info.st_ino] or info.st_size < fs['off']
                    or (info.st_size == fs['off'] and fs.get('end_mtime_ns', info.st_mtime_ns) != info.st_mtime_ns)
-                   or tail_fp(p, fs['off']) != fs['fp']):
+                   or tail_fp(p, fs['off']) != fs['fp'] or not prefix_ok_at(p, fs, info.st_size)):
             st = dict(EMPTY)
             break
     if hashed:
         st['sid'] = sid
     st['ledger_db'] = db
     if db:
-        st['ledger_v'] = 1  # 旧断点可能按错误时区移除消息，首次升级重建账本尾部
+        st['ledger_v'] = 2
     st['files'] = {k: dict(v) for k, v in st['files'].items()}
     st['trk'] = dict(st['trk'])
-    st['unl'] = dict(st['unl'])
+    for key in ('unl', 'matched', 'history', 'missing'):
+        st[key] = dict(st[key])
     pend = OrderedDict(st['pend'])
 
     def persist(scanned=None):
@@ -1000,10 +1143,15 @@ def main():
         except Exception:
             relay = None
     if relay:
-        track(st, 'cost', relay['cost'], now, epoch='ledger')   # 中转站：$/h 跟账本走（见文档 4）
+        # 历史账单补记、价格修正不属于本次采样区间。先平移旧基线，仅对新发生的增量计速。
+        prior = st['trk'].get('cost')
+        if prior and prior.get('ep') == 'ledger' and now > prior['lt']:
+            base = float(relay['cost'] - relay['fresh'])
+            prior['lv'] = max(prior['lv'], base)
+        track(st, 'cost', float(relay['cost']), now, epoch='ledger')   # 中转站：$/h 跟账本走（见文档 4）
         if relay['limit'] is not None and relay['today_cur'] is not None:
             # 供应商切换 = 新窗口：epoch 带上 provider_id，避免把两家的速率混在一起
-            track(st, 'day', relay['today_cur'], now,
+            track(st, 'day', float(relay['today_cur']), now,
                   epoch=f"{int(midnight)}:{relay['provider_id']}")
     elif cost is not None and not relay_path:          # 中转站模式下不改喂 stdin 费用（口径不同）
         track(st, 'cost', cost, now, epoch='stdin')
@@ -1042,18 +1190,18 @@ def main():
             continue
         used, resets = quota[k]
         d[k + 'reset'] = kv[k].split(',')[1].strip()  # 保留渲染器传来的窗口标识
-        win, minel, recent = WINDOW[k]
-        left = min(resets - now, win)
-        d[k + 'lv'], d[k + 'out'] = window_pace(st, k, used, 100, left, win - left, minel, recent, now, th)
+        d[k + 'lv'], d[k + 'out'] = forecast(st, k, used, resets, now, th, d)
     if relay and relay['limit'] is not None and relay['today_cur'] is not None:
         used, cap = relay['today_cur'], relay['limit']
         # 窗口均速 = 供应商今日已用 ÷ 自零点以来时长（文档 5）。近期速率用 day 追踪器，不并本会话
         # $/h：它可能来自其它供应商或 '_session'，与当前供应商限额不是同一总体
         d['dlv'], d['dout'] = window_pace(st, 'day', used, cap, next_midnight - now, now - midnight,
-                                          1800, True, now, th)
+                                          1800, True, now, th, d)
     else:
         d['dlv'] = d['dout'] = '-'
     d['rdate'] = time.strftime('%Y%m%d', time.localtime(now)) if relay else '-'
+    d['rglobal'] = ledger_amount(relay['today_global']) if relay and relay['today_global'] is not None else '-'
+    d['runcertain'] = '1' if relay and relay['uncertain'] else '-'
     if relay:
         d['rcost'], d['runpriced'] = ledger_amount(relay['cost']), str(relay['unpriced'])
         cur_ok = relay['limit'] is not None and relay['today_cur'] is not None
@@ -1072,16 +1220,14 @@ def main():
         d['hit'] = d['hit0'] = '-'
     if sp and sp[1] > now:                     # 网关花费限额（百分比口径，cap = 100）
         d['spwindow'] = f'{spv[1].strip()},{sp[2]}'
-        win, minel, recent = SP_WINDOW[sp[2]]
-        left = min(sp[1] - now, win)
-        d['splv'], d['spout'] = window_pace(st, 'sp', sp[0], 100, left, win - left, minel, recent, now, th)
+        d['splv'], d['spout'] = forecast(st, sp[2], sp[0], sp[1], now, th, d)
     else:
         d['splv'] = d['spout'] = d['spwindow'] = '-'
-    d['msgs'] = str(sum(fs.get('msgs', 0) for fs in st['files'].values()))   # 消息数（见 1 的计数）
+    d['msgs'] = str(len(pend) + len(st['history']))
     lines = [f"TOK={kv.get('fmt', '0')}"]
     if hashed:
         lines.append(f'sid={sid}')  # 摘要只用于定位，读数仍按完整 ID 核对归属。
-    lines += [f'{f}={d[f]}' for f in FIELDS if d[f] != '-']
+    lines += [f'{f}={d[f]}' for f in FIELDS if d.get(f, '-') != '-']
     # 缓存每行一个字段。多行路径只从会话状态的 JSON 键读取。
     cache_path = '' if '\n' in path or '\r' in path else path
     lines.append(f'tp={argv_text(cache_path)}')

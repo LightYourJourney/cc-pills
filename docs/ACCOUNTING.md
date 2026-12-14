@@ -1,0 +1,66 @@
+# Accounting and forecast checks
+
+[简体中文](ACCOUNTING.zh.md) · [README](../README.md)
+
+## Read the amounts
+
+The relay cost combines this Claude session's ledger entries with a priced estimate of
+its outstanding transcript usage. A trailing `+` means some usage could not be priced.
+A trailing `?` flags uncertainty about attribution, time or usage. If both markers
+appear, the amount may include a duplicate as well as missing charges. A trailing
+`*` identifies Claude Code's fallback estimate when the ledger is unavailable.
+
+The helper reads a single SQLite snapshot. It matches `session:<message.id>` in
+the current session first. Remaining successful proxy entries pair with messages
+in chronological order, at most once each, within ten minutes and with identical
+input, output, cache read and cache write counts. Another session cannot settle
+this session's usage. A plausible entry without a session ID leaves the estimate
+in place and adds `?`. Matching by time and token counts remains a heuristic.
+Totals can differ from CC Switch. Each refresh rechecks matches so a delayed or
+removed entry can change the amount. The 30-day cutoff applies to estimated
+usage with a known date. A missing timestamp cannot establish a local date.
+Model prices and the 1.6 multiplier for one-hour cache writes use decimal arithmetic.
+
+The local daily total includes all Claude providers, daily rollups and this
+session's dated outstanding usage. Other sessions' outstanding usage is unavailable.
+The provider daily limit uses only attributable ledger and rollup amounts.
+A weekly or monthly gateway cap leaves the all-provider daily total visible when
+space permits. The UTC daily cap replaces it. Gateway dollars may lag the percentage.
+The current percentage wins if they disagree on exhaustion or differ by over one
+percentage point. See the [gateway rules](https://code.claude.com/docs/en/claude-apps-gateway-spend-limits)
+and [status line fields](https://code.claude.com/docs/en/statusline).
+
+## Check a forecast
+
+The helper uses UTC calendar months. It considers the recent rate only after warmup
+and at least two positive changes over the last two half-lives. It keeps the latest
+eight changes and ignores the recent rate if one exceeds 90% of their sum.
+A gap over 15 minutes restarts sampling. The window average can still supply a forecast.
+The display counts down to an absolute time and hides an expired prediction until
+fresh data arrives. Only reported exhaustion shows `用尽`.
+
+Replay anonymous, completed windows locally with Python 3.9 or later.
+No history file is collected automatically. Use one JSON object per line, Unix
+seconds for timestamps, and observations in increasing order as time and percent pairs.
+
+```bash
+python3 -I tools/forecast.py <<'JSON'
+{"kind":"q5","reset":19000,"observations":[[4600,50]],"exhausted_at":8200}
+{"kind":"q5","reset":19000,"observations":[[4600,10]],"exhausted_at":null}
+JSON
+```
+
+Use `q5`, `q7`, `daily`, `weekly` or `monthly`. Supply the actual exhaustion time,
+or explicit `null` if the window ended with unused capacity. Omit the field when
+the outcome is unknown. Unknown windows are skipped. Each observation before
+exhaustion is one sample. Mean absolute error and early/late fractions cover matched
+forecasts. False alarms use observations in windows with unused capacity.
+Misses use observations in exhausted windows. Empty denominators return `null`.
+
+## Checkpoints
+
+The v13 checkpoint keeps message IDs and usage across the main and child logs,
+including IDs outside the 4,096-entry hot queue. Disk and memory use grow with
+distinct messages. A rotating 256 KiB checksum complements the cursor fingerprint.
+An earlier in-place edit in a large log may take several refreshes to detect.
+Run `bash run_tests.sh accounting tokens` to exercise reconciliation and replay.
