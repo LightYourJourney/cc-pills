@@ -1733,10 +1733,22 @@ class ProfileIsolation(unittest.TestCase):
                 env = dict(sb.env, CLAUDE_CONFIG_DIR=os.path.join(sb.home, name))
                 args = ['bash', SCRIPT]
                 facts = dict(line.split('=', 1) for line in subprocess.check_output(
-                    args + ['--facts'], env=env, text=True).splitlines() if '=' in line)
+                    args + ['--facts'], env=env, text=True, timeout=15).splitlines() if '=' in line)
                 self.assertEqual(facts['status_page'], 'off')
                 roots.append(facts['slt'])
                 subprocess.run(args + ['--refresh', sb.repo, '-', 'same'], env=env, check=True, timeout=15)
                 self.assertTrue(os.path.isdir(roots[-1]))
                 self.assertFalse(os.path.exists(os.path.join(roots[-1], 'claude-sl-status.try')))
             self.assertNotEqual(roots[0], roots[1])
+
+    def test_explicit_cache_history_works_before_profile_directory_exists(self):
+        """自定义配置目录 + 显式 CLAUDE_SL_TMP：profile 子目录尚未被刷新创建时，
+        --history 也要能读/清本地记录，而不是静默以 1 退出。"""
+        with Sandbox() as sb:
+            root = os.path.join(sb.dir, 'explicit')
+            os.makedirs(root)
+            env = dict(sb.env, CLAUDE_CONFIG_DIR=os.path.join(sb.home, 'profile'), CLAUDE_SL_TMP=root)
+            r = subprocess.run(['bash', SCRIPT, '--history', 'prices'],
+                               capture_output=True, text=True, env=env, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout), {})

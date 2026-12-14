@@ -46,7 +46,7 @@ case "$DEST" in /*) ;; *) DEST=$PWD/$DEST ;; esac
 
 # 诊断自己的阈值（渲染侧没有对应常量）
 PANEL_FAIL_STALE=86400  # 面板写回失败标记超过此秒数视为「此后没有写回尝试」
-FACTS_V=3               # 本工具读得懂的自述格式版本（渲染脚本 --facts 的首行）
+FACTS_V=4               # 本工具读得懂的自述格式版本（渲染脚本 --facts 的首行）
 
 DIR=$PWD
 TRANSCRIPT=""
@@ -146,7 +146,7 @@ load_facts() {  # load_facts <脚本> <变量前缀>
     P_) required='state state_explicit' ;;
     *) required='version bash_min py_min conf conf_readable theme pill_chroma pill_style status_page
                  slt slt_explicit slt_ok theme_cache theme_want palette_usable color_depth theme_ttl
-                 tok_stale status_stale lock_stale tok_v relay_env ccswitch_db' ;;
+                 tok_stale status_stale lock_stale tok_v relay_env cost_source ccswitch_db' ;;
   esac
   for k in $required; do
     case "$facts" in *$'\n'"$k="[!$'\n']*) ;; *) return 1 ;; esac

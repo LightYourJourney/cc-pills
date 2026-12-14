@@ -1886,6 +1886,14 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'SKIP')
         self.assertIn('仓库源文件', r.stdout.splitlines()[0])
 
+    def test_facts_missing_cost_source_fall_back_to_repository(self):
+        """自述版本相符但缺必填键 cost_source（旧格式的键不能按新版含义读）：改问仓库源文件。"""
+        self.sb.install()
+        self.sb.set_installed(lambda src: src.replace(' "cost_source=$COST_SOURCE"', '', 1))
+        r = self.sb.run('--runtime')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('仓库源文件', r.stdout.splitlines()[0])
+
     def test_relative_config_dir_smoke_passes(self):
         """CLAUDE_CONFIG_DIR 是相对路径时，冒烟会先 cd 到临时目录再执行脚本；入口必须把它
         转成绝对路径，否则健康安装被误报冒烟失败。"""

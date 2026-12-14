@@ -349,7 +349,14 @@ fi
 DATA_ROOT="$scope/.cc-pills"
 if [ -n "${CLAUDE_SL_TMP:-}" ]; then DATA_ROOT="$SLT/usage"; fi
 if [ "${1:-}" = --history ]; then
-  if [ -n "${CLAUDE_SL_TMP:-}" ] && [ "$SLT_OK" != 1 ]; then exit 1; fi
+  if [ -n "${CLAUDE_SL_TMP:-}" ]; then
+    # profile 子目录由刷新按需创建；--history 首次调用（尚未刷新）同样创建，而不是静默退出
+    if [ "$SLT_OK" != 1 ] && [ "$scoped" = 1 ] && root_ok "${SLT%/*}"; then
+      mkdir -m 700 "$SLT" 2>/dev/null
+      root_ok "$SLT" && SLT_OK=1
+    fi
+    [ "$SLT_OK" = 1 ] || exit 1
+  fi
   exec python3 -I "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" "${2:-prices}"
 fi
 
@@ -529,7 +536,7 @@ if [ "${1:-}" = --facts ]; then
   slt_explicit=0; [ -n "${CLAUDE_SL_TMP:-}" ] && slt_explicit=1
   relay=0; relay_env && relay=1
   tok_keys=""; for m in $TOK_MAP; do tok_keys="$tok_keys ${m%%:*}"; done
-  printf '%s\n' "cc-pills-facts=3" "version=$VERSION" \
+  printf '%s\n' "cc-pills-facts=4" "version=$VERSION" \
     "bash_min=$((BASH_MIN / 100)).$((BASH_MIN % 100))" "py_min=$PY_MIN" "jq_min=$JQ_MIN" \
     "conf=$SL_CONF" "conf_readable=$CONF_READ" "conf_unknown=${CONF_UNKNOWN# }" "conf_bad=${CONF_BAD# }" \
     "theme=$THEME" "pill_style=$PILL_STYLE" "pill_chroma=$PILL_CHROMA" "status_page=$STATUS_PAGE" \
@@ -693,7 +700,7 @@ if [ "${1:-}" = "--refresh" ]; then
     if [ "$COST_SOURCE" = ccswitch ]; then relayarg=$CCSWITCH_DB; else relayarg=$COST_KEY; fi
   fi
 
-  if [ -f "$DATA_ROOT/today.json" ] && { [ ! -f "$tp" ] || [ -z "$sid" ] || [ "$sid" = "-" ]; }; then
+  if [ -f "$DATA_ROOT/today.json" ] && { [ -z "$tp" ] || [ "$tp" = "-" ] || [ ! -f "$tp" ] || [ -z "$sid" ] || [ "$sid" = "-" ]; }; then
     python3 -I "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" expire 2>/dev/null
   fi
   if [ -n "$tp" ] && [ "$tp" != "-" ] && [ -n "$sid" ] && [ "$sid" != "-" ]; then
@@ -977,6 +984,7 @@ session_key "$sid"
 declare -A TK=()                                  # 缓存里读到的「键 → 值」，最后按 TOK_MAP 落到变量
 tokf="${SLT}/claude-sl-tok-${skey}.cache"
 tok_ok=1
+tok_loaded=0                                     # 读到本版格式的 token 缓存（区分「尚未刷新」与「刷新失败」）
 # 新鲜度：生产者写 <cache>.ts。超过 TOK_STALE 秒不读派生值（$/h、out、等级、hit、io、
 # msgs、comp），只保留 stdin 的额度百分比；没有 .ts 的旧缓存 / 预览假缓存按新鲜处理。
 if [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && { [ -e "${tokf}.ts" ] || [ -L "${tokf}.ts" ]; }; then
@@ -1004,6 +1012,7 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
     if [ "$k" = "TOK=$TOK_V" ] && [[ $skey == _h* ]]; then
       IFS= read -r owner_line && [ "$owner_line" = "sid=$sid" ] || k=""
     fi
+    [ "$k" = "TOK=$TOK_V" ] && tok_loaded=1
     [ "$k" = "TOK=$TOK_V" ] && while IFS='=' read -r k v || [ -n "$k" ]; do
       case "$k" in
         ''|*[!a-z0-9]*) continue ;;
@@ -1049,10 +1058,10 @@ refresh_eta "$q7eta" q7lv q7out
 refresh_eta "$speta" splv spout
 refresh_eta "$deta" dlv dout
 if [[ $r_end =~ ^[0-9]{1,12}$ ]]; then
-  (( now < 10#$r_end )) || { r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; }
+  (( now < 10#$r_end )) || { r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; r_state=""; }
 elif [ -n "$rdate" ]; then
   printf -v today '%(%Y%m%d)T' "$now"
-  [ "$rdate" = "$today" ] || { r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; }
+  [ "$rdate" = "$today" ] || { r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; r_state=""; }
 fi
 # rate 与同一份缓存里的 rcost 同源。模式刚切换时隐藏另一种口径的速率。
 if [ "$mode" = sub ]; then
@@ -1487,7 +1496,7 @@ fi
 if [ "$mode" = relay ] && [ -z "$r_cost" ]; then
   if [ "$tok_ok" = 0 ]; then item today usd SEC "已过期"
   elif [ "$r_state" = error ]; then item today usd WARN "计价异常"
-  elif [ -n "$tp" ] && [ "$tp" != "-" ]; then item today usd SEC "计算中"
+  elif [ "$tok_loaded" != 1 ] && [ -n "$tp" ] && [ "$tp" != "-" ]; then item today usd SEC "计算中"
   fi
 fi
 # 网关花费限额 rate_limits.spend_limit：今日 / 本周 / 本月 $已用/$限额，

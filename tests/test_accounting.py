@@ -650,6 +650,41 @@ class LocalAccounting(fixtures.Base):
                            timeout=20, check=True)
             self.assertFalse(path.exists())
 
+    def test_refresh_without_transcript_ignores_a_file_named_dash(self):
+        """tp=- 是「无 transcript」哨兵；工作目录里恰好有名为 - 的文件时也要过期清理。"""
+        import subprocess
+        from _util import SCRIPT
+        with Sandbox() as sb:
+            path = Path(sb.tmp, 'usage/today.json')
+            path.parent.mkdir(mode=0o700)
+            path.write_text(json.dumps(dict(version=1, zone='Asia/Taipei', day=[1, 2], rows={})))
+            (Path(sb.repo) / '-').write_text('not a transcript')
+            subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, '-', 'idle', 'sub'], env=sb.env,
+                           timeout=20, check=True)
+            self.assertFalse(path.exists())
+
+    def test_unavailable_ccswitch_cache_does_not_stay_calculating(self):
+        """ccswitch 模式拿不到账本时回落 $x*；只有从未刷新过（没有缓存）才标「计算中」。"""
+        env = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+        with Sandbox(conf_extra='cost_source = ccswitch') as sb:
+            data = sb.stdin('t', transcript_path=os.path.join(sb.repo, 'x.jsonl'))
+            self.assertIn('计算中', strip(sb.render(data, 220, env=env)))
+            sb.write_tok('t')
+            out = strip(sb.render(data, 220, env=env))
+            self.assertNotIn('计算中', out)
+            self.assertIn('$17.54*', out)
+
+    def test_expired_day_state_is_cleared_with_the_daily_totals(self):
+        """跨日后旧缓存的 rstate/r_alert 不能留下「计价异常」「今日不全」「可能超支」。"""
+        env = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+        with Sandbox() as sb:
+            for field, value in (('rend', str(sb.now - 100)), ('rdate', '19990101')):
+                with self.subTest(field=field):
+                    sb.write_tok('t', rsource='local', **{field: value, 'rstate': 'error', 'ralert': 'possible'})
+                    out = strip(sb.render(sb.stdin('t'), 220, env=env))
+                    self.assertNotIn('计价异常', out)
+                    self.assertNotIn('可能超支', out)
+
     def test_no_sqlite_needed_for_local_pricing(self):
         argv = [fixtures.PATH, self.tp, 'test', 'local=local']
         with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, 'argv', argv), \
