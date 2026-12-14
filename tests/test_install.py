@@ -191,6 +191,20 @@ class Install(unittest.TestCase):
                 self.assertFalse(os.path.exists(marker), cmd)
                 self.assertEqual(status, 2, cmd)
 
+    def test_check_requires_script_in_executable_position(self):
+        self.assertEqual(self.run_sh().returncode, 0)
+        script = self.dest + '/statusline-command.sh'
+        for cmd in (f'echo {script}', f'printf "%s" {script}', f'true # {script}',
+                    f'echo bash -c "{script}"', f"bash -c 'echo {script}'",
+                    f'bash /tmp/other {script}', f'bash -n {script}',
+                    f'tool --file {script}', f'P={script} echo ok', f'cat {script}'):
+            with self.subTest(command=cmd):
+                result = self.run_sh('--check', settings={'statusLine': {'command': cmd}})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('无法确认', result.stdout)
+        for cmd in (f'exec bash "{script}"', f'bash -- {script}', f'env FOO=1 bash {script}'):
+            self.assertEqual(self.points_to(cmd, self.dest), 0, cmd)
+
     def test_points_to_follows_symlinked_config_dir(self):
         """~/.claude 是符号链接、settings 写的是解析后的真实路径：命令执行的就是已安装的那一份，
         不能因为路径前缀对不上判成「路径不明」（doctor 会报 FAIL、--check rc=1）。"""

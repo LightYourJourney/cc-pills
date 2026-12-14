@@ -2486,13 +2486,14 @@ class Doctor(unittest.TestCase):
         return got
 
     def test_bak_only_reference_is_not_a_hit(self):
-        """`.bak` 指向的是另一个文件；与真引用混在一条命令里时，也要认出真引用。"""
+        """`.bak` 指向的是另一个文件；作为脚本参数不影响真调用。复合命令无法确认执行关系。"""
         self.sb.install(subagent=False, settings=False)   # 只装主脚本：--check 就不会因面板键未配而红
         d = self.sb.dest
         for cmd, want in ((f'bash {d}/statusline-command.sh.bak', 'FAIL'),
                           (f'bash {d}/statusline-command.sh.bak && bash /elsewhere/statusline-command.sh', 'FAIL'),
                           (f'cp {d}/statusline-command.sh {d}/statusline-command.sh.bak; '
-                           f'bash {d}/statusline-command.sh', 'PASS')):
+                           f'bash {d}/statusline-command.sh', 'FAIL'),
+                          (f'bash {d}/statusline-command.sh {d}/statusline-command.sh.bak', 'PASS')):
             self.assertEqual(self._points_to_verdict(cmd), want, cmd)
 
     def test_config_dir_forms_count_as_pointing(self):
@@ -2621,7 +2622,7 @@ class Doctor(unittest.TestCase):
             'bash /elsewhere/statusline-command.sh',
             'statusline-command.sh',
             f'bash {dest}/statusline-command.sh.bak',
-            # 同一命令里既有 .bak 又有真引用：不能因为先命中 .bak 就判未指向
+            # 含 .bak 的复合命令无法确认执行关系，两个入口都应返回非零
             f'cp {dest}/statusline-command.sh {dest}/statusline-command.sh.bak; '
             f'bash {dest}/statusline-command.sh',
             '',

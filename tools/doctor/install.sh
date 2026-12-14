@@ -64,9 +64,9 @@ keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> [文件
     2) # 只有文件名、路径不明：文件在时改成绝对路径就能用；文件不在时照做仍 FAIL（面板脚本尤其如此），
        #    改用调用方给的 fix（重装 / 改用 mod）
        if [ -e "$DEST/$f" ] || [ -L "$DEST/$f" ]; then
-         res FAIL "安装/$key" "命令里只有文件名、路径不明：$(printf '%s' "$cmd" | scrub)" "改成指向 $DEST/$f 的绝对路径"
+         res FAIL "安装/$key" "无法确认执行关系或路径不明：$(printf '%s' "$cmd" | scrub)" "改成指向 $DEST/$f 的绝对路径"
        else
-         res FAIL "安装/$key" "命令里只有文件名、路径不明：$(printf '%s' "$cmd" | scrub)" "$fix"
+         res FAIL "安装/$key" "无法确认执行关系或路径不明：$(printf '%s' "$cmd" | scrub)" "$fix"
        fi ;;
     *) res FAIL "安装/$key" "命令未指向已安装副本：$(printf '%s' "$cmd" | scrub)" "改成指向 $DEST/$f 的绝对路径" ;;
   esac

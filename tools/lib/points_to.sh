@@ -200,7 +200,9 @@ norm_path_cmd() {  # norm_path_cmd <command> → 全局 NORM
 dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
   local s=$1 word="" sqinner="" single=0 ncm=0 in_unq=0 shell=0 dashc=0 ch pre rest=""
   local inq="" qfirst=0 qesc=0 esc=0 i=0 n envok=0 skip=0 skipo=0 optend=0 longok=0 kind="" body hasc ok
-  local qb="" allow flav osign=- dbin=""
+  local qb="" allow flav osign=- dbin="" offset=0 start=0 end=0 prefix=1
+  # 给出脚本名时同时识别直接调用。追加空格让最后一个词也经过相同的判断。
+  if [ -n "${2:-}" ]; then s="$s "; PT_PATH=""; fi
   n=${#s}
   while :; do
     if [ -z "$rest" ]; then                      # 补下一窗；引号 / 反斜杠可跨窗
@@ -208,7 +210,7 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
         word=$word$qb; [ "$qfirst" = 1 ] && sqinner=$sqinner$qb; qb=""
       fi
       [ "$i" -ge "$n" ] && break
-      rest=${s:i:512}; i=$((i + 512))
+      rest=${s:i:512}; offset=$((i + ${#rest})); i=$((i + 512))
       if [ "$qesc" = 1 ]; then                   # 双引号内上一窗末尾的反斜杠：连着的字符原样记下
         qesc=0
         word=$word${rest:0:1}
@@ -262,6 +264,24 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
         rest=${rest#?}
         if [ -n "$rest" ]; then word=$word${rest:0:1}; rest=${rest#?}; else esc=1; rest=""; fi ;;
       [[:space:]])                                    # 词边界：结算上一个词
+        if [ -n "${2:-}" ]; then
+          end=$((offset - ${#rest}))
+          if [ "$ncm" -gt 0 ] && [ "$skip" = 0 ] && [ "$dashc" = 0 ]; then
+            # 只看命令或解释器的脚本参数。其它程序的参数、注释及赋值内容都不能证明调用。
+            if [ "$prefix" = 0 ] && [ "$shell" = 0 ]; then return 1; fi
+            case $word in
+              /*/"$2"|'$'*/"$2"|'~'/"$2"|'~'/*/"$2")
+                PT_PATH=${s:start:end-start}
+                return 0 ;;
+              env|*/env|exec|command) [ "$prefix" = 1 ] || return 1 ;;
+              sh|bash|zsh|dash|*/sh|*/bash|*/zsh|*/dash) [ "$prefix" = 1 ] || return 1; prefix=0 ;;
+              --|-) [ "$shell" = 1 ] && [ "$optend" = 0 ] || return 1 ;;
+              [-+]*) [ "$shell" = 1 ] && [ "$optend" = 0 ] || return 1 ;;
+              *) [ "$prefix" = 1 ] && [[ $word =~ ^[a-zA-Z_][a-zA-Z_0-9]*= ]] || return 1 ;;
+            esac
+          fi
+          start=$((end + 1))
+        fi
         if [ "$ncm" -gt 0 ]; then
           if [ "$skip" = 1 ]; then
             skip=0                                # -o / -O / --rcfile 后面的参数词：跳过
@@ -288,7 +308,7 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
           else
             case $word in
               env|*/env) shell=0; dashc=0; envok=1 ;;        # env 后面（可跟赋值词）是 shell
-              --|-|+) shell=0; dashc=0 ;;                      # 选项到此为止（-- 与单独的 -），后面是脚本路径
+              --|-|+) optend=1; dashc=0 ;;                    # 后面只认脚本路径
               --rcfile|--init-file)                            # bash 的长选项带一个参数词
                 if [ "$shell" = 1 ] && [ "$kind" = bash ] && [ "$longok" = 1 ]; then skip=1; else shell=0; dashc=0; fi ;;
               --norc|--noprofile|--posix|--login|--noediting|--verbose|-norc|-noprofile|-posix|-login|-noediting|-verbose)
@@ -471,12 +491,19 @@ points_to() {  # points_to <command> <脚本名> <DEST> [no-c] → 0 明确指�
   # 字节序列会整个匹配失败，SJIS 里 `文\` 这类以 0x5c 结尾的字符还会让逐字符扫描不前进；shell 自己
   # 也是按字节认引号 / 空白 / 反斜杠的。[[:space:]] 在 C locale 下只认 ASCII 空白，正合 shell 的词边界。
   local LC_ALL=C
-  local d hd clean
+  local d hd PT_PATH="" CCMD=""
+  strip_dirty "$1" "$2"
+  case "$CLEAN" in *"$2"*) ;; *) return 1 ;; esac
+  dash_c_inner "$1" "$2" || return 2
+  if [ -z "$PT_PATH" ]; then
+    [ -z "${4:-}" ] && points_to "$CCMD" "$2" "$3" no-c && return 0
+    return 2
+  fi
+  set -- "$PT_PATH" "$2" "$3"
   norm_path_cmd "$3"; d=$NORM                                        # 目标目录同样折叠：CLAUDE_CONFIG_DIR 里带 // 时两边才对得上
   while [ "${d%/}" != "$d" ] && [ "$d" != "/" ]; do d=${d%/}; done   # 剥净全部尾斜杠
   norm_path_cmd "$1"
   strip_dirty "$NORM" "$2"
-  clean=$CLEAN                                                       # 递归会改写全局 CLEAN，先留一份
   has_path_tok "$CLEAN" "$d/$2" && return 0                          # 指向已安装副本
   # HOME 带尾斜杠时 d 已归一化、去掉尾斜杠，而拼前缀 / 比较用的 $HOME/.claude 还是原样：
   # 不比照归一化，~/.claude/… 与 $HOME/.claude/… 都会退回 rc=2（11-30 之前的回归）。
@@ -510,32 +537,11 @@ points_to() {  # points_to <command> <脚本名> <DEST> [no-c] → 0 明确指�
     # shellcheck disable=SC2088  # 有意匹配 settings.json 里的字面 ~/.claude/ 写法
     has_path_tok "$CLEAN" '~/.claude/'"$2" noq && return 0
   fi
-  # 命令里连脚本名都没有（如 subagentStatusLine 配的是别的程序）：ef 与 -c 内层都不可能命中，
-  # 直接走原来的 rc=1 / rc=2 判定，省掉两趟全命令扫描（长命令下这是几十秒的差别）。
-  case "$1" in
-    *"$2"*) ;;
-    *) case "$clean" in *"$2"*) return 2 ;; esac; return 1 ;;
-  esac
   # ~/.claude 是符号链接（dotfiles 管理）时，settings 写的是解析后的真实路径：前缀对不上，
   # 但命令执行的就是 $d/$2 这一份（同一个文件）。不比同一个 inode 就会报「路径不明」——
   # doctor 报 FAIL、install.sh --check rc=1。按 shell 的写法切词（见 ef_word_match），
   # 只认 / 开头、以 /<脚本名> 结尾的路径词，逐个与 $d/$2 比；纯内建（不 fork）。
   # 用原始命令而不是 CLEAN：norm_path_cmd 会去掉紧贴 / 的引号，引号段就拼不回整词了。
   ef_word_match "$1" "$d/$2" "$2" && return 0
-  # -c '…' / -c "…" 包一层：内层是另一条完整的命令，单双引号 / 无引号规则照常判；明确指向就算指向。
-  # 内层命令必须含脚本名：只有第一个引号之后还出现脚本名才值得再切一遍词。用「去掉第一个引号
-  # 之前的部分」（${1%%[引号]*} 量出第一个引号的位置；${1#*[引号]} 在 3.2 上随长度平方增长，
-  # 40000 字符 + 远处一个引号要 7 分钟）再做一次 case，整体线性（12-11：此前的 `[[ $1 == *[引号]*"脚本名"* ]]` 在 3.2 上随
-  # 引号数平方增长，'a b' ×8000 要 1.9 s）。
-  if [ -z "${4:-}" ]; then
-    local head=${1%%[\'\"]*} tail
-    if [ "$head" != "$1" ]; then
-      tail=${1:${#head}+1}
-      case "$tail" in
-        *"$2"*) dash_c_inner "$1" && points_to "$CCMD" "$2" "$3" no-c && return 0 ;;
-      esac
-    fi
-  fi
-  case "$clean" in *"$2"*) return 2 ;; esac              # 只是文件名相同，路径不明
-  return 1
+  return 2
 }

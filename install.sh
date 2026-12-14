@@ -152,7 +152,7 @@ install)
   points_to "$cmd" statusline-command.sh "$DEST"; st=$?
   case $st in
     0) echo "settings.json 的 statusLine 已指向它：$(scrubbed "$cmd")" ;;
-    2) echo "⚠ statusLine 含脚本名，但路径不是已安装副本：$(scrubbed "$cmd")"
+    2) echo "⚠ statusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$(scrubbed "$cmd")"
        echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
     *) echo "⚠ settings.json 尚未配置 statusLine。请在 Claude Code 里运行 /statusline 选择，或手工写入："
        echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
@@ -162,7 +162,7 @@ install)
     points_to "$cmd" subagent-statusline.sh "$DEST"; st=$?
     case $st in
       0) echo "settings.json 的 subagentStatusLine 已指向它：$(scrubbed "$cmd")" ;;
-      2) echo "⚠ subagentStatusLine 含脚本名，但路径不是已安装副本：$(scrubbed "$cmd")"
+      2) echo "⚠ subagentStatusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$(scrubbed "$cmd")"
          echo '  "subagentStatusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh\""}' ;;
       *) echo "⚠ settings.json 尚未配置 subagentStatusLine（agent 面板会用默认渲染）。手工写入："
          echo '  "subagentStatusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh\""}' ;;
@@ -191,7 +191,7 @@ check)
   points_to "$cmd" statusline-command.sh "$DEST"; st=$?
   case $st in
     0) echo "  settings.json 的 statusLine 指向：$(scrubbed "$cmd")" ;;
-    2) echo "  settings.json 的 statusLine 路径不是已安装副本：$(scrubbed "$cmd")"; rc=1 ;;
+    2) echo "  settings.json 的 statusLine 无法确认执行关系，或路径不是已安装副本：$(scrubbed "$cmd")"; rc=1 ;;
     *) echo "  settings.json 的 statusLine 未指向 statusline-command.sh"; rc=1 ;;
   esac
   cmd=$(settings_cmd "$SJ" subagentStatusLine)
@@ -199,7 +199,7 @@ check)
     points_to "$cmd" subagent-statusline.sh "$DEST"; st=$?
     case $st in
       0) echo "  settings.json 的 subagentStatusLine 指向：$(scrubbed "$cmd")" ;;
-      2) echo "  settings.json 的 subagentStatusLine 路径不是已安装副本：$(scrubbed "$cmd")"; rc=1 ;;
+      2) echo "  settings.json 的 subagentStatusLine 无法确认执行关系，或路径不是已安装副本：$(scrubbed "$cmd")"; rc=1 ;;
       *) echo "  settings.json 未配置 subagentStatusLine（面板脚本已安装）"; rc=1 ;;
     esac
   elif [ -n "$cmd" ]; then
