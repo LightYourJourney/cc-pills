@@ -113,8 +113,16 @@ else
   [ -d "$sroot" ] && [ ! -L "$sroot" ] && [ -O "$sroot" ] && state_ok=1
 fi
 # 自述模式：把状态文件路径报给仓库里的诊断工具（它不必再抄一份路径规则）。只读，不建目录。
+facts_enc() {
+  local v=$1
+  v=${v//\\/\\\\}
+  v=${v//$'\n'/\\n}
+  v=${v//$'\r'/\\r}
+  printf '%s' "$v"
+}
 if [ "${1:-}" = --facts ]; then
-  printf '%s\n' "cc-pills-facts=5" "state=$STATE" "state_explicit=$([ -n "${CLAUDE_SUBAGENT_SL_STATE:-}" ] && echo 1 || echo 0)"
+  printf '%s\n' "cc-pills-facts=6" "state=$(facts_enc "$STATE")" \
+    "state_explicit=$([ -n "${CLAUDE_SUBAGENT_SL_STATE:-}" ] && echo 1 || echo 0)"
   exit 0
 fi
 

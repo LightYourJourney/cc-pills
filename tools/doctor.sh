@@ -46,7 +46,7 @@ case "$DEST" in /*) ;; *) DEST=$PWD/$DEST ;; esac
 
 # 诊断自己的阈值（渲染侧没有对应常量）
 PANEL_FAIL_STALE=86400  # 面板写回失败标记超过此秒数视为「此后没有写回尝试」
-FACTS_V=5               # 本工具读得懂的自述格式版本（渲染脚本 --facts 的首行）
+FACTS_V=6               # 本工具读得懂的自述格式版本（渲染脚本 --facts 的首行）
 
 DIR=$PWD
 TRANSCRIPT=""
@@ -126,6 +126,24 @@ done
 # 有差异的副本仅在 --runtime 时执行。缺失或无法自述时以仓库里的源文件为准。用跑本工具的同一个 bash 去执行：自述模式在 bash 3.2 上也能工作，
 # 且不读 stdin、不写缓存、不派生后台刷新。空 stdin 与 CLAUDE_SL_NO_REFRESH=1 是兜底：
 # 万一自述分支失灵、落进普通渲染，也不读终端、不派生刷新。
+# 反转 statusline-command.sh --facts 的转义（\\、\n、\r）；按字节处理，保留任意路径字节。
+facts_dec() {
+  local LC_ALL=C v=$1 out="" i nxt
+  for (( i = 0; i < ${#v}; i++ )); do
+    if [ "${v:i:1}" = "\\" ]; then
+      i=$((i + 1)); nxt=${v:i:1}
+      case $nxt in
+        n) out="$out"$'\n' ;;
+        r) out="$out"$'\r' ;;
+        "\\") out="$out\\" ;;
+        *) out="$out\\$nxt" ;;
+      esac
+    else
+      out="$out${v:i:1}"
+    fi
+  done
+  printf '%s' "$out"
+}
 load_facts() {  # load_facts <脚本> <变量前缀>
   local k v line facts required script=$1
   # 不可读的副本（chmod 000）按答不出处理：下面的 $(<…) 会把 Permission denied 打到 stderr
@@ -156,6 +174,7 @@ load_facts() {  # load_facts <脚本> <变量前缀>
     # doctor 接着按不存在的路径误报 缓存/权限 WARN 与 缓存/后台刷新 FAIL）。
     k=${line%%=*}; v=${line#*=}
     case "$k" in ''|*[!a-z_]*) continue ;; esac     # 键要当变量名用，只收小写字母与下划线
+    v=$(facts_dec "$v"x); v=${v%x}                  # 末尾 x 保住解码后值末尾的换行
     printf -v "$2$k" '%s' "$v"
   done <<< "$facts"
 }

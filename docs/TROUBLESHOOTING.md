@@ -69,7 +69,7 @@ The render path never calls the diagnostic, so refreshes do not get slower.
 | Cache directory not 0700 | WARN | `缓存/权限` |
 | Cache root is a symlink (renderer never follows it) | FAIL | `缓存/根` |
 | Panel state not 0600 / not a regular file / not yours | WARN | `缓存/面板状态` |
-| Palette cache missing / header mismatch / invalid `P_CTX` | WARN | `缓存/色板` |
+| Palette cache missing / header mismatch / missing or invalid palette keys | WARN | `缓存/色板` |
 | Palette failure marker present (the check reports whether backoff is active or the next refresh can retry) | WARN | `缓存/退避` |
 | Status page cache older than 10 min / corrupt / missing or unknown indicator / not a regular file | WARN | `缓存/状态页` |
 | Token cache older than 15 min (by `.ts` or file mtime) while the main, subagent, or workflow transcript is active, or activity is unknown | WARN | `缓存/token` |

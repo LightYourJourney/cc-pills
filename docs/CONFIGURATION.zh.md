@@ -76,7 +76,7 @@ bash "$sl" --history clear-prices
 ```
 
 最后两条分别清除当日留存或历史单价，并使相关缓存失效。仍可读的日志与当前配置会在下一次刷新时重新导入。清除后无法恢复已删除日志的费用或未备份的旧价格。
-记录位于 `${CLAUDE_CONFIG_DIR:-~/.claude}/.cc-pills/`，目录 0700，文件 0600。显式 `CLAUDE_SL_TMP` 将数据隔离到临时根的 `usage/`。配置文件本身依然由 XDG 用户目录共享。
+记录位于 `${CLAUDE_CONFIG_DIR:-~/.claude}/.cc-pills/`，目录 0700，文件 0600。显式 `CLAUDE_SL_TMP` 将数据隔离到 `$CLAUDE_SL_TMP/usage/`，自定义 `CLAUDE_CONFIG_DIR` 时是 `$CLAUDE_SL_TMP/profile-<digest>/usage/`。配置文件本身依然由 XDG 用户目录共享。
 
 要恢复 1.3.0 的中转站计费，在同一配置文件将 `cost_source` 改为 `ccswitch`。仅此模式会读取 `~/.cc-switch/cc-switch.db`，并改用该库价格和供应商限额。改回 `local` 或删除该键即可恢复本地模式。切换后等待后台刷新，旧来源的金额和速率会隐藏。订阅模式不受影响。
 

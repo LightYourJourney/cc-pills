@@ -1390,13 +1390,20 @@ class SubagentState(unittest.TestCase):
     def panel_facts(self, env):
         return run_facts(SCRIPT, dict(self.env, **env))[0]
 
+    def test_facts_escape_newlines_in_state_path(self):
+        slt = os.path.join(self.d, 's\nlt')
+        os.makedirs(slt)
+        f = self.panel_facts({'CLAUDE_SL_TMP': slt})
+        want = os.path.join(slt, f'claude-subagent-sl-{os.getuid()}.json')
+        self.assertEqual(f['state'], want.replace('\n', '\\n'))
+
     def test_facts_report_state_path_without_touching_disk(self):
         """--facts：面板自述状态文件路径给诊断工具；只读，不建缓存目录。"""
         tmp = os.path.join(self.d, 'T')
         os.makedirs(tmp)
         f = self.panel_facts({'TMPDIR': tmp + os.sep})
         root = os.path.join(tmp, f'claude-sl-{os.getuid()}')
-        self.assertEqual(f, {'cc-pills-facts': '5', 'state_explicit': '0',
+        self.assertEqual(f, {'cc-pills-facts': '6', 'state_explicit': '0',
                              'state': os.path.join(root, f'claude-subagent-sl-{os.getuid()}.json')})
         self.assertEqual(os.listdir(tmp), [], '自述模式建了缓存目录')
         slt = os.path.join(self.d, 'slt')

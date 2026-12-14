@@ -54,11 +54,13 @@ and [status line fields](https://code.claude.com/docs/en/statusline).
 
 ## Check a forecast
 
-The helper uses UTC calendar months. It considers the recent rate only after warmup
-and at least two positive changes over the last two half-lives. It keeps the latest
-eight changes and ignores the recent rate if one exceeds 90% of their sum.
-A gap over 15 minutes restarts sampling. The window average can still supply a forecast.
-When only recent pace predicts exhaustion and the window average is safe, `偏快` appears first. An ETA requires three increases spanning at least a minute. The display counts down to an absolute time and hides an expired prediction until
+The helper uses UTC calendar months. Only the 5h window and the daily gateway limit use
+the recent rate; 7d and weekly / monthly gateway limits use the window average only. The recent
+rate needs warmup and at least two positive changes over the last two half-lives. It keeps the
+latest eight changes and ignores the recent rate if one exceeds 90% of their sum.
+A gap over 15 minutes restarts sampling. The window average can still supply a forecast on its own.
+If the window average is safe and only recent pace predicts exhaustion, `偏快` appears first;
+an ETA then requires at least three increases spanning a minute. The display counts down to an absolute time and hides an expired prediction until
 fresh data arrives. Only reported exhaustion shows `用尽`.
 
 Replay anonymous, completed windows locally with Python 3.9 or later.

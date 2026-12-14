@@ -1770,7 +1770,7 @@ class Facts(unittest.TestCase):
                 f.write(conf)
             f_, r = facts(sb)
             self.assertEqual(r.stderr, '')
-            self.assertEqual(f_['cc-pills-facts'], '5')
+            self.assertEqual(f_['cc-pills-facts'], '6')
             self.assertEqual((f_['bash_min'], f_['py_min']), ('4.2', '3.9'))
             self.assertRegex(f_['version'], r'^\d+\.\d+\.\d+$')
             self.assertTrue(f_['tok_v'].isdigit())
@@ -1783,6 +1783,16 @@ class Facts(unittest.TestCase):
             self.assertIn('step(drop nothing)', f_['conf_bad'])
             self.assertIn('step(explode)', f_['conf_bad'])
             self.assertNotIn('api', f_['conf_bad'])
+
+    def test_facts_escapes_newlines_and_backslashes_in_paths(self):
+        """路径含换行 / 反斜杠时 --facts 的单行键值协议仍完整（\\、\n、\r 转义）。"""
+        with Sandbox() as sb:
+            slt = os.path.join(sb.dir, 'a\nb\\c')
+            os.makedirs(slt, mode=0o700)
+            f_, r = facts(sb, env={'CLAUDE_SL_TMP': slt})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn('\n', f_['slt'])
+            self.assertEqual(f_['slt'], slt.replace('\\', '\\\\').replace('\n', '\\n'))
 
     def test_theme_key_strips_c1_controls_in_c_locale(self):
         """LC_ALL=C 下 [[:cntrl:]] 不认 UTF-8 C1 控制字符：色板键的剔除不能依赖 locale。"""

@@ -536,21 +536,51 @@ palette_current() {
 # 此前在诊断侧各抄一份、靠比对源码文本的测试对齐，抄的那份错了也没人知道（配置末行无换行
 # 符那次，两边错得一模一样）。只读：不读 stdin、不建目录、不派生后台刷新。到这里为止的
 # 代码必须保持 bash 3.2 可跑（不用关联数组）——诊断要在只有系统 bash 的机器上也能工作。
+# --facts 的值按行传：反斜杠、换行与回车转义成 \\、\n、\r（诊断工具反转义），路径含换行也能完整送达。
+facts_enc() {
+  local v=$1
+  v=${v//\\/\\\\}
+  v=${v//$'\n'/\\n}
+  v=${v//$'\r'/\\r}
+  printf '%s' "$v"
+}
 if [ "${1:-}" = --facts ]; then
   load_palette
   slt_explicit=0; [ -n "${CLAUDE_SL_TMP:-}" ] && slt_explicit=1
   relay=0; relay_env && relay=1
   tok_keys=""; for m in $TOK_MAP; do tok_keys="$tok_keys ${m%%:*}"; done
-  printf '%s\n' "cc-pills-facts=5" "version=$VERSION" \
-    "bash_min=$((BASH_MIN / 100)).$((BASH_MIN % 100))" "py_min=$PY_MIN" "jq_min=$JQ_MIN" \
-    "conf=$SL_CONF" "conf_readable=$CONF_READ" "conf_unknown=${CONF_UNKNOWN# }" "conf_bad=${CONF_BAD# }" \
-    "theme=$THEME" "pill_style=$PILL_STYLE" "pill_chroma=$PILL_CHROMA" "status_page=$STATUS_PAGE" \
-    "slt=$SLT" "slt_explicit=$slt_explicit" "slt_ok=$SLT_OK" "scoped=$scoped" \
-    "theme_cache=$THEME_CACHE" "theme_want=$THEME_WANT" \
-    "palette_usable=$PAL_OK" "color_depth=$CDEPTH" \
-    "theme_ttl=$THEME_TTL" "tok_stale=$TOK_STALE" "status_stale=$STATUS_STALE" "lock_stale=$LOCK_STALE" \
-    "cache_max_age=$CACHE_MAX_AGE" \
-    "tok_v=$TOK_V" "tok_keys=${tok_keys# }" "relay_env=$relay" "cost_source=$COST_SOURCE" "ccswitch_db=$CCSWITCH_DB"
+  facts_line() { printf '%s=%s\n' "$1" "$(facts_enc "$2")"; }
+  printf '%s\n' "cc-pills-facts=6"
+  facts_line version "$VERSION"
+  facts_line bash_min "$((BASH_MIN / 100)).$((BASH_MIN % 100))"
+  facts_line py_min "$PY_MIN"
+  facts_line jq_min "$JQ_MIN"
+  facts_line conf "$SL_CONF"
+  facts_line conf_readable "$CONF_READ"
+  facts_line conf_unknown "${CONF_UNKNOWN# }"
+  facts_line conf_bad "${CONF_BAD# }"
+  facts_line theme "$THEME"
+  facts_line pill_style "$PILL_STYLE"
+  facts_line pill_chroma "$PILL_CHROMA"
+  facts_line status_page "$STATUS_PAGE"
+  facts_line slt "$SLT"
+  facts_line slt_explicit "$slt_explicit"
+  facts_line slt_ok "$SLT_OK"
+  facts_line scoped "$scoped"
+  facts_line theme_cache "$THEME_CACHE"
+  facts_line theme_want "$THEME_WANT"
+  facts_line palette_usable "$PAL_OK"
+  facts_line color_depth "$CDEPTH"
+  facts_line theme_ttl "$THEME_TTL"
+  facts_line tok_stale "$TOK_STALE"
+  facts_line status_stale "$STATUS_STALE"
+  facts_line lock_stale "$LOCK_STALE"
+  facts_line cache_max_age "$CACHE_MAX_AGE"
+  facts_line tok_v "$TOK_V"
+  facts_line tok_keys "${tok_keys# }"
+  facts_line relay_env "$relay"
+  facts_line cost_source "$COST_SOURCE"
+  facts_line ccswitch_db "$CCSWITCH_DB"
   exit 0
 fi
 

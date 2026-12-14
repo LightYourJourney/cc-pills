@@ -944,3 +944,30 @@ README 与 DECISIONS，另加 Fowler 坏味道基线；规格轴对照 DECISIONS
 | 主栏与 doctor | e72f931 | 855（新增 5） | 自述版本 4、`--history` 守卫、`tp=-`、跨日状态、「计算中」、提示文案、超时 |
 | 插件管理与清单一致 | ed7b9a6 | 857（新增 2） | 二选一检查、安装清单与 CI 版本一致性测试、重复清单与 README 目录 |
 | 记录 | 见本提交 | — | 本条目与 DECISIONS 两处补充 |
+
+
+## 2026-12-15 全量审查与修复
+
+范围 `HEAD`（f302cb1 之后），五路只读审查：主栏 shell、Python 助手、安装 / 诊断 / 管理工具、mod / CI / 测试设施、文档一致性。
+五路报告逐条复核后按无争议缺陷分四阶段修复；唯一未决项（`--facts` 行协议遇含换行路径）由用户裁定为扩展协议支持。
+
+### 发现与处理
+
+| 区域 | 发现 | 处理 |
+|---|---|---|
+| Python 助手 | 损坏的 `prices.json` 结构让助手静默无输出；非法 `zone` 在 `clear-prices` 后仍被保留；`today.json` 嵌套坏结构 / 符号链接 / 不可读永久报错；`bounds()` 在午夜 DST 回拨丢首小时；子任务日志跟随符号链接；项目目录不可读拖垮整日 | 校验事件 / 目录 / 费率结构与非法 zone；`daily_ok` 校验嵌套记录并删除坏日文件；`fold=0`；子任务只收本人普通文件；日志枚举捕获 `OSError` |
+| 主栏 shell | `mtime()` 未校验 GNU `stat -f` 多行输出（可能删活锁、清理永久跳过）；theme / token 助手未带 `-I`；`dw()` 对 4 字节字符多算列；色板键在 `LC_ALL=C` 下漏剔 C1 控制字符；面板仅状态标签时行首空格 | mtime 按数字校验；python3 加 `-I`；三 / 四字节分别计数（非 UTF-8 路径保持原式）；色板键走 `clean_display`；标签前空格只在有正文时加 |
+| 工具 / doctor | 默认 doctor 执行有差异的已安装 tokens 助手（破坏只读信任边界）；`--facts` 版本升 5 并加 `scoped`，自定义配置目录 + 显式缓存根的 profile 子目录 / 父根报错正确化；manage 在 FIFO `settings.json` 上永久阻塞；scrub 的 YAML 引号值漏抹转义 / 未闭合；preview 未清外层 `CLAUDE_CONFIG_DIR` | 默认跑仓库源码探针，仅 `--runtime` 跑副本，python3 `-I`；状态判定按父根与 `scoped`；`O_NONBLOCK` + 普通文件检查；YAML 引号值复用 `dq` / `sq`；preview `unset CLAUDE_CONFIG_DIR` |
+| mod / CI / 测试 | `test_subagent` 继承外层 `CLAUDE_CONFIG_DIR`；`run_tests.sh` 插件测试只看退出码；`Sandbox.refresh` 忽略失败；AgentRow 仅状态标签行首空格；`adaptAgentInfo` 孤立代理项缺用例 | 测试环境隔离；插件测试核对 `pass` / `fail` 计数与 CI 同判据；refresh 失败抛错并补正向断言；与 bash 面板同步修空格；补代理项用例 |
+| 文档 | 英中预测条件不一致；排障表色板判据仍写 `P_CTX`；`CLAUDE_SL_TMP` 数据路径漏 `profile-<digest>`；README bash 4.2 差异写少一项；近期速率适用范围漏写 7d / 周月网关 | 五处英中同步修正 |
+| 用户裁定 | `--facts` 遇含换行 `CLAUDE_SL_TMP` 会截断，doctor 误报 | 按用户裁定扩展协议：值转义 `\\`、`\n`、`\r`，doctor 反转义；格式版本升到 6，两脚本与 doctor 同步 |
+
+### 阶段
+
+| 阶段 | 提交 | 备注 |
+|---|---|---|
+| Python 计价与历史 | 5b1af71 | 结构校验、DST、日志与子任务枚举 |
+| 主栏与面板 shell | d735bb3 | mtime、`-I`、dw、C1、标签空格 |
+| 工具与诊断 | c3b74fd | tokens 信任边界、scoped 缓存根、manage FIFO、scrub、preview |
+| mod / CI / 测试 | 98e0cb2 | 环境隔离、插件测试计数、refresh 失败、AgentRow |
+| 文档与 facts 转义 | 见本提交 | 五处文档、DECISIONS 补充、本记录与协议扩展 |

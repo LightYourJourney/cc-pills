@@ -27,7 +27,8 @@ measured against)
   `mono`, `pastel`, `tokyo-glass`. Palettes are generated from your terminal's iTerm profile
   and checked against WCAG contrast on every text/pill pair.
 - **Quota pacing, not just percentages.** Projects "will run out in…" from the window average
-  and a recent-rate EWMA; colours the current state, only warns about the forecast.
+  and, for the 5h window and daily gateway limit, a recent-rate EWMA; 7d and weekly/monthly
+  gateway limits use the window average only. Colours the current state, only warns about the forecast.
 - **Local relay estimates.** The default uses transcripts to calculate session and daily costs.
   Override model prices or set a daily budget. Only `cost_source = ccswitch` enables the optional ledger.
 - **Never invents numbers.** A missing field hides its item. `warm=false` alone is not "cold".
@@ -53,7 +54,7 @@ Chinese README: [README.zh.md](README.zh.md). Design rationale and past rulings:
 | macOS + Homebrew bash 5.x | yes | primary target |
 | macOS stock `/bin/bash` 3.2 | re-exec | jumps to a ≥4.2 build at `/opt/homebrew/bin/bash` etc.; only without one does it fall back to the minimal line |
 | Linux (GNU coreutils) | yes | full suite passes on Debian 12 (bash 5.2 / Python 3.11); CI runs the full suite (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS); built-in themes when there is no iTerm profile |
-| bash 4.2–4.4 | yes | CI runs the full suite on a source-built bash 4.2.0 on every push to main and every PR (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS); 4.3 / 4.4 are not run separately. Two 4.2-only differences were found and fixed earlier: empty-format `printf -v` and second-granularity `-nt` |
+| bash 4.2–4.4 | yes | CI runs the full suite on a source-built bash 4.2.0 on every push to main and every PR (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS); 4.3 / 4.4 are not run separately. Three 4.2-only differences were found and fixed earlier: empty-format `printf -v`, second-granularity `-nt` and unbound expansion of empty arrays under `set -u` |
 | BSD `stat` / `mktemp` | yes | 6-X `mktemp` templates, atomic `mv` |
 | `TMPDIR` unset / trailing slash / spaces or CJK | yes | normalised to the same private root |
 | python3 ≥ 3.9 | yes | CI runs the full suite on Python 3.9 (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS); below 3.9 the installer refuses and the diagnostic reports FAIL |

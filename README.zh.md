@@ -22,8 +22,8 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
 - **七种胶囊风格，对比度验收。** `tint`（默认）/ `cool` / `jewel` / `glass` / `mono` /
   `pastel` / `tokyo-glass`。色板从当前 iTerm profile 生成，每一组「文字 × 胶囊」都过
   WCAG 对比度检查。
-- **额度不只看百分比。** 用窗口均速与近期速率的 EWMA 外推「还要多久用完」；颜色只反映
-  现状，预测只用来提醒。
+- **额度不只看百分比。** 用窗口均速与近期速率的 EWMA 外推「还要多久用完」（近期速率只用于
+  5h 窗口与网关日限额；7d 及网关周 / 月限额只用窗口均速）；颜色只反映现状，预测只用来提醒。
 - **本地计价。** 中转站默认根据 Transcript 计算会话金额和本机今日费用，可自定义模型价格与日预算。
   未知模型不猜价。只有设置 `cost_source = ccswitch` 才启用 CC Switch 账本。
 - **绝不编数字。** 字段缺失就隐藏该项；`warm=false` 不等于「冷」；已用 ≥ 100% 显示
@@ -47,7 +47,7 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
 | macOS + Homebrew bash 5.x | 是 | 主目标 |
 | macOS 自带 `/bin/bash` 3.2 | 换壳 | 找 `/opt/homebrew/bin/bash` 等位置的 ≥4.2 重跑，找不到才退化成最简行 |
 | Linux（GNU coreutils） | 是 | Debian 12（bash 5.2 / Python 3.11）全量测试通过；CI 跑全量（并发写面板状态与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；无 iTerm profile 时用内置主题 |
-| bash 4.2–4.4 | 是 | CI 在每次推送 main 与每个 PR 时，用源码编译的 bash 4.2.0 跑全量（并发写面板状态与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；4.3 / 4.4 未单独跑。历史上修过 4.2 的空格式 `printf -v` 与秒级 `-nt` 两个差异 |
+| bash 4.2–4.4 | 是 | CI 在每次推送 main 与每个 PR 时，用源码编译的 bash 4.2.0 跑全量（并发写面板状态与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；4.3 / 4.4 未单独跑。历史上修过 4.2 的三个差异：空格式 `printf -v`、秒级 `-nt`、`set -u` 下展开空数组 |
 | BSD `stat` / `mktemp` | 是 | `mktemp` 模板带 6 个 X，原子 `mv` |
 | `TMPDIR` 未设置 / 带尾斜杠 / 含空格与中文 | 是 | 归一后落到同一个私有根 |
 | python3 ≥ 3.9 | 是 | CI 在 Python 3.9 上跑全量（并发写面板用例与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；低于 3.9 安装会拒绝，doctor 报 FAIL |

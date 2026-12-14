@@ -801,6 +801,13 @@ class Doctor(unittest.TestCase):
         r = self.sb.run(env={'CLAUDE_SUBAGENT_SL_STATE': os.path.join(self.sb.d, 'own.json')})
         self.assertEqual(self.sb.status(r, '缓存/面板锁'), 'SKIP')
 
+    def test_newline_cache_path_is_diagnosed(self):
+        """CLAUDE_SL_TMP 含换行：--facts 转义送达，doctor 解码后按真实路径检查。"""
+        slt = os.path.join(self.sb.d, 'a\nb')
+        os.makedirs(slt, mode=0o700)
+        r = self.sb.run(env={'CLAUDE_SL_TMP': slt})
+        self.assertEqual(self.sb.status(r, '缓存/根'), 'PASS', r.stdout)
+
     def test_scoped_explicit_cache_root_status(self):
         """自定义 CLAUDE_CONFIG_DIR + 显式 CLAUDE_SL_TMP：profile 子目录由刷新创建；父根缺失才是
         显式路径错误，且要报出实际缺失的根而不是让 --facts 加载失败。"""
@@ -1919,7 +1926,7 @@ class Doctor(unittest.TestCase):
     def test_facts_missing_cost_source_fall_back_to_repository(self):
         """自述版本相符但缺必填键 cost_source（旧格式的键不能按新版含义读）：改问仓库源文件。"""
         self.sb.install()
-        self.sb.set_installed(lambda src: src.replace(' "cost_source=$COST_SOURCE"', '', 1))
+        self.sb.set_installed(lambda src: src.replace('  facts_line cost_source "$COST_SOURCE"\n', '', 1))
         r = self.sb.run('--runtime')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('仓库源文件', r.stdout.splitlines()[0])
@@ -2349,7 +2356,9 @@ class Doctor(unittest.TestCase):
             ("password: 'secret", 'password: ***', 'secret'),
         ):
             with self.subTest(text=text):
-                self.assert_scrub(text, present=(kept,), absent=(gone,))
+                got = self.assert_scrub(text)
+                self.assertEqual(got, kept)
+                self.assertNotIn(gone, got)
 
     def test_scrub_python_dict(self):
         """Python 字典字面量 {'api_key': 'abc123'}：只抹值，键名与引号结构保留。"""
