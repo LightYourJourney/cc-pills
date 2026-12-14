@@ -53,6 +53,8 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
 | python3 ≥ 3.9 | 是 | CI 在 Python 3.9 上跑全量（并发写面板用例与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；低于 3.9 安装会拒绝，doctor 报 FAIL |
 | jq 1.6 | 是 | Debian 12 / Ubuntu 22.04 自带的版本，CI 单独一个作业跑全量（并发写面板用例与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）。1.7 才放宽对象字面量语法，1.6 对 `{k: $n + 1}` 直接报语法错误 |
 
+Claude Code 和 CC Switch 的版本、样本来源及验证范围见[外部依赖兼容性矩阵](docs/COMPATIBILITY.md)。主栏无需安装 CC Switch 或 AgentRow 插件。
+
 ## 安装
 
 ```bash
@@ -165,12 +167,12 @@ install.sh  run_tests.sh
 
 ```bash
 bash run_tests.sh              # 并行分片，8 核机器约 1 分钟；全隔离（不读线上缓存、不联网）
-bash run_tests.sh tokens       # 单模块：render / tokens / accounting / theme / cache / subagent / freshness / install / doctor / parallel / infra
+bash run_tests.sh tokens       # 单模块：render / tokens / accounting / theme / cache / subagent / freshness / install / doctor / parallel / infra / compat
 claude plugin test mods/agent-row          # 本机 CLI 支持 plugin test 时，run_tests.sh 也会运行
 UPDATE_GOLDEN=1 bash run_tests.sh render   # 有意改变渲染结果后更新金样
 ```
 
-CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 PATH 里的 bash 换成源码编译的 4.2.0、把 python3 换成 3.9、把 jq 换成 1.6 再跑一遍。独立的 plugin 作业在空配置下用固定版本的 Claude Code 运行插件测试。Linux、bash 4.2、Python 3.9 与 jq 1.6 的实测结论见上面的兼容性矩阵；其中
+CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 PATH 里的 bash 换成源码编译的 4.2.0、把 python3 换成 3.9、把 jq 换成 1.6 再跑一遍。另有一项输入和账本测试，以及三项使用不同 Claude Code 版本和空配置的插件测试。Linux、bash 4.2、Python 3.9 与 jq 1.6 的实测结论见上面的兼容性矩阵；其中
 「多进程并发写面板状态」用例在四个 ubuntu 作业上跳过——该 runner 的跨进程 `mkdir`
 可见性异常，锁语义无法在那里验证；另有 5 个要求 `/bin/bash` 是 3.x 的用例也只在 macOS
 上真跑（证据见 [docs/DECISIONS.md](docs/DECISIONS.md)）。
@@ -182,7 +184,7 @@ CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 P
 报告保留 90 天。请在相近硬件和负载下比较。结果错误会令基准作业失败，耗时变化不阻断发布。
 
 推送 main 后，用已登录的 GitHub CLI 运行 `python3 -I tools/release.py` 预检。
-六项必要作业通过后，加 `--publish` 创建并推送版本注解标签。
+九项必要作业通过后，加 `--publish` 创建并推送版本注解标签。
 
 ## 精度声明
 

@@ -659,7 +659,7 @@
 - `TMPDIR` 尾斜杠归一（`${TMPDIR%/}`），含空格 / 中文的路径有回归测试；`stat` 用「macOS 用
   `/usr/bin/stat -f`，其余先 GNU 后 BSD」。
 - **不为未验证的环境牺牲已验证行为**：先验证，发现差异再按「macOS 不减功能、Linux 尽力兼容」裁定。
-- **CI 六个作业**（`.github/workflows/tests.yml`）：
+- **CI 九个作业**（`.github/workflows/tests.yml`）：
   - macOS：全量。
   - Linux：全量 + shellcheck（11-17 起全量，取代 10-31 的子集）。shellcheck 为 warning 级，
     SC2034 / SC2154 整类关掉（变量靠 read 名单、`printf -v` 与跨文件 source 赋值）。
@@ -670,8 +670,9 @@
     校验后跑全量。jq 1.7 才放宽对象字面量里的表达式语法，1.6 对 `{k: $n + 1}` 直接报语法错误——
     加面板宽度函数时真踩到过，面板一行都不出。
   - actions 一律钉到完整 SHA、行尾注明版本（11-30 用户裁定）：标签可以被上游改指向。
-  - plugin 在 GitHub 托管的 Ubuntu 上临时安装 Claude Code 2.1.346，空配置、无账号密钥。要求测试数为正且失败数为零。
-  - 插件作业限时 15 分钟，其余各作业 `timeout-minutes: 30`；测试里单次渲染 / 刷新另有 60 s 超时，挂住时用例失败而不是空等。
+  - contracts 验证[外部依赖兼容性矩阵](COMPATIBILITY.md)中的输入和账本样本。与平台全量测试共享用例。
+  - plugin 矩阵在 GitHub 托管的 Ubuntu 上分别安装 Claude Code 2.1.330、2.1.341、2.1.346，空配置、无账号密钥。各版本都要求测试数为正且失败数为零。
+  - contracts 限时 10 分钟，插件作业限时 15 分钟，其余各作业 `timeout-minutes: 30`；测试里单次渲染 / 刷新另有 60 s 超时，挂住时用例失败而不是空等。
 - **ubuntu 上的四个作业跳过并发写面板状态的用例**（10-31 实测）：`ubuntu-latest` 上两个独立进程能在约 2 µs
   内**都** `mkdir` 同一条路径成功，本地 Debian / Ubuntu 容器复现不出。Linux、bash 4.2、python 3.9、jq 1.6
   四个作业都设 `CCPILLS_SKIP_CONCURRENCY=1` 跳过 `test_concurrent_writes_do_not_lose_entries`，该用例由 macOS 全量
@@ -735,5 +736,5 @@
   doctor 首行打印已安装副本的版本，与仓库不同时两个都给。发布时改这个常量并打 tag。
 - 本地发布使用 `python3 -I tools/release.py` 预检，确认后加 `--publish`。需已登录的 GitHub CLI 和 Git 推送权限。
   先推 main，等待 tests.yml 的 main push 作业全部通过。脚本核对干净工作区、远端仓库、目标提交、
-  最近一次匹配运行及其对应尝试的六个必要作业，再核对远端 main。仅创建并推送注解标签，
+  最近一次匹配运行及其对应尝试的九个必要作业，再核对远端 main。仅创建并推送注解标签，
   不覆盖远端标签，不创建 GitHub Release。该脚本不限制在它之外手工推标签的权限。

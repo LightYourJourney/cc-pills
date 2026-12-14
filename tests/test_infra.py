@@ -304,9 +304,14 @@ class ReleaseGate(unittest.TestCase):
         jobs = [dict(name=n, head_sha='abc', status='completed', conclusion='success')
                 for n in sorted(api['REQUIRED'])]
         with open(WORKFLOW) as f:
-            self.assertEqual(set(re.findall(r'^  (\w+):[ \t]*$', f.read().split('\njobs:\n')[1], re.M)),
-                             api['REQUIRED'])
-        self.assertIn('plugin', api['REQUIRED'])
+            workflow_jobs = f.read().split('\njobs:\n')[1]
+        names = set(re.findall(r'^  (\w+):[ \t]*$', workflow_jobs, re.M))
+        names.remove('plugin')
+        self.assertIn('name: plugin-${{ matrix.claude }}', workflow_jobs)
+        versions = json.loads(re.search(r'^ +claude: (\[.*\])$', workflow_jobs, re.M)[1].replace("'", '"'))
+        self.assertGreaterEqual(len(set(versions)), 2)
+        self.assertIn('contracts', names)
+        self.assertEqual(names | {'plugin-' + v for v in versions}, api['REQUIRED'])
         verify('abc', workflow, jobs)
         for field, value in [('head_sha', 'old'), ('event', 'pull_request'), ('head_branch', 'dev'),
                              ('conclusion', 'failure'), ('status', 'in_progress'), ('path', 'other')]:

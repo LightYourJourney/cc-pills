@@ -161,7 +161,24 @@ jobs:
           [ "$(bash -c 'echo ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}')" = 4.2 ]
           bash run_tests.sh
 
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - name: 验证 Claude Code 输入和 CC Switch 数据库版本矩阵
+        run: bash run_tests.sh compat
+
   plugin:
+    name: plugin-${{ matrix.claude }}
+    strategy:
+      fail-fast: false
+      matrix:
+        claude: ['2.1.330', '2.1.341', '2.1.346']
+    env:
+      CLI_VERSION: ${{ matrix.claude }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -169,14 +186,16 @@ jobs:
         with:
           persist-credentials: false
       - name: 安装固定版本的 Claude Code
-        run: npm install --prefix "$RUNNER_TEMP/cli" --no-audit --no-fund @anthropic-ai/claude-code@2.1.346
+        run: npm install --prefix "$RUNNER_TEMP/cli" --no-audit --no-fund "@anthropic-ai/claude-code@$CLI_VERSION"
       - name: 在空配置中执行插件测试
         run: |
           set -eo pipefail
           cli="$RUNNER_TEMP/cli/node_modules/.bin/claude"
           export CLAUDE_CONFIG_DIR="$RUNNER_TEMP/claude-config"
           export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-          "$cli" --version | grep -E '^2\.1\.346( |$)'
+          version=$("$cli" --version)
+          echo "$version"
+          test "${version%% *}" = "$CLI_VERSION"
           "$cli" plugin test mods/agent-row 2>&1 | tee "$RUNNER_TEMP/plugin.log"
           grep -Eq '^[[:space:]]*[1-9][0-9]* pass$' "$RUNNER_TEMP/plugin.log"
           grep -Eq '^[[:space:]]*0 fail$' "$RUNNER_TEMP/plugin.log"

@@ -98,8 +98,9 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
      已缓冲的前几行照常刷出，bash 侧就拿半截输出覆盖了完整的旧缓存（12-10）。
 """
 import calendar
-from collections import OrderedDict, defaultdict, deque
+from collections import OrderedDict, defaultdict, deque, namedtuple
 from itertools import chain
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import glob
@@ -321,6 +322,42 @@ def parse_ts(s):
         return None
 
 
+# Claude Code Transcript 适配层。字段缺失与明确为 0 必须保留到完整性判断。
+COMPACT = object()
+TranscriptUsage = namedtuple('TranscriptUsage', 'mid stop inp out write read hour model stamp')
+
+
+def transcript_event(line, track_unl):
+    """单行 → 用量事件、主链压缩标记或 None。订阅模式不解析计费元数据。"""
+    if b'"usage"' not in line and b'"compact_boundary"' not in line:
+        return None
+    obj = json.loads(line)
+    if not isinstance(obj, dict):
+        return None
+    if obj.get('type') == 'system' and obj.get('subtype') == 'compact_boundary':
+        return None if obj.get('isSidechain') else COMPACT
+    msg = obj.get('message')
+    if not isinstance(msg, dict) or not isinstance(msg.get('usage'), dict):
+        return None
+    usage = msg['usage']
+    mid = msg.get('id')
+    mid = mid if isinstance(mid, str) and utf8_ok(mid) else None
+    inp = nonneg(usage.get('input_tokens'), None)
+    out = nonneg(usage.get('output_tokens'), None)
+    write = nonneg(usage.get('cache_creation_input_tokens'), None)
+    read = nonneg(usage.get('cache_read_input_tokens'), None)
+    hour, model, stamp = 0, '', None
+    if track_unl and mid and (inp or out or write or read):
+        cc = usage.get('cache_creation')
+        if isinstance(cc, dict):
+            hour = nonneg(cc.get('ephemeral_1h_input_tokens'))
+        model = msg.get('model')
+        if not isinstance(model, str) or len(model) > MODEL_MAX or not utf8_ok(model):
+            model = ''
+        stamp = parse_ts(obj.get('timestamp'))
+    return TranscriptUsage(mid, msg.get('stop_reason') is not None, inp, out, write, read, hour, model, stamp)
+
+
 def scan_chunk(path, fs, st, pend, main, track_unl):
     """从 fs['off'] 读一片并累加进 st；返回是否已追平该文件尾。"""
     with open(path, 'rb') as f:
@@ -345,55 +382,25 @@ def scan_chunk(path, fs, st, pend, main, track_unl):
     record_blocks(fs, raw)
 
     for line in raw.split(b'\n'):
-        obj = None
-        if b'"compact_boundary"' in line:      # 约束 8：先确认真是 compact 行才跳过
-            try:
-                obj = json.loads(line)
-            except Exception:
-                continue
-            if isinstance(obj, dict) and obj.get('type') == 'system' and obj.get('subtype') == 'compact_boundary':
-                if main and not obj.get('isSidechain'):   # 每行只扫一次（游标推进），无需去重
-                    st['comp'] += 1
-                continue
-        if b'"usage"' not in line:
-            continue
-        if obj is None:
-            try:
-                obj = json.loads(line)
-            except Exception:
-                continue
-        if not isinstance(obj, dict):
-            continue
-        msg = obj.get('message')
-        if not isinstance(msg, dict) or not isinstance(msg.get('usage'), dict):
-            continue
-        # 形状不对的值按 0、非字符串 id 按没有：异常一旦在游标落盘前抛出，每轮都从同一片
-        # 重读、再死一次，该会话永久不出数。取值全部放在改状态之前，外面再兜一层：
-        # 守卫之外的意外（将来加字段漏了守卫）只丢这一行，不会留下改了一半的状态
+        # 只丢坏行。解析完成前不修改状态，否则异常会卡住持久化游标。
         try:
-            u = msg['usage']
-            inp = nonneg(u.get('input_tokens'), None)
-            cw = nonneg(u.get('cache_creation_input_tokens'), None)
-            cr = nonneg(u.get('cache_read_input_tokens'), None)
-            out = nonneg(u.get('output_tokens'), None)
-            missing = (int(cr is None and bool(inp or cw)) | (2 if inp is None else 0)
-                       | (4 if cw is None else 0) | (8 if out is None else 0))
-            vals = (inp or 0, out or 0, cw or 0, cr or 0, int(bool(missing & 7)))
-            stop = msg.get('stop_reason') is not None
-            mid = msg.get('id')
-            mid = mid if isinstance(mid, str) and utf8_ok(mid) else None
-            row = None
-            if track_unl and mid and any(vals[:4]):    # 中转站：未入账集合的一行（零用量的合成消息不记）
-                cc = u.get('cache_creation')
-                cw1 = nonneg(cc.get('ephemeral_1h_input_tokens')) if isinstance(cc, dict) else 0
-                model = msg.get('model')
-                stamp = parse_ts(obj.get('timestamp'))
-                if not isinstance(model, str) or len(model) > MODEL_MAX or not utf8_ok(model):
-                    model = ''
-                row = [model, vals[0], vals[1], vals[3], vals[2],
-                       cw1, -1 if stamp is None else stamp, int(bool(missing))]
+            event = transcript_event(line, track_unl)
         except Exception:
             continue
+        if event is None:
+            continue
+        if event is COMPACT:
+            if main:
+                st['comp'] += 1
+            continue
+        mid, stop, inp, out, cw, cr, cw1, model, stamp = event
+        missing = (int(cr is None and bool(inp or cw)) | (2 if inp is None else 0)
+                   | (4 if cw is None else 0) | (8 if out is None else 0))
+        vals = (inp or 0, out or 0, cw or 0, cr or 0, int(bool(missing & 7)))
+        row = None
+        if track_unl and mid and any(vals[:4]):
+            row = [model, vals[0], vals[1], vals[3], vals[2],
+                   cw1, -1 if stamp is None else stamp, int(bool(missing))]
         history = st['history']
         prior = (pend.get(mid) or history.get(mid)) if mid else None
         if prior:
@@ -527,36 +534,6 @@ def prefix_ok(c):
     return c.startswith(PREFIX_FAMILIES) and d >= 2
 
 
-def find_pricing(conn, model, cache):
-    if model in cache:
-        return cache[model]
-    sel = ('SELECT input_cost_per_million, output_cost_per_million, cache_read_cost_per_million, '
-           'cache_creation_cost_per_million FROM model_pricing ')
-    cands, row = pricing_candidates(model), None
-    for c in cands:
-        row = conn.execute(sel + 'WHERE model_id = ?', (c,)).fetchone()
-        if row:
-            break
-    if not row:
-        for c in cands:
-            if prefix_ok(c):
-                esc = c.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
-                row = conn.execute(sel + "WHERE model_id LIKE ? ESCAPE '\\' ORDER BY LENGTH(model_id) LIMIT 1",
-                                   (esc + '-%',)).fetchone()
-                if row:
-                    break
-    prices = None
-    if row:
-        try:
-            vals = [Decimal(str(x)) for x in row]
-            if all(math.isfinite(x) and x >= 0 for x in vals):
-                prices = vals
-        except (TypeError, ValueError, InvalidOperation):
-            prices = None
-    cache[model] = prices
-    return cache[model]
-
-
 def msg_cost(p, e):
     """calculator.rs 的 Claude 语义：input 不含缓存；1h 缓存写入按 5m 单价 ×1.6；倍率 1。"""
     inp, out, cr, cw, cw1 = e[U_IN:U_CW1 + 1]
@@ -571,21 +548,6 @@ def _limit_usd(v):
     except InvalidOperation:
         return None
     return amount if amount.is_finite() and amount > 0 and 0 < float(amount) < math.inf else None
-
-
-def current_rows(conn):
-    """当前供应商的 (id, limit_daily_usd, meta) 行；providers 表 / 列不完整时返回 None。"""
-    try:
-        return conn.execute(
-            "SELECT id, limit_daily_usd, meta FROM providers "
-            "WHERE app_type = 'claude' AND is_current = 1").fetchall()
-    except sqlite3.OperationalError:            # 旧库没有 meta 列
-        try:
-            return conn.execute(
-                "SELECT id, limit_daily_usd, NULL FROM providers "
-                "WHERE app_type = 'claude' AND is_current = 1").fetchall()
-        except sqlite3.OperationalError:
-            return None
 
 
 def limit_state(col, meta):
@@ -619,16 +581,6 @@ def provider_limit(row):
     return pid, state, limit
 
 
-def current_provider(conn):
-    """→ (provider_id, 日限额 USD 或 None)。没有或不止一个 is_current 时返回 (None, None)——
-    供应商归属不可靠，额度项必须隐藏，不能拿未知当 0。"""
-    rows = current_rows(conn)
-    if rows is None or len(rows) != 1:
-        return None, None
-    pid, _, limit = provider_limit(rows[0])
-    return pid, limit
-
-
 def ro_uri(db):
     """只读 URI：路径里的 % # ? 要百分号编码，否则 # / ? 会截断 mode=ro，SQLite 改以读写方式
     打开截断后的路径。不用 pathlib.as_uri：每轮刷新都起这个进程，少一次 import。
@@ -640,16 +592,13 @@ def ro_uri(db):
 def provider_probe(db):
     """诊断探针（--provider-state <db>）：打印「代理日志行数 \t 当前供应商个数 \t 限额状态」，
     后两段在 providers 表不完整 / 供应商不唯一时为 "-"。账本表读不到则无输出。只读打开。"""
-    conn = sqlite3.connect(ro_uri(db), uri=True, timeout=2)   # 约束 7
-    try:
-        n = conn.execute('SELECT COUNT(*) FROM proxy_request_logs').fetchone()[0]
-        rows = current_rows(conn)
+    with CCSwitchLedger.open(db, timeout=2) as ledger:
+        n = ledger.log_count()
+        rows = ledger.current_rows()
         if rows is None:
             print(n, '-', '-', sep='\t')
         else:
             print(n, len(rows), provider_limit(rows[0])[1] if len(rows) == 1 else '-', sep='\t')
-    finally:
-        conn.close()
 
 
 def _decimal_usd(value):
@@ -668,15 +617,89 @@ def _ledger_sum(v):
     return v
 
 
-def daily_amounts(conn, query, params, pid, initial=Decimal(0)):
-    """同一次扫描累加全局和限额分子。旧库缺 provider_id 时仍可给出全局值。"""
-    if pid is not None:
+class CCSwitchLedger:
+    """一次刷新一个只读快照。能力判断只依赖实际列，SQL 标识符来自固定白名单。"""
+
+    @classmethod
+    @contextmanager
+    def open(cls, db, timeout=1):
+        conn = sqlite3.connect(ro_uri(db), uri=True, timeout=timeout)
         try:
-            rows = conn.execute('SELECT total_cost_usd, provider_id = ? ' + query, (pid, *params))
-        except sqlite3.OperationalError as error:
-            if 'no such column: provider_id' not in str(error):
-                raise
-        else:
+            conn.execute('BEGIN')
+            yield cls(conn)
+        finally:
+            conn.close()
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.prices = {}
+        self.logs = {r[1] for r in conn.execute('PRAGMA table_info(proxy_request_logs)')}
+        self.rollups = {r[1] for r in conn.execute('PRAGMA table_info(usage_daily_rollups)')}
+        self.providers = {r[1] for r in conn.execute('PRAGMA table_info(providers)')}
+        pricing = {r[1] for r in conn.execute('PRAGMA table_info(model_pricing)')}
+        self.can_price = {'model_id', 'input_cost_per_million', 'output_cost_per_million',
+                          'cache_read_cost_per_million', 'cache_creation_cost_per_million'} <= pricing
+
+    def log_count(self):
+        return self.conn.execute('SELECT COUNT(*) FROM proxy_request_logs').fetchone()[0]
+
+    def current_rows(self):
+        if not {'id', 'app_type', 'is_current'} <= self.providers or not (
+                {'limit_daily_usd', 'meta'} & self.providers):
+            return None
+        col = 'limit_daily_usd' if 'limit_daily_usd' in self.providers else 'NULL'
+        meta = 'meta' if 'meta' in self.providers else 'NULL'
+        return self.conn.execute(
+            f"SELECT id, {col}, {meta} FROM providers "
+            "WHERE app_type = 'claude' AND is_current = 1").fetchall()
+
+    def current_provider(self):
+        rows = self.current_rows()
+        if not rows or len(rows) != 1:
+            return None, None
+        pid, _, limit = provider_limit(rows[0])
+        return pid, limit
+
+    def find_pricing(self, model):
+        cache = self.prices
+        if not self.can_price:
+            return None
+        if model in cache:
+            return cache[model]
+        sel = ('SELECT input_cost_per_million, output_cost_per_million, cache_read_cost_per_million, '
+               'cache_creation_cost_per_million FROM model_pricing ')
+        cands, row = pricing_candidates(model), None
+        for c in cands:
+            row = self.conn.execute(sel + 'WHERE model_id = ?', (c,)).fetchone()
+            if row:
+                break
+        if not row:
+            for c in cands:
+                if prefix_ok(c):
+                    esc = c.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+                    row = self.conn.execute(sel + "WHERE model_id LIKE ? ESCAPE '\\' ORDER BY LENGTH(model_id) LIMIT 1",
+                                            (esc + '-%',)).fetchone()
+                    if row:
+                        break
+        prices = None
+        if row:
+            try:
+                vals = [Decimal(str(x)) for x in row]
+                if all(math.isfinite(x) and x >= 0 for x in vals):
+                    prices = vals
+            except (TypeError, ValueError, InvalidOperation):
+                prices = None
+        cache[model] = prices
+        return cache[model]
+
+    def estimate(self, entry):
+        prices = self.find_pricing(entry[U_MODEL])
+        return msg_cost(prices, entry) if prices is not None else None
+
+    def daily_amounts(self, query, params, pid, columns, initial=Decimal(0)):
+        """同一次扫描累加全局和限额分子。旧库缺 provider_id 时仍可给出全局值。"""
+        if pid is not None and 'provider_id' in columns:
+            rows = self.conn.execute('SELECT total_cost_usd, provider_id = ? ' + query, (pid, *params))
             total, current = initial, Decimal(0)
             for value, matches in rows:
                 amount = _decimal_usd(value)
@@ -684,27 +707,47 @@ def daily_amounts(conn, query, params, pid, initial=Decimal(0)):
                 if matches:
                     current += amount
             return total, current
-    rows = conn.execute('SELECT total_cost_usd ' + query, params)
-    return sum((_decimal_usd(v) for v, in rows), initial), None
+        rows = self.conn.execute('SELECT total_cost_usd ' + query, params)
+        return sum((_decimal_usd(v) for v, in rows), initial), None
 
-
-def today_totals(conn, pid, midnight, next_midnight, day, tail):
-    total, current = daily_amounts(
-        conn, "FROM proxy_request_logs WHERE created_at >= ? AND created_at < ? AND app_type = 'claude'",
-        (int(midnight), int(next_midnight)), pid, tail)
-    try:
-        rollup, provider = daily_amounts(
-            conn, "FROM usage_daily_rollups WHERE app_type = 'claude' AND date = ?", (day,), pid)
-    except sqlite3.OperationalError as error:
-        if 'no such table: usage_daily_rollups' not in str(error):
+    def today_totals(self, pid, midnight, next_midnight, day, tail):
+        if self.rollups and not {'total_cost_usd', 'app_type', 'date'} <= self.rollups:
             return None, None
-    else:
-        total += rollup
-        current = current + provider if current is not None and provider is not None else None
-    return _ledger_sum(total), _ledger_sum(current) if current is not None else None
+        total, current = self.daily_amounts(
+            "FROM proxy_request_logs WHERE created_at >= ? AND created_at < ? AND app_type = 'claude'",
+            (int(midnight), int(next_midnight)), pid, self.logs, tail)
+        if self.rollups:
+            rollup, provider = self.daily_amounts(
+                "FROM usage_daily_rollups WHERE app_type = 'claude' AND date = ?", (day,), pid, self.rollups)
+            total += rollup
+            current = current + provider if current is not None and provider is not None else None
+        return _ledger_sum(total), _ledger_sum(current) if current is not None else None
+
+    def session_amounts(self, sid):
+        usage = ['input_tokens', 'output_tokens']
+        usage += [k for k in ('cache_read_tokens', 'cache_creation_tokens') if k in self.logs]
+        used_sql = ' OR '.join(k + ' > 0' for k in usage)
+        for value, used, stamp in self.conn.execute(
+                f"SELECT total_cost_usd, {used_sql}, created_at FROM proxy_request_logs "
+                "WHERE session_id = ? AND app_type = 'claude'", (sid,)):
+            yield _decimal_usd(value), used, stamp
+
+    def candidates(self, sid):
+        """返回 (归属明确, 消息 ID 或 None, 用量签名或 None, 时间)。3.x 仅存代理日志。"""
+        source = "COALESCE(data_source,'proxy')" if 'data_source' in self.logs else "'proxy'"
+        query = f"""SELECT session_id, request_id, created_at, input_tokens, output_tokens,
+                           cache_read_tokens, cache_creation_tokens, {source}, status_code
+                    FROM proxy_request_logs WHERE app_type='claude'
+                    AND (session_id=? OR session_id IS NULL OR session_id='')"""
+        for owner, rid, ts, inp, out, cr, cw, source, status in self.conn.execute(query, (sid,)):
+            if isinstance(rid, str) and rid.startswith('session:'):
+                yield owner == sid, rid[8:], None, ts
+            elif source == 'proxy' and num(status) and 200 <= status < 300 and num(ts):
+                yield owner == sid, None, (inp, out, cr, cw), ts
 
 
-def reconcile(conn, sid, rows):
+# ── 与具体账本无关的匹配和汇总 ─────────────────────────────────────────
+def reconcile(ledger, sid, rows):
     """先按明确身份匹配，再按四种用量分组，时间有序的两端一对一消耗。
     每轮从同一快照重放，账单延迟写入、删除或换库都不依赖上轮判定。
     """
@@ -716,20 +759,12 @@ def reconcile(conn, sid, rows):
     unidentified = set()
     unknown = defaultdict(list)
     # 不为每条消息单独查库。空 session 的候选只作风险提示。
-    query = """SELECT session_id, request_id, created_at, input_tokens, output_tokens,
-                      cache_read_tokens, cache_creation_tokens, COALESCE(data_source,'proxy'), status_code
-               FROM proxy_request_logs WHERE app_type='claude'
-               AND (session_id=? OR session_id IS NULL OR session_id='')"""
-    for owner, rid, ts, inp, out, cr, cw, source, status in conn.execute(query, (sid,)):
-        if isinstance(rid, str) and rid.startswith('session:'):
-            if rid[8:] in rows:
-                (exact if owner == sid else unidentified).add(rid[8:])
-            continue
-        if source != 'proxy' or not num(status) or not 200 <= status < 300 or not num(ts):
-            continue
-        signature = inp, out, cr, cw
-        if signature in signatures:
-            dest = proxies if owner == sid else unknown
+    for owned, mid, signature, ts in ledger.candidates(sid):
+        if mid is not None:
+            if mid in rows:
+                (exact if owned else unidentified).add(mid)
+        elif signature in signatures:
+            dest = proxies if owned else unknown
             dest[signature].append(ts)
 
     groups = defaultdict(list)
@@ -764,72 +799,55 @@ def reconcile(conn, sid, rows):
 
 def relay_ledger(db, sid, st, now, midnight, next_midnight):
     """只读快照内计算会话和本地今日金额，全部成功后提交对账状态。"""
-    conn = sqlite3.connect(ro_uri(db), uri=True, timeout=1)
-    try:
-        conn.execute('BEGIN')
-        rows = {**st.get('matched', {}), **st['unl']}
-        rows = {mid: e for mid, e in rows.items() if e[U_TS] < 0 or e[U_TS] >= now - TAIL_AGE}
-        unl, uncertain = reconcile(conn, sid, rows)
-        cost, unpriced = Decimal(0), st.get('anonymous', 0)
-        # 旧版账本可能没有缓存列。只拼接这里枚举过的固定列名。
-        columns = {r[1] for r in conn.execute('PRAGMA table_info(proxy_request_logs)')}
-        usage = ['input_tokens', 'output_tokens']
-        usage += [k for k in ('cache_read_tokens', 'cache_creation_tokens') if k in columns]
-        used_sql = ' OR '.join(k + ' > 0' for k in usage)
-        last = int(st.get('trk', {}).get('cost', {}).get('lt', now))
-        fresh = Decimal(0)
-        for value, used, stamp in conn.execute(
-                f"SELECT total_cost_usd, {used_sql}, created_at FROM proxy_request_logs "
-                "WHERE session_id = ? AND app_type = 'claude'", (sid,)):
-            amount = _decimal_usd(value)
-            cost += amount
-            if type(stamp) in (int, float) and last <= stamp <= now:
-                fresh += amount
-            if not amount and used:
-                unpriced += 1
-        tail_today = Decimal(0)
-        cache = {}
-        for e in unl.values():
-            prices = find_pricing(conn, e[U_MODEL], cache)
-            if prices is None:
-                unpriced += 1
-                continue
-            c = msg_cost(prices, e)
-            cost += c
-            if last <= e[U_TS] <= now:
-                fresh += c
-            if midnight <= e[U_TS] < next_midnight:
-                tail_today += c
-        # 今日费用分三个口径（见文档 4）：
-        #   global = 全部 Claude 明细 + 当日汇总 + 本会话尾部（无日限额时显示）
-        #   cur    = 当前供应商可归属（proxy 明细 + 当日 rollup；日限额的分子）
-        #   unattr = global - cur（其它供应商、'_session' 会话日志、尚未入账的尾部；
-        #            由调用方按差值得到，不单独回传）
-        day = time.strftime('%Y-%m-%d', time.localtime(now))   # 本地日期，与 rollup.date 同口径
-        try:
-            pid, lim = current_provider(conn)
-        except (sqlite3.OperationalError, ValueError):
-            pid, lim = None, None
-        today_global, cur = today_totals(conn, pid if lim is not None else None,
-                                         midnight, next_midnight, day, tail_today)
-        if lim is not None and cur is None:
-            pid, lim = None, None
-        total = _ledger_sum(cost)
-        result = {
-            'cost': total,
-            'fresh': fresh,
-            'uncertain': uncertain,
-            'unpriced': int(unpriced),
-            'today_global': today_global,
-            'today_cur': cur,
-            'limit': lim,
-            'provider_id': pid,
-        }
-        st['matched'] = {k: v for k, v in rows.items() if k not in unl}
-        st['unl'] = unl
-        return result
-    finally:
-        conn.close()
+    with CCSwitchLedger.open(db) as ledger:
+        return aggregate_ledger(ledger, sid, st, now, midnight, next_midnight)
+
+
+def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
+    """账本提供候选、会话明细、估价、当前限额和当日合计。读完后才更新断点。"""
+    rows = {**st.get('matched', {}), **st['unl']}
+    rows = {mid: e for mid, e in rows.items() if e[U_TS] < 0 or e[U_TS] >= now - TAIL_AGE}
+    unl, uncertain = reconcile(ledger, sid, rows)
+    cost, unpriced = Decimal(0), st.get('anonymous', 0)
+    last = int(st.get('trk', {}).get('cost', {}).get('lt', now))
+    fresh = Decimal(0)
+    for amount, used, stamp in ledger.session_amounts(sid):
+        cost += amount
+        if type(stamp) in (int, float) and last <= stamp <= now:
+            fresh += amount
+        if not amount and used:
+            unpriced += 1
+    tail_today = Decimal(0)
+    for e in unl.values():
+        c = ledger.estimate(e)
+        if c is None:
+            unpriced += 1
+            continue
+        cost += c
+        if last <= e[U_TS] <= now:
+            fresh += c
+        if midnight <= e[U_TS] < next_midnight:
+            tail_today += c
+    day = time.strftime('%Y-%m-%d', time.localtime(now))
+    pid, lim = ledger.current_provider()
+    today_global, cur = ledger.today_totals(pid if lim is not None else None,
+                                            midnight, next_midnight, day, tail_today)
+    if lim is not None and cur is None:
+        pid, lim = None, None
+    total = _ledger_sum(cost)
+    result = {
+        'cost': total,
+        'fresh': fresh,
+        'uncertain': uncertain,
+        'unpriced': int(unpriced),
+        'today_global': today_global,
+        'today_cur': cur,
+        'limit': lim,
+        'provider_id': pid,
+    }
+    st['matched'] = {k: v for k, v in rows.items() if k not in unl}
+    st['unl'] = unl
+    return result
 
 
 def track(st, key, value, now, epoch=None):

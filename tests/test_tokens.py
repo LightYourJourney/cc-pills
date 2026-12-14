@@ -1258,8 +1258,8 @@ class Relay(Base):
         c.close()
         conn = sqlite3.connect(db)
         try:
-            self.assertIsNone(self.t.find_pricing(conn, 'bad-inf', {}), 'inf 价格被当成有效报价')
-            self.assertIsNone(self.t.find_pricing(conn, 'bad-neg', {}), '负价被当成有效报价')
+            self.assertIsNone(self.t.CCSwitchLedger(conn).find_pricing('bad-inf'), 'inf 价格被当成有效报价')
+            self.assertIsNone(self.t.CCSwitchLedger(conn).find_pricing('bad-neg'), '负价被当成有效报价')
         finally:
             conn.close()
 
@@ -1579,7 +1579,7 @@ class Relay(Base):
         c.close()
         conn = sqlite3.connect(db)
         try:
-            self.assertIsNotNone(self.t.find_pricing(conn, 'o3-mini', {}),
+            self.assertIsNotNone(self.t.CCSwitchLedger(conn).find_pricing('o3-mini'),
                                  'o3-mini 没有走 LIKE 前缀回落')
         finally:
             conn.close()
@@ -1654,7 +1654,7 @@ class Relay(Base):
         c.close()
         conn = sqlite3.connect(db)
         try:
-            self.assertIsNone(self.t.find_pricing(conn, 'qwen-2_5-coder', {}),
+            self.assertIsNone(self.t.CCSwitchLedger(conn).find_pricing('qwen-2_5-coder'),
                               '_ 被当作 SQLite LIKE 单字符通配符误匹配了其他模型')
         finally:
             conn.close()
@@ -1967,7 +1967,7 @@ class DailyLimit(Base):
         with contextlib.closing(sqlite3.connect(db)) as conn:
             conn.execute("update proxy_request_logs set total_cost_usd = '1.5e308' where request_id = 'b1'")
             with self.assertRaises(ValueError):
-                self.t.today_totals(conn, 'B', midnight, tomorrow,
+                self.t.CCSwitchLedger(conn).today_totals('B', midnight, tomorrow,
                                     time.strftime('%Y-%m-%d', time.localtime(now)), self.t.Decimal(0))
 
     def test_legacy_providers_table_without_meta_column(self):

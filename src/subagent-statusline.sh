@@ -124,6 +124,16 @@ initprev=$prev                              # 锁内重读后与它比较：未�
 JQ_FIELDS='
   def clean: gsub("[\r\n\t\u2028\u2029]+"; " ") | gsub("\\p{Cc}"; "") | sub("^ +"; "") | sub(" +$"; "");
   def tokens: if type == "number" and . >= 0 and . < 999950000000 then . else null end;
+  def textfield: if type == "string" then clean else "" end;
+  def agent_sample:
+    objects | select(.id | type == "string") | (.status | textfield) as $st
+    | {id, state: $st, live: (["running", "", "pending", "waiting"] | index($st) != null),
+       count: (.tokenCount | tokens)};
+  def agent_info:
+    agent_sample + {size: (.contextWindowSize | tokens),
+       started: ((.startTime | numbers) // null), model: (.model | textfield),
+       effort: (.effort | if type == "number" then tostring else textfield end),
+       name: (.name | textfield), label: (.label | textfield), description: (.description | textfield)};
 '
 rendered=$(printf '%s\n' "$prev" "$input" | jq -sc "$JQ_FIELDS"'
   # 显示宽度：与主栏 dw() 同一模型——1/2 字节 UTF-8 字符各占 1 列，3/4 字节占 2 列。
@@ -166,14 +176,11 @@ rendered=$(printf '%s\n' "$prev" "$input" | jq -sc "$JQ_FIELDS"'
   # 「没有这个字段」只隐藏它那一段——与 mod 同口径（12-10 用户裁定；此前 status / effort / name
   # 被 tostring 原样打出来，其余几种让整行回到默认渲染）
   | try (
-    select(.id | type == "string")             # 契约里 id 是字符串；别的类型拿去索引 $prev 会出错
-  | (.status | if type == "string" then clean else "" end) as $st
-  | ($st == "" or $st == "running" or $st == "pending" or $st == "waiting") as $live
-  | (.tokenCount | tokens) as $tc
+    agent_info | .state as $st | .live as $live | .count as $tc
 
   # ── ctx 剩余百分比（纯文本；token 为 0 视为尚无首次用量，隐藏；<20% 追加 ⚠）──
-  | (if ($tc != null) and ($tc > 0) and (.contextWindowSize | tokens | . > 0)
-     then ((100 - ($tc * 100 / .contextWindowSize)) | floor
+  | (if ($tc != null) and ($tc > 0) and (.size > 0)
+     then ((100 - ($tc * 100 / .size)) | floor
            | if . < 0 then 0 elif . > 100 then 100 else . end)
      else null end) as $pct
   | (if $pct == null then null
@@ -181,8 +188,8 @@ rendered=$(printf '%s\n' "$prev" "$input" | jq -sc "$JQ_FIELDS"'
      else "ctx 剩\($pct)%" end) as $ctxS
 
   # ── 运行时长（startTime 为 epoch 毫秒；非活跃态不显示；≥24h 用 XdYh）────
-  | (if $live and ((.startTime // null) | type == "number") and (.startTime > 1e12)
-     then (($now - .startTime / 1000) | floor | if . < 0 then 0 else . end)
+  | (if $live and (.started > 1e12)
+     then (($now - .started / 1000) | floor | if . < 0 then 0 else . end)
      else null end) as $dur
   | (if $dur == null then null
      elif $dur < 60    then "\($dur)s"
@@ -213,12 +220,9 @@ rendered=$(printf '%s\n' "$prev" "$input" | jq -sc "$JQ_FIELDS"'
 
   # ── 其余各段（纯文本，无 ANSI——面板会把转义码当字面文本显示）─────────
   | (if $tc == null or $tc <= 0 then "" else ($tc | kfmt) end) as $tok
-  | (.model | if type == "string" then (clean | sub("^claude-"; "") | sub("\\[1m\\]$"; "")) else "" end) as $model
-  | (.effort | if type == "string" then clean elif type == "number" then tostring else "" end) as $eff
-  | (.name | if type == "string" then clean else "" end) as $rawname
-  | (.label | if type == "string" then clean else "" end) as $lb
-  | (.description | if type == "string" then clean else "" end) as $ds
-  | (if $lb != "" then $lb else $ds end) as $desc
+  | (.model | sub("^claude-"; "") | sub("\\[1m\\]$"; "")) as $model
+  | .effort as $eff | .name as $rawname
+  | (if .label != "" then .label else .description end) as $desc
   # name 通常是无信息量的 "agent"，只有携带真实名字时才显示
   | (if $rawname != "" and $rawname != "agent" and ($desc | contains($rawname) | not)
      then $rawname else "" end) as $name
@@ -341,25 +345,22 @@ if [ "$got" = 1 ]; then
   [ -f "$STATE" ] && [ ! -L "$STATE" ] && [ -O "$STATE" ] && { prev=$(< "$STATE"); } 2>/dev/null
   [ "$prev" = "$initprev" ] || is_obj "$prev" || prev='{}'
   new=$(printf '%s\n' "$prev" "$input" | jq -sc --argjson n "$n" "$JQ_FIELDS"'
-    .[0] as $prev | .[1] | now as $wall
+    .[0] as $prev | .[1] | [.tasks[] | agent_sample] as $agents | now as $wall
     # 本轮 input 里出现的 id 不参与 600 秒剪枝：剪掉后会被当成新条目按 $n 重建，读数没变
     # 也把基线挪到了现在，下一次读数增加时会算出一个跨越整个剪枝窗口的假速率。
     # 剪枝按写回时刻 $wall 而不是渲染时刻 $n：别家进程可能在本轮渲染之后写入条目，
     # 按 $n 会把那些 t > $n 的新鲜条目当「未来时间戳」丢掉（并发写回实测丢条目）。
-    | (.tasks | if type == "array"
-         then [.[] | objects | select(.id | type == "string") | .id] else [] end) as $ids
+    | ($agents | map(.id)) as $ids
     | ($prev | with_entries(.key as $id | select(
         (.value | type == "object")
         and (.value.t | type == "number")
         and (.value.t <= $wall)
         and ((.value.t > ($wall - 600)) or (($ids | index($id)) != null))))) as $base
-    | reduce ((.tasks | if type == "array" then .[] else empty end) | objects | select(.id | type == "string")) as $t
+    | reduce $agents[] as $t
         ($base;
-         # status 与渲染用同一个 clean 口径（不是字符串同样当空状态）：直接拿原值比对时
-         # " running" 会被当成已结束，这一帧刚显示过速率、写回却把条目删掉。
-         $t.id as $i | ($t.status | if type == "string" then clean else "" end) as $s | ($t.tokenCount | tokens) as $c
+         $t.id as $i | $t.count as $c
          | if .[$i].t > $n then .  # 锁内重读到了更新的基线，旧采样的状态和读数都已过时
-           elif (["running", "", "pending", "waiting"] | index($s)) == null then del(.[$i])
+           elif ($t.live | not) then del(.[$i])
            elif $c == null then .[$i] //= {t: $n, k: null}
            elif (.[$i].k | tokens) == null or (.[$i].k == 0 and $c > 0)
              then .[$i] = {t: $n, k: $c, r: null}

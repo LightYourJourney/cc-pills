@@ -1,3 +1,4 @@
+import { adaptAgentInfo } from './agent-info.ts'
 import display from './display-cases.ts'
 import { expect, test } from 'claude-code/testing'
 import { kfmt, register, sweepStale } from './register.tsx'
@@ -620,4 +621,21 @@ test('sweepStale drops entries over an hour old, keeps the rest and clock-rollba
   expect([...m.keys()]).toEqual(['b', 'c'])
   expect(sweepStale(m, 3_601_001)).toBe(1)           // b 过期；c 的 t 在未来，不删
   expect([...m.keys()]).toEqual(['c'])
+})
+
+test('AgentInfo 兼容缺字段和新增字段，缺失的计数不变成零', () => {
+  const sparse = { id: 'a', description: 'old', extra: true }
+  const a = adaptAgentInfo(sparse)
+  expect(a.tokens).toBe(null)
+  expect(a.desc).toBe('old')
+  expect(a.live).toBe(true)
+  expect(a.cols).toBe(120)
+  const b = adaptAgentInfo({ ...sparse, label: 'new\nrow', tokenCount: 0, effort: 2,
+    status: ' completed ', model: {}, contextWindowSize: '1000', columns: NaN })
+  expect(b.tokens).toBe(0)
+  expect(b.desc).toBe('new row')
+  expect(b.effort).toBe('2')
+  expect(b.windowSize).toBe(null)
+  expect(b.live).toBe(false)
+  expect(b.model).toBe('')
 })

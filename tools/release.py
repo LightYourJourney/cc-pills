@@ -8,7 +8,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO = 'LightYourJourney/cc-pills'
-REQUIRED = {'macos', 'linux', 'jq16', 'python39', 'bash42', 'plugin'}
+REQUIRED = {'macos', 'linux', 'jq16', 'python39', 'bash42', 'contracts',
+            'plugin-2.1.330', 'plugin-2.1.341', 'plugin-2.1.346'}
 
 
 def run(*args):

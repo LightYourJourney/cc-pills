@@ -1,0 +1,23 @@
+[
+  {
+    "version": "2.1.90",
+    "stdin": {"model": {"display_name": "Sonnet"}, "context_window": {"remaining_percentage": 74}},
+    "visible": ["Sonnet", "26%"],
+    "message": {"id": "a", "usage": {"input_tokens": 12, "output_tokens": 4}},
+    "totals": ["12", "4"]
+  },
+  {
+    "version": "2.1.251",
+    "stdin": {"model": {"display_name": "Opus"}, "context_window": {"used_percentage": 41}, "rate_limits": {"spend_limit": {"used_percentage": 54}}},
+    "visible": ["Opus", "41%", "54%"],
+    "message": {"id": "a", "usage": {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 25, "cache_creation_input_tokens": 10}},
+    "totals": ["40", "7"]
+  },
+  {
+    "version": "2.1.346",
+    "stdin": {"model": {"display_name": "Opus"}, "context_window": {"used_percentage": 31, "remaining_percentage": 68}, "rate_limits": {"spend_limit": {"used_percentage": 35, "used_usd": 7, "limit_usd": 20, "period": "weekly"}}, "effort": {"level": "high"}, "extra": true},
+    "visible": ["Opus", "high", "31%", "本周 $7.00/$20.00"],
+    "message": {"id": "a", "model": "claude-opus-5-5", "stop_reason": "end_turn", "usage": {"input_tokens": 5, "output_tokens": 8, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10, "cache_creation": {"ephemeral_1h_input_tokens": 6}, "future": 15}},
+    "totals": ["35", "8"]
+  }
+]

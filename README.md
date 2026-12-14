@@ -59,6 +59,8 @@ Chinese README: [README.zh.md](README.zh.md). Design rationale and past rulings:
 | python3 ≥ 3.9 | yes | CI runs the full suite on Python 3.9 (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS); below 3.9 the installer refuses and the diagnostic reports FAIL |
 | jq 1.6 | yes | What Debian 12 / Ubuntu 22.04 ship; CI runs the full suite on it in its own job (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS). jq 1.7 relaxed object-literal syntax — 1.6 rejects `{k: $n + 1}` outright |
 
+See the [external compatibility matrix](docs/COMPATIBILITY.md#english) for Claude Code and CC Switch versions, sources and test coverage. The main status line works without CC Switch or the AgentRow plugin.
+
 ## Install
 
 ```bash
@@ -172,7 +174,7 @@ tools/lib/points_to.sh        settings-command matching shared by install and do
 tools/lib/scrub.sh            credential scrubbing shared by install and doctor
 tools/lib/version.sh          `ver_ge` dependency version comparison shared by install and doctor
 tests/                        unit + golden + property + contrast-matrix tests
-.github/workflows/tests.yml   CI: full suite on macOS, Linux, bash 4.2, Python 3.9 and jq 1.6, plus ShellCheck and a separate plugin job
+.github/workflows/tests.yml   CI: full suite on macOS, Linux, bash 4.2, Python 3.9 and jq 1.6, plus ShellCheck and input and plugin tests
 install.sh  run_tests.sh
 ```
 
@@ -180,13 +182,13 @@ install.sh  run_tests.sh
 
 ```bash
 bash run_tests.sh              # parallel shards; ~1 min on an 8-core machine, fully isolated (no live caches, no network)
-bash run_tests.sh tokens       # one module: render / tokens / accounting / theme / cache / subagent / freshness / install / doctor / parallel / infra
+bash run_tests.sh tokens       # one module: render / tokens / accounting / theme / cache / subagent / freshness / install / doctor / parallel / infra / compat
 claude plugin test mods/agent-row          # also run by run_tests.sh when the CLI supports plugin test
 UPDATE_GOLDEN=1 bash run_tests.sh render   # after an intentional rendering change
 ```
 
 CI runs the full suite on macOS and on `ubuntu-latest`, plus once more with a source-built
-bash 4.2.0 first in PATH, once on Python 3.9, and once on jq 1.6. A separate plugin job runs the mod tests with a pinned Claude Code CLI and empty configuration. Linux, bash 4.2, Python 3.9 and jq 1.6 results are in the
+bash 4.2.0 first in PATH, once on Python 3.9, and once on jq 1.6. One job checks input and ledger formats. Three jobs run the mod tests with pinned Claude Code CLIs and empty configurations. Linux, bash 4.2, Python 3.9 and jq 1.6 results are in the
 compatibility matrix above; the concurrent panel-write case is skipped on the four ubuntu
 jobs because that runner's cross-process `mkdir` visibility is not POSIX-consistent, and the
 five system-bash-3.2 cases only run on macOS (evidence in [docs/DECISIONS.md](docs/DECISIONS.md)).
@@ -199,7 +201,7 @@ the raw samples, median, P95, commit and environment for 90 days. Compare runs o
 Incorrect output fails the benchmark. Timing changes do not block releases.
 
 After pushing main, run `python3 -I tools/release.py` with an authenticated GitHub CLI.
-Use `--publish` to create and push the annotated version tag after all six required jobs pass.
+Use `--publish` to create and push the annotated version tag after all nine required jobs pass.
 
 ## Accuracy caveats
 

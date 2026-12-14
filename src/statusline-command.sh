@@ -162,6 +162,9 @@ JQ_CONTEXT='
   def ctx_percent:
     ((.used_percentage | numbers) // (.remaining_percentage | numbers | 100 - .) // null)
     | if . == null then null else clamp | round end;
+  def claude_summary:
+    {model: ((.model | obj | .display_name | strings | display) // ""),
+     context: (.context_window | obj | ctx_percent)};
 '
 BASH_MIN=402             # 主版本 × 100 + 次版本
 if [ "${1:-}" != --facts ] && [ $(( ${BASH_VERSINFO[0]:-0} * 100 + ${BASH_VERSINFO[1]:-0} )) -lt "$BASH_MIN" ]; then
@@ -171,8 +174,8 @@ if [ "${1:-}" != --facts ] && [ $(( ${BASH_VERSINFO[0]:-0} * 100 + ${BASH_VERSIN
   done
   [ "${1:-}" = "--refresh" ] && exit 0
   read_frame
-  jq -rs "$JQ_CONTEXT"'frame | [(.model | obj | .display_name | strings | display),
-    (.context_window | obj | ctx_percent | numbers | tostring + "%")]
+  jq -rs "$JQ_CONTEXT"'frame | claude_summary | [.model,
+    (.context | numbers | tostring + "%")]
     | map(gsub("\\p{Cc}"; "") | select(length > 0)) | join(" · ")' 2>/dev/null <<< "$input"
   exit 0
 fi
@@ -182,7 +185,7 @@ fi
 umask 077
 unset CDPATH   # 相对工作目录按调用位置解析，忽略交互 shell 的目录搜索路径
 
-VERSION=1.2.0           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
+VERSION=1.3.0           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
 # ── 可调参数 ────────────────────────────────────────────────────────────
 THEME=auto               # auto | tokyonight | dracula | catppuccin | onedark | nord
 GLYPHS=nerd              # nerd | ascii（终端字体没有 Nerd Font 时用 ascii）
@@ -759,64 +762,71 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
   # 网关 spend_limit 的 period 只认三个周期。入参只能是字符串或 null（调用处先按类型把关）：
   # 数组 / 对象入参下 index 会做子数组或键匹配，["daily"]、{"a":1} 都能通过这份白名单。
   def okperiod: . as $p | if (["daily", "weekly", "monthly"] | index($p)) != null then $p else null end;
+  # Claude Code stdin 适配层。缺字段保留 null，路径和会话键不可改写。
+  def quota_input: obj | {percent: (.used_percentage | num), reset: (.resets_at | num)};
+  def gateway_input:
+    obj | select((.period | type) == "string" or .period == null)
+    | quota_input + {period: (.period | okperiod), amount: (.used_usd | nn), cap: (.limit_usd | nn)};
+  def claude_frame:
+    frame | (.rate_limits | obj) as $limits | (.cost | obj) as $cost | (.prompt_cache | obj) as $cache
+    | claude_summary + {
+      dir: (((.workspace | obj).current_dir | dirfield) // (.cwd | dirfield) // "-"),
+      effort: (((.effort | obj).level | select(type == "string" or type == "number") | tostring | display) // "-"),
+      input: (.context_window | obj | .total_input_tokens | nn),
+      short: ($limits.five_hour | quota_input), week: ($limits.seven_day | quota_input),
+      gateway: (($limits.spend_limit | gateway_input) // {}),
+      cost: ($cost.total_cost_usd | nn), api_ms: ($cost.total_api_duration_ms | nn),
+      cache: {observed: ($cache.caching_observed == true), warm: ($cache.warm == true),
+              expires: ($cache.expires_at | num), ttl: (if $cache.ttl == "1h" then 3600 else 300 end),
+              recache: ($cache.recache_tokens_if_cold | nn), hit: ($cache.hit_ratio | nn)},
+      transcript: ((.transcript_path | strings | select(index("\u0000") == null) | @uri) // "-"),
+      sid: ((.session_id | strings | select(test("\\p{Cc}") | not)) // "-")
+    };
   def quota($q):                              # → [已用%, 重置倒计时, "已用,resets_at"]
-    if ($q.used_percentage | num) == null then ["-", "-", "-"]
-    elif ($q.resets_at | num) != null and $q.resets_at <= $now then ["expired", "-", "-"]
-    else [ ($q.used_percentage | clamp | pct | tostring),
+    if $q.percent == null then ["-", "-", "-"]
+    elif $q.reset != null and $q.reset <= $now then ["expired", "-", "-"]
+    else [ ($q.percent | clamp | pct | tostring),
            # 重置倒计时超过一年不显示（与下面 cache 倒计时的一年上限同口径，12-10 用户裁定）：
            # resets_at 离谱（1e19 / 1e300）时会打出「↺115740740719943d15h」
-           (if ($q.resets_at | num) == null or $q.resets_at - $now > 31536000 then "-"
-            else ($q.resets_at - $now | floor | dfmt) end),
-           (if ($q.resets_at | num) == null then "-"
-            else "\($q.used_percentage | clamp),\($q.resets_at + 0)" end) ] end;
-  frame as $in | ($in.context_window | obj) as $cw | ($in.prompt_cache | obj) as $p |
-  # period 在这里一处收口：缺失 / 不认识的周期（上游以后加别的）按没有周期处理——照常显示
-  # 「限额 N%」，只是不外推节奏；类型就不对（数组 / 对象 / 数字）说明整份数据不可信，整项隐藏。
-  # 这样显示与传给 token 助手的 sparg 都只会见到三个周期之一或 null。
-  ($in.rate_limits | obj) as $rl | ($in.cost | obj) as $c |
-  ($rl.spend_limit | obj
-   | if (.resets_at | num) != null and .resets_at <= $now then {} else . end
-   | (.period | type) as $t
-   | if $t == "string" or $t == "null" then .period = (.period | okperiod) else {} end) as $sl |
-  # ctx 先取整再比阈值：显示 70% 就该是黄（约束 13 同理，显示值与着色同源）
-  ($cw | ctx_percent) as $ctx |
-  [ ((($in.workspace | obj).current_dir | dirfield) // ($in.cwd | dirfield) // "-"),
-    ((($in.model | obj).display_name | strings | display) // "-"),
-    ((($in.effort | obj).level | select(type == "string" or type == "number") | tostring | display) // "-"),
+           (if $q.reset == null or $q.reset - $now > 31536000 then "-"
+            else ($q.reset - $now | floor | dfmt) end),
+           (if $q.reset == null then "-"
+            else "\($q.percent | clamp),\($q.reset + 0)" end) ] end;
+  claude_frame as $in | $in.cache as $p |
+  ($in.gateway | if .reset != null and .reset <= $now then {} else . end) as $sl |
+  $in.context as $ctx |
+  [ $in.dir, $in.model, $in.effort,
     (if $ctx == null then "-" else ($ctx | tostring) end),
     (if $ctx == null then "-" elif $ctx >= $bad then "bad" elif $ctx >= $warn then "warn" else "ok" end),
-    (if ($cw.total_input_tokens | nn) == null then "-" else ($cw.total_input_tokens | hfmt) end),
-    (quota($rl.five_hour | obj) | .[]),
-    (quota($rl.seven_day | obj) | .[]),
-    ($c.total_cost_usd | usd),
+    (if $in.input == null then "-" else ($in.input | hfmt) end),
+    (quota($in.short) | .[]),
+    (quota($in.week) | .[]),
+    ($in.cost | usd),
     # 超过一年不是 api 时长（1e300 毫秒会打出「api 1.157e+292d15h」），隐藏该项（12-10）
-    (if ($c.total_api_duration_ms | nn) == null or ($c.total_api_duration_ms / 1000 | floor) > 31536000 then "-"
-     else ($c.total_api_duration_ms / 1000 | floor | dfmt) end),
+    (if $in.api_ms == null or ($in.api_ms / 1000 | floor) > 31536000 then "-"
+     else ($in.api_ms / 1000 | floor | dfmt) end),
     # cache 项："<剩余秒数> <TTL 秒数>"；expires_at 已过记作 "cold"；warm=false 而未到期、
     # 未观察到缓存或缺 expires_at 为 "-"（只按过期时间判冷）
-    (if $p.caching_observed != true or ($p.expires_at | num) == null then "-"
-     elif $p.expires_at <= $now then "cold"
+    (if $p.observed != true or $p.expires == null then "-"
+     elif $p.expires <= $now then "cold"
      elif $p.warm != true then "-"
      # 剩余秒数封顶一年：expires_at 离谱（1e19）时 jq 会打出 19 位整数，bash 的
      # [ -ge ] 超出 64 位范围直接报错，整条 cache 项连同 stderr 一起坏掉
-     else "\([($p.expires_at - $now | floor), 31536000] | min) \(if $p.ttl == "1h" then 3600 else 300 end)" end),
-    (if ($p.recache_tokens_if_cold | nn) == null then "-" else ($p.recache_tokens_if_cold | hfmt) end),
-    ($p.hit_ratio | hit_percentages | .[]),
-    # transcript 路径要原样交给后台。先编码再经过下方的制表符协议，保留换行与反斜杠。
-    (($in.transcript_path | strings | select(index("\u0000") == null) | @uri) // "-"),
-    # 会话标识参与选择缓存，改写控制字符或把数字转成文本会命中另一个会话。
-    (($in.session_id | strings | select(test("\\p{Cc}") | not)) // "-"),
+     else "\([($p.expires - $now | floor), 31536000] | min) \($p.ttl)" end),
+    (if $p.recache == null then "-" else ($p.recache | hfmt) end),
+    ($p.hit | hit_percentages | .[]),
+    $in.transcript, $in.sid,
     # 网关花费限额 rate_limits.spend_limit（官方 schema：已用可超过 100；resets_at 已过则不出现）
-    (if ($sl.used_percentage | num) == null then "-" else ($sl.used_percentage | if . < 0 then 0 elif . > 999 then 999 else . + 0 end | pct | tostring) end),
-    (if ($sl.used_percentage | num) == null or ($sl.resets_at | num) == null or $sl.period == null then "-"
-     else "\($sl.used_percentage),\($sl.resets_at + 0),\($sl.period)" end),
+    (if $sl.percent == null then "-" else ($sl.percent | if . < 0 then 0 elif . > 999 then 999 else . + 0 end | pct | tostring) end),
+    (if $sl.percent == null or $sl.reset == null or $sl.period == null then "-"
+     else "\($sl.percent),\($sl.reset + 0),\($sl.period)" end),
     ($sl.period // "-"),
     # 网关金额更新慢于百分比。跨越用尽边界或相差超过一个百分点时只显示当前百分比。
-    (if ($sl.used_usd | nn) != null and ($sl.limit_usd | nn) > 0 and ($sl.used_percentage | num) != null
-          and ((($sl.used_usd >= $sl.limit_usd) != ($sl.used_percentage >= 100))
-               or (($sl.used_usd / $sl.limit_usd * 100 - $sl.used_percentage) | fabs) > 1)
-     then "-" else ($sl.used_usd | usd) end),
-    (if ($sl.limit_usd | nn) == null or $sl.limit_usd <= 0 then "-" else ($sl.limit_usd | usd) end)
+    (if $sl.amount != null and $sl.cap > 0 and $sl.percent != null
+          and ((($sl.amount >= $sl.cap) != ($sl.percent >= 100))
+               or (($sl.amount / $sl.cap * 100 - $sl.percent) | fabs) > 1)
+     then "-" else ($sl.amount | usd) end),
+    (if $sl.cap == null or $sl.cap <= 0 then "-" else ($sl.cap | usd) end)
   ] | map(tostring | gsub("[\t\n]"; " ") | gsub("\\p{Cc}"; "")   # 约束 16：按 Unicode 剔除控制字符（含 C1，
          | if . == "" then "-" else . end)                         # C locale 下 bash 的 [[:cntrl:]] 认不出）；空串也占位
     | join("\t")' 2>/dev/null <<< "$input")

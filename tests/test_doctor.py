@@ -1611,7 +1611,7 @@ class Doctor(unittest.TestCase):
         self.assertIn('日限额', self.sb.detail(r, '数据/CCSwitch库'))
 
     def test_limit_state_matches_tokens_current_provider(self):
-        """doctor 经 --provider-state 调用的探针与 TOKENS.current_provider 同源（limit_state）；
+        """doctor 经 --provider-state 调用的探针与 CCSwitchLedger.current_provider 同源（limit_state）；
         这里锁的是 doctor 把探针结果映射成状态的那一层，以 current_provider 为 oracle。
 
         唯一必须锁死的语义是「PASS ⇔ 上游认为限额可用」；未设置与非法值都隐藏，
@@ -1633,7 +1633,7 @@ class Doctor(unittest.TestCase):
                 db = self.sb.make_ccswitch([row], columns=columns)
                 ro = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
                 try:
-                    _, lim = TOKENS.current_provider(ro)
+                    _, lim = TOKENS.CCSwitchLedger(ro).current_provider()
                 finally:
                     ro.close()
                 r = self.sb.run(env=env)
