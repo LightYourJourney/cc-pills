@@ -1213,19 +1213,28 @@ class Install(unittest.TestCase):
         self.assertIn('缺少依赖 jq', r.stdout)
         self.assertNotIn('不是合法 JSON', r.stdout)
 
+    def test_commands_are_private_by_default(self):
+        self.assertEqual(self.run_sh().returncode, 0)
+        s = self.cmds(sub=False)
+        s['statusLine']['command'] = 'curl --cookie sid=private-sentinel /other/statusline-command.sh'
+        for args in ((), ('--check',), ('--doctor',), ('--uninstall',)):
+            r = self.run_sh(*args, settings=s)
+            self.assertNotIn('private-sentinel', r.stdout + r.stderr)
+            self.assertNotIn('/other/', r.stdout + r.stderr)
+
     def test_check_scrubs_credentials_from_settings_command(self):
-        """--check 会把 settings 里的命令行打给用户照着修；命令里写着 ANTHROPIC_API_KEY=…
+        """--check --verbose 会把 settings 里的命令行打给用户照着修；命令里写着 ANTHROPIC_API_KEY=…
         时不能把密钥原样贴出来（doctor 对同一行会抹成 ***）。"""
         self.assertEqual(self.run_sh().returncode, 0)
         secret = 'sk-ant-api03-SECRETabcdef123456'
         s = self.cmds(sub=False)
         s['statusLine']['command'] = f'ANTHROPIC_API_KEY={secret} bash {self.dest}/statusline-command.sh'
-        r = self.run_sh('--check', settings=s)
+        r = self.run_sh('--check', '--verbose', settings=s)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn(secret, r.stdout + r.stderr)
         self.assertIn('ANTHROPIC_API_KEY=***', r.stdout)
         # 安装模式同样会打印同一行
-        r = self.run_sh(settings=s)
+        r = self.run_sh('--verbose', settings=s)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn(secret, r.stdout + r.stderr)
         self.assertIn('ANTHROPIC_API_KEY=***', r.stdout)
@@ -1236,7 +1245,7 @@ class Install(unittest.TestCase):
         secret = 'sk-ant-api03-SECRETabcdef123456'
         s = self.cmds(sub=False)
         s['statusLine']['command'] = f'ANTHROPIC_API_KEY={secret} bash statusline-command.sh'
-        r = self.run_sh('--uninstall', settings=s)
+        r = self.run_sh('--uninstall', '--verbose', settings=s)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn(secret, r.stdout + r.stderr)
         self.assertIn('ANTHROPIC_API_KEY=***', r.stderr)

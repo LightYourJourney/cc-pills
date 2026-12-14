@@ -52,7 +52,7 @@ keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> [文件
          # 只判 -f 不够：chmod 000 的副本 bash 读不进来，状态栏是空的
          res FAIL "安装/$key" "命令指向 $DEST/${f}，该文件存在但不可读（权限）" "chmod u+r \"$DEST/$f\""
        elif [ -f "$DEST/$f" ]; then
-         res PASS "安装/$key" "指向 $DEST/$f"
+         res PASS "安装/$key" "指向 $DEST/$f$(command_detail "$cmd")"
        else
          # 与下面「安装/副本-…」同口径：占着路径的目录 / FIFO 说「不是普通文件」，不说「不存在」
          if [ -e "$DEST/$f" ] || [ -L "$DEST/$f" ]; then
@@ -64,11 +64,11 @@ keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> [文件
     2) # 只有文件名、路径不明：文件在时改成绝对路径就能用；文件不在时照做仍 FAIL（面板脚本尤其如此），
        #    改用调用方给的 fix（重装 / 改用 mod）
        if [ -e "$DEST/$f" ] || [ -L "$DEST/$f" ]; then
-         res FAIL "安装/$key" "无法确认执行关系或路径不明：$(printf '%s' "$cmd" | scrub)" "改成指向 $DEST/$f 的绝对路径"
+         res FAIL "安装/$key" "无法确认执行关系或路径不明$(command_detail "$cmd")" "改成指向 $DEST/$f 的绝对路径"
        else
-         res FAIL "安装/$key" "无法确认执行关系或路径不明：$(printf '%s' "$cmd" | scrub)" "$fix"
+         res FAIL "安装/$key" "无法确认执行关系或路径不明$(command_detail "$cmd")" "$fix"
        fi ;;
-    *) res FAIL "安装/$key" "命令未指向已安装副本：$(printf '%s' "$cmd" | scrub)" "改成指向 $DEST/$f 的绝对路径" ;;
+    *) res FAIL "安装/$key" "命令未指向已安装副本$(command_detail "$cmd")" "改成指向 $DEST/$f 的绝对路径" ;;
   esac
 }
 keycheck statusLine statusline-command.sh FAIL

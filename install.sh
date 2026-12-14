@@ -4,8 +4,9 @@
 #   bash install.sh                 复制脚本到 ${CLAUDE_CONFIG_DIR:-~/.claude}
 #   bash install.sh --with-subagent  同时安装 subagent 状态行
 #   bash install.sh --with-conf      用户配置不存在时写入示例配置（${XDG_CONFIG_HOME:-~/.config}/claude-statusline.conf）
+#   bash install.sh --verbose       附加经脱敏的配置命令，分享前仍需检查
 #   bash install.sh --check          核对线上副本与 settings 两个键（不改任何文件）
-#   bash install.sh --doctor [参数]  运行诊断（别名：tools/doctor.sh，纯只读，见其文件头）；
+#   bash install.sh --doctor [参数]  运行诊断（别名：tools/doctor.sh，默认只读，见其文件头）；
 #                                    --doctor 必须是第一个参数，其余参数原样交给诊断脚本
 #   bash install.sh --uninstall      删除已安装的副本（线上有改动时拒绝，需 --force），
 #                                    并提示仍指向已删除脚本的 settings 键
@@ -19,7 +20,7 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DEST=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf
 FILES=(statusline-command.sh statusline-tokens.py statusline-theme.py)
-WITH_SUB=0; WITH_CONF=0; MODE=install; FORCE=0
+WITH_SUB=0; WITH_CONF=0; MODE=install; FORCE=0; VERBOSE=0
 # --doctor 只是别名：诊断实现在 tools/doctor.sh（只读，与安装无关），这里不重复逻辑
 if [ "${1:-}" = --doctor ]; then
   shift
@@ -37,6 +38,7 @@ for a in "$@"; do
         echo "--check 与 --uninstall 互斥，不能同时给出（--help 看用法）" >&2; exit 2; }
       MODE=${a#--} ;;
     --force) FORCE=1 ;;
+    --verbose) VERBOSE=1 ;;
     --doctor) echo "--doctor 必须是第一个参数（它之后的参数原样交给诊断脚本，不能与安装选项混用；--help 看用法）" >&2; exit 2 ;;
     -h|--help) sed -n '2,/^set -u$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数：${a}（--help 看用法）" >&2; exit 2 ;;
@@ -103,7 +105,6 @@ has_file() {  # 当前 FILES 里是否有某个脚本
 . "$REPO/tools/lib/points_to.sh" || { echo "找不到 tools/lib/points_to.sh（需要在完整的仓库里运行）" >&2; exit 1; }
 # 打印 settings 里的命令行前先抹掉凭据（命令里可能写着 ANTHROPIC_API_KEY=…），与 doctor 同口径
 . "$REPO/tools/lib/scrub.sh" || { echo "找不到 tools/lib/scrub.sh（需要在完整的仓库里运行）" >&2; exit 1; }
-scrubbed() { printf '%s' "$1" | scrub; }
 
 if [ "$HAS_JQ" = 1 ] && { [ -e "$SJ" ] || [ -L "$SJ" ]; } && ! settings_object "$SJ"; then SJ_BAD=1; fi
 
@@ -151,8 +152,8 @@ install)
   cmd=$(settings_cmd "$SJ" statusLine)
   points_to "$cmd" statusline-command.sh "$DEST"; st=$?
   case $st in
-    0) echo "settings.json 的 statusLine 已指向它：$(scrubbed "$cmd")" ;;
-    2) echo "⚠ statusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$(scrubbed "$cmd")"
+    0) echo "settings.json 的 statusLine 已指向它：$DEST/statusline-command.sh$(command_detail "$cmd")" ;;
+    2) echo "⚠ statusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$DEST/statusline-command.sh$(command_detail "$cmd")"
        echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
     *) echo "⚠ settings.json 尚未配置 statusLine。请在 Claude Code 里运行 /statusline 选择，或手工写入："
        echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
@@ -161,8 +162,8 @@ install)
     cmd=$(settings_cmd "$SJ" subagentStatusLine)
     points_to "$cmd" subagent-statusline.sh "$DEST"; st=$?
     case $st in
-      0) echo "settings.json 的 subagentStatusLine 已指向它：$(scrubbed "$cmd")" ;;
-      2) echo "⚠ subagentStatusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$(scrubbed "$cmd")"
+      0) echo "settings.json 的 subagentStatusLine 已指向它：$DEST/subagent-statusline.sh$(command_detail "$cmd")" ;;
+      2) echo "⚠ subagentStatusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$DEST/subagent-statusline.sh$(command_detail "$cmd")"
          echo '  "subagentStatusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh\""}' ;;
       *) echo "⚠ settings.json 尚未配置 subagentStatusLine（agent 面板会用默认渲染）。手工写入："
          echo '  "subagentStatusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh\""}' ;;
@@ -190,16 +191,16 @@ check)
   cmd=$(settings_cmd "$SJ" statusLine)
   points_to "$cmd" statusline-command.sh "$DEST"; st=$?
   case $st in
-    0) echo "  settings.json 的 statusLine 指向：$(scrubbed "$cmd")" ;;
-    2) echo "  settings.json 的 statusLine 无法确认执行关系，或路径不是已安装副本：$(scrubbed "$cmd")"; rc=1 ;;
+    0) echo "  settings.json 的 statusLine 指向：$DEST/statusline-command.sh$(command_detail "$cmd")" ;;
+    2) echo "  settings.json 的 statusLine 无法确认执行关系，或路径不是已安装副本：$DEST/statusline-command.sh$(command_detail "$cmd")"; rc=1 ;;
     *) echo "  settings.json 的 statusLine 未指向 statusline-command.sh"; rc=1 ;;
   esac
   cmd=$(settings_cmd "$SJ" subagentStatusLine)
   if has_file subagent-statusline.sh; then
     points_to "$cmd" subagent-statusline.sh "$DEST"; st=$?
     case $st in
-      0) echo "  settings.json 的 subagentStatusLine 指向：$(scrubbed "$cmd")" ;;
-      2) echo "  settings.json 的 subagentStatusLine 无法确认执行关系，或路径不是已安装副本：$(scrubbed "$cmd")"; rc=1 ;;
+      0) echo "  settings.json 的 subagentStatusLine 指向：$DEST/subagent-statusline.sh$(command_detail "$cmd")" ;;
+      2) echo "  settings.json 的 subagentStatusLine 无法确认执行关系，或路径不是已安装副本：$DEST/subagent-statusline.sh$(command_detail "$cmd")"; rc=1 ;;
       *) echo "  settings.json 未配置 subagentStatusLine（面板脚本已安装）"; rc=1 ;;
     esac
   elif [ -n "$cmd" ]; then
@@ -260,7 +261,7 @@ uninstall)
           if [ "$st" = 0 ]; then
             echo "⚠ settings.json 的 $key 仍指向已删除的 ${dst}；请改回或删除该键" >&2
           elif [ "$st" = 2 ]; then
-            echo "⚠ settings.json 的 $key 仍指向已删除的 ${dst}（路径不是安装副本：$(scrubbed "$c")）；请改回或删除该键" >&2
+            echo "⚠ settings.json 的 $key 仍指向已删除的 ${dst}（路径不是安装副本）$(command_detail "$c")；请改回或删除该键" >&2
           fi
         done
       done

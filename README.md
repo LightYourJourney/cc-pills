@@ -205,9 +205,9 @@ from the checkout. A changed main script skips the render check. Use `bash tools
 only if you trust the local scripts. Modified code may have side effects.
 
 When an item disappears, the line loses its colours, or nothing renders at all, run the
-diagnostic first. It never modifies your config, cache or database content, makes no network
-requests, never dumps the environment, and scrubs credentials out of the `settings.json` command
-before printing it (so does `install.sh`): token prefixes (`sk-…` / `ghp_…` / `AKIA…` / `AIza…` /
+diagnostic first. By default it leaves your config, cache and database content unchanged and
+makes no network requests. Both tools hide commands from `settings.json` unless you specify
+`--verbose`. This flag is independent of `--runtime`. Filtering covers token prefixes (`sk-…` / `ghp_…` / `AKIA…` / `AIza…` /
 `hf_…` and similar), variables, flags and JSON / YAML / Python keys named like a key, token,
 password / pass / pwd or secret (`PWD` / `OLDPWD` are kept: they hold paths), URL credentials and
 query parameters, `curl -u user:pass` (also bundled as `-su` / `-fsSLu`), API-key, `Authorization`

@@ -179,9 +179,8 @@ bash tools/preview.sh tint tokyo-glass
 默认逐一核对主栏和面板脚本，内容一致时使用仓库内相同的代码运行检查。主栏有差异时跳过模拟渲染。
 仅在确认信任本机脚本后使用 `bash tools/doctor.sh --runtime`。该选项允许执行修改过的脚本，无法保证它只读。
 
-状态栏少了一项、整行无色、或者干脆不显示时，先跑诊断。它不改写你的配置 / 缓存 / 数据库
-内容，不联网，不打印环境变量全集；`settings.json` 里的命令行会先抹掉凭据再显示（`install.sh`
-同样）：令牌前缀（`sk-…` / `ghp_…` / `AKIA…` / `AIza…` / `hf_…` 等）、名字像 key / token /
+默认诊断不改写配置、缓存或数据库内容，不联网。安装器和诊断工具默认隐藏 `settings.json` 命令。
+加 `--verbose` 才会显示脱敏命令，和 `--runtime` 相互独立。过滤范围包括令牌前缀（`sk-…` / `ghp_…` / `AKIA…` / `AIza…` / `hf_…` 等）、名字像 key / token /
 password / pass / pwd / secret 的变量、参数与 JSON / YAML / Python 键（`PWD` / `OLDPWD` 是路径，保留）、
 URL 凭据与 query 参数、`curl -u 用户:密码`（含 `-su` / `-fsSLu` 这类合并写法）、API key、`Authorization` 与
 `Cookie` 请求头、`Bearer` / `Basic` 值、`+=` 赋值、单横线 `-token` / `-password` / `-secret` / `-key` 后的值、

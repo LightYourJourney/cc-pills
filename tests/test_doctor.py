@@ -1958,7 +1958,7 @@ class Doctor(unittest.TestCase):
                        'curl https://user:pw@relay.example/x; '
                        'x-api-key: possesscret789; Authorization: Basic dXNlcjpwYXNz; '
                        'bearer BearerTOKENvalue123456 bash /wrong/statusline-command.sh'}})
-        r = self.sb.run()
+        r = self.sb.run('--verbose')
         self.assertNotIn('user:pw', r.stdout)
         self.assertNotIn('possesscret789', r.stdout)
         self.assertNotIn('dXNlcjpwYXNz', r.stdout)
@@ -1986,7 +1986,7 @@ class Doctor(unittest.TestCase):
                        '-H "X-Auth-Token: xat666" -H "api-key: hk777" ghp_abcdefghijklmnop888 '
                        'github_pat_11ABCDEFGHIJ999xyz PATH=/keep/me; '
                        'bash /wrong/statusline-command.sh'}})
-        r = self.sb.run()
+        r = self.sb.run('--verbose')
         for s in ('tok_secret', 'low secret', 'key secret', 'auth secret',
                   'SECRET987', 'SECRET888', 'noscheme777', 'hashtail666', 'pw111', 'sec222', 'pat333',
                   'ak444', 'tk555', 'xat666', 'hk777', 'abcdefghijklmnop888', 'ABCDEFGHIJ999xyz'):
@@ -2815,7 +2815,8 @@ class Doctor(unittest.TestCase):
             'type': 'command',
             'command': 'COMPAT=keep1 EXPAT=keep2 PAT=secretpat1 GH-PAT=secretpat2 '
                        'GITHUB_PAT=secretpat3 bash /wrong/statusline-command.sh'}})
-        r = self.sb.run()
+        self.assertNotIn('COMPAT=keep1', self.sb.run().stdout)
+        r = self.sb.run('--verbose')
         self.assertIn('COMPAT=keep1', r.stdout)
         self.assertIn('EXPAT=keep2', r.stdout)
         for sec in ('secretpat1', 'secretpat2', 'secretpat3'):

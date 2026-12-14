@@ -2,6 +2,7 @@
 # cc-pills 诊断（只读）
 #
 #   bash tools/doctor.sh                    检查本机安装与运行时状态
+#   bash tools/doctor.sh --verbose          显示脱敏后的配置命令，分享前仍需检查
 #   bash tools/doctor.sh --runtime          允许运行与仓库不同的副本，仅在信任该副本时使用
 #   bash tools/doctor.sh --dir <路径>        指定当前项目目录（git 缓存 / 仓库判定用；默认 $PWD）
 #   bash tools/doctor.sh --transcript <路径>  检查某个会话的 transcript 是否可读
@@ -21,7 +22,7 @@
 #   旁文件——生产脚本是同样的访问方式，诊断不额外写库内容。判断「这个 python3 只读打不打得开
 #   没有旁文件的 WAL 库」（见 data.sh）只读库文件头的 20 个字节，探测用的小库建在冒烟的临时目录里。
 # - 不打印环境变量全集；中转站备注里的 ANTHROPIC_BASE_URL 只给 host（连 user:pass@ 一并去掉）；
-#   settings 里的命令行经 scrub()（tools/lib/scrub.sh，与安装器共用）抹掉凭据后显示，认的形态与
+#   只在 --verbose 下显示 settings 里的命令行，经 scrub()（tools/lib/scrub.sh，与安装器共用）抹掉凭据后显示，认的形态与
 #   值的边界见该文件头部。
 # - 正常渲染路径不调用本脚本（statusline-command.sh 与 subagent-statusline.sh 都不引用它，
 #   由 tests/test_doctor.py 的契约测试守护）。
@@ -50,9 +51,11 @@ FACTS_V=3               # 本工具读得懂的自述格式版本（渲染脚本
 DIR=$PWD
 TRANSCRIPT=""
 RUNTIME=0
+VERBOSE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --runtime) RUNTIME=1; shift ;;
+    --verbose) VERBOSE=1; shift ;;
     --dir)        [ $# -ge 2 ] && [ -n "$2" ] || { echo "--dir 需要一个非空路径" >&2; exit 2; }; DIR=$2; shift 2 ;;
     --transcript) [ $# -ge 2 ] && [ -n "$2" ] || { echo "--transcript 需要一个非空路径" >&2; exit 2; }; TRANSCRIPT=$2; shift 2 ;;
     -h|--help)    sed -n '2,/^set -u$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
