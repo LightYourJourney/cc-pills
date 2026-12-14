@@ -46,6 +46,13 @@ def read(path):
         return None
 
 
+def daily_ok(data):
+    return (isinstance(data.get('zone'), str)
+            and isinstance(data.get('day'), list) and len(data['day']) == 2
+            and all(type(v) is int for v in data['day'])
+            and isinstance(data.get('rows'), dict))
+
+
 def write(path, data):
     fd, name = tempfile.mkstemp(dir=path.parent, prefix='.pending-')
     try:
@@ -129,18 +136,24 @@ class History:
         if old != json.dumps(state):
             write(path, state)
         self.daily = root / 'today.json'
-        prior = read(self.daily)
+        try:
+            prior = read(self.daily)
+        except ValueError:
+            prior = None
+        if prior is not None and not daily_ok(prior):
+            prior = None
         self.changed_zone = bool(prior and prior['zone'] != state['zone'])
         self.zone = state['zone']
         self.sweep = not prior or prior['day'] != list(self.day)
-        if prior and self.sweep:
-            self.daily.unlink()
+        if prior is None or self.sweep:
+            self.daily.unlink(missing_ok=True)
             prior = None
         self.previous = prior
         if prior:
             self.changed_zone |= prior.get('changed_zone', False)
 
     def rates(self, model, base, stamp, long_context):
+        uncertain = None
         for key in ((model, base) if model != base else (base,)):
             records = self.events.get(key)
             if not records:
@@ -151,17 +164,17 @@ class History:
                         return values, False
                     break
             else:
-                # A future price is not proof of an earlier price.
+                # A future price is not proof of an earlier price; it is only a fallback.
                 if records[0][1] is not None:
-                    return records[0][1], True
+                    uncertain = (records[0][0], records[0][1])
         key = base + ':long' if long_context else base
-        earliest = None
         for ts, table in reversed(self.catalog):
             if key in table:
                 if ts <= stamp:
                     return table[key], False
-                earliest = table[key]
-        return earliest, True
+                if uncertain is None or ts < uncertain[0]:
+                    uncertain = (ts, table[key])
+        return (uncertain[1], True) if uncertain else (None, True)
 
     def retain(self, rows, sources):
         """Keep deleted sources, replace corrected live files, deduplicate restored copies."""
@@ -211,9 +224,14 @@ def purge_checkpoints(cache, day):
 
 
 def expire(root, cache, now):
-    prior = read(root / 'today.json')
-    if prior and not prior['day'][0] <= now < prior['day'][1]:
-        (root / 'today.json').unlink()
+    path = root / 'today.json'
+    try:
+        prior = read(path)
+        stale = prior is not None and (not daily_ok(prior) or not prior['day'][0] <= now < prior['day'][1])
+    except ValueError:
+        stale = True
+    if stale:
+        path.unlink(missing_ok=True)
         purge_checkpoints(cache, ())
 
 
@@ -243,7 +261,7 @@ def manage(root, cache, command):
                         if path.is_file() and not path.is_symlink() and path.stat().st_uid == os.getuid():
                             path.unlink(missing_ok=True)
         else:
-            raise ValueError('choose prices, clear-prices or clear-day')
+            raise ValueError('choose prices, clear-prices, clear-day or expire')
 
 
 if __name__ == '__main__':

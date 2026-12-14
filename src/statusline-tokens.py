@@ -67,6 +67,9 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
   q5lv q5out / q7lv q7out / dlv dout / splv spout   5h、7d、中转站日限额、网关花费限额的等级与用完倒计时
   rcost 中转站会话花费    runpriced 未计价消息数    rtoday 中转站今日    rlimit 日限额
   rsource 计价来源与配置指纹    rpartial 当日不完整（day）、会话完全缺价（unknown）或两者（both）
+  rend 本地计价当日结束时刻（epoch）    ralert 本地预算告警（possible / reached）
+  rest 会话费用口径（estimate / ledger / mixed）    rgest 今日合计口径（estimate / ledger）
+  rstate 本地计价状态（pending 计算中 / incomplete 今日不全 / error 计价异常）
   q5reset / q7reset 重置时刻    spwindow 网关重置时刻/周期    rdate 今日费用所属的本地日期
 末行另有 tp=<主 transcript 路径>：只给诊断工具判断陈旧缓存的会话是否还活跃，不在 FIELDS 里，渲染侧不认。
 （等级 ∈ ok / warn / high / bad，见 5）。transcript 未追平或任何异常时输出空——bash 侧
@@ -773,7 +776,10 @@ def local_today(st, day, prices, deadline):
         if identity in seen_files:
             continue
         seen_files.add(identity)
-        state = daily_file(path, info, day, deadline, rotation)
+        try:
+            state = daily_file(path, info, day, deadline, rotation)
+        except OSError:
+            continue                               # 扫描期间消失 / 不可读的日志不拖垮整日合计
         if state is None:
             return None, True, None
         collect(state)
@@ -834,8 +840,12 @@ def local_ledger(st, now, day, prices, budget, deadline):
                 provider_id='local', unknown=bool(unpriced and not known), partial=partial, alert=alert, state=state)
 
 
+def history_module():
+    return runpy.run_path(os.path.join(os.path.dirname(__file__), 'statusline-history.py'))
+
+
 def local_accounting(st, now, kv, deadline):
-    module = runpy.run_path(os.path.join(os.path.dirname(__file__), 'statusline-history.py'))
+    module = history_module()
     root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
     with module['exclusive'](root):
         prices = module['History'](root, now, kv.get('zone'), custom_prices(kv.get('prices', '')),
@@ -1520,11 +1530,12 @@ def main():
     now = time.time()
     midnight, next_midnight = day_bounds(now)
     relay = None
-    if (not local or not caught_up) and kv.get('data') and (Path(kv['data']) / 'today.json').exists():
+    data_root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
+    if (not local or not caught_up) and (data_root / 'today.json').exists():
         try:
-            module = runpy.run_path(os.path.join(os.path.dirname(__file__), 'statusline-history.py'))
-            with module['exclusive'](Path(kv['data'])):
-                module['expire'](Path(kv['data']), Path(TMP), now)
+            module = history_module()
+            with module['exclusive'](data_root):
+                module['expire'](data_root, Path(TMP), now)
         except (OSError, ValueError, KeyError, TypeError, IndexError, ImportError):
             pass
     if local and caught_up:

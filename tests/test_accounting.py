@@ -557,6 +557,66 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(self.local(prices, 'budget=7')['ralert'], 'possible')
         self.assertEqual(self.local(prices, 'budget=3')['ralert'], 'reached')
 
+    def test_future_event_falls_back_to_earlier_builtin_catalog_price(self):
+        """自定义价事件晚于消息时刻：先问内置历史价，而不是把未来事件当「最早可用价」标 ?。"""
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        root = Path(self.d) / 'rates-catalog'
+        model = 'claude-opus-5-5'
+        with module['exclusive'](root):
+            history = module['History'](root, self.now, 'Asia/Taipei', {model: (2,)*5}, '', self.t.LOCAL_PRICES)
+            self.assertEqual(history.rates(model, model, self.now - 1, False),
+                             (self.t.LOCAL_PRICES[model], False))
+            self.assertEqual(history.rates(model, model, self.now, False), ((2,)*5, False))
+
+    def test_corrupt_daily_file_is_discarded_not_reported_as_pricing_error(self):
+        root = Path(self.d, 'usage')
+        root.mkdir(mode=0o700, exist_ok=True)
+        for junk in ('{not json', json.dumps({'version': 1}),
+                     json.dumps({'version': 1, 'day': [1, 2]}),
+                     json.dumps({'version': 1, 'zone': 'Asia/Taipei', 'day': 'x', 'rows': {}})):
+            with self.subTest(junk=junk):
+                (root / 'today.json').write_text(junk)
+                result = self.local()
+                self.assertNotIn('rstate', result)
+                self.assertEqual(result['rtoday'], '4.0000')
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        (root / 'today.json').write_text(json.dumps({'version': 1}))
+        module['manage'](root, Path(self.d), 'expire')
+        self.assertFalse((root / 'today.json').exists())
+        with self.assertRaises(ValueError) as error:
+            module['manage'](root, Path(self.d), 'nope')
+        self.assertIn('expire', str(error.exception))
+
+    def test_unreadable_or_vanished_logs_are_skipped(self):
+        other = self.write('cfg/projects/b/locked.jsonl', [self.row('b')])
+        if os.geteuid() != 0:
+            os.chmod(other, 0)
+            try:
+                result = self.local()
+                self.assertEqual(result['rtoday'], '4.0000')
+                self.assertNotIn('rstate', result)
+            finally:
+                os.chmod(other, 0o600)
+        os.remove(other)
+        decoy = self.write('decoy.txt', ['x'])
+        ghost = os.path.join(self.d, 'cfg/projects/b/ghost.jsonl')
+        real_logs = self.t.project_logs
+
+        def with_ghost(root, midnight):
+            yield from real_logs(root, midnight)
+            yield ghost, os.stat(decoy)
+        with mock.patch.object(self.t, 'project_logs', with_ghost):
+            output = self.run_in_process()
+        self.assertEqual(output['rtoday'], '4.0000')
+        self.assertNotIn('rstate', output)
+
+    def test_direct_helper_run_expires_stale_daily_without_data_argument(self):
+        path = Path(self.d, 'usage', 'today.json')
+        path.parent.mkdir(mode=0o700)
+        path.write_text(json.dumps(dict(version=1, zone='Asia/Taipei', day=[1, 2], rows={})))
+        self.run_tok(self.tp, 'plain')
+        self.assertFalse(path.exists())
+
     def test_unfinished_cross_session_scan_hides_only_today_and_recovers(self):
         self.write('cfg/projects/other/log.jsonl', [self.row('b')])
         self.local()
