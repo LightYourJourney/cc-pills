@@ -1,5 +1,10 @@
 """Stage the entire install beside its destination, then replace each script atomically."""
+import base64
+import hashlib
+import fcntl
+import json
 import os
+import stat
 from pathlib import Path
 import shutil
 import sys
@@ -67,19 +72,126 @@ def create_config(repo, cfg):
     return before, template
 
 
-def install(repo, dest, cfg, names):
+CORE = ('statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py')
+SCRIPTS = CORE + ('statusline-history.py', 'subagent-statusline.sh')
+SNAPSHOT = '.cc-pills-previous.json'
+COMMAND = 'bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"'
+
+
+def private_json(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding='utf-8') as f:
+        info = os.fstat(f.fileno())
+        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+            raise OSError(f'不是本人的普通文件：{path}')
+        return json.load(f)
+
+
+def settings_entry(dest, stage):
+    path = dest / 'settings.json'
+    before = identity(path)
+    obj = private_json(path) if before else {}
+    if not isinstance(obj, dict):
+        raise ValueError('settings.json 须为 JSON 对象')
+    if 'statusLine' in obj:
+        current = obj['statusLine']
+        if isinstance(current, dict) and current.get('type') == 'command' and current.get('command') == COMMAND:
+            return None
+        raise ValueError('已有 statusLine，保留原命令。请确认并手动调整，或省略 --configure')
+    obj['statusLine'] = {'type': 'command', 'command': COMMAND}
+    new = stage / 'settings.json'
+    new.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    new.chmod(0o600)
+    old = stage / 'settings.json.old'
+    if before:
+        os.link(path, old)
+        fd, backup = tempfile.mkstemp(dir=dest, prefix='settings.json.bak.')
+        with os.fdopen(fd, 'wb') as out:
+            out.write(path.read_bytes())
+        report(f'  已备份设置 → {backup}')
+    return path, new, old, before
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def snapshot(dest, stage, names, remove):
+    # A single private manifest is the commit point. Never snapshot settings or credentials.
+    previous = {}
+    checksums = {}
+    current = {}
+    for name in names + remove:
+        old = stage / (name + '.old')
+        if old.is_symlink():
+            return
+        if old.exists():
+            checksums[name] = sha(old)
+            previous[name] = base64.b64encode(old.read_bytes()).decode('ascii')
+        if name not in remove:
+            current[name] = sha(dest / name)
+    if not set(CORE) <= previous.keys():
+        return
+    if not remove and all(previous.get(n) == base64.b64encode((dest/n).read_bytes()).decode('ascii')
+                          for n in names):
+        return
+    new = stage / SNAPSHOT
+    new.write_text(json.dumps(dict(previous=previous, current=current, checksums=checksums)), encoding='utf-8')
+    new.chmod(0o600)
+    os.replace(new, dest / SNAPSHOT)
+
+
+def restore(dest):
+    path = dest / SNAPSHOT
+    if not path.exists():
+        raise ValueError('没有可用的上一组主栏快照')
+    data = private_json(path)
+    previous, current = data['previous'], data['current']
+    for group in (previous, current):
+        if not isinstance(group, dict) or not set(CORE) <= group.keys() <= set(SCRIPTS):
+            raise ValueError('快照不完整')
+    for name in previous.keys() | current.keys():
+        dst = dest / name
+        if dst.is_symlink() or (name in current and (not dst.is_file() or sha(dst) != current[name])) or (
+                name not in current and dst.exists()):
+            raise ValueError(f'{name} 已变化，拒绝覆盖')
+    with tempfile.TemporaryDirectory(dir=dest) as tmp:
+        repo = Path(tmp)
+        (repo / 'src').mkdir()
+        for name, encoded in previous.items():
+            target = repo / 'src' / name
+            target.write_bytes(base64.b64decode(encoded, validate=True))
+            if sha(target) != data['checksums'][name]:
+                raise ValueError(f'快照校验失败：{name}')
+        install(repo, dest, None, list(previous), remove=sorted(current.keys() - previous.keys()))
+    report('主栏已恢复到上一组安装副本，配置保持不变')
+
+
+def install(repo, dest, cfg, names, configure=False, remove=None):
+    remove = remove or []
     stage = Path(tempfile.mkdtemp(dir=dest, prefix='.cc-pills-'))
     applied = []
     created = None
     keep = False
     try:
+        setting = settings_entry(dest, stage) if configure else None
         entries = prepare(repo, dest, stage, names)
+        for name in remove:
+            dst = dest / name
+            old = stage / (name + '.old')
+            os.link(dst, old)
+            entries.append((dst, None, old, identity(dst)))
+        if setting:
+            entries.append(setting)
         created = create_config(repo, cfg)
         for dst, new, old, before in entries:
             if identity(dst) != before:
                 raise OSError(f'安装期间目标有变化：{dst}')
-            applied.append((dst, old, before, identity(new)))
-            os.replace(new, dst)
+            applied.append((dst, old, before, identity(new) if new else None))
+            if new:
+                os.replace(new, dst)
+            else:
+                dst.unlink()
+        snapshot(dest, stage, names, remove)
     except BaseException:
         for dst, old, before, after in reversed(applied):
             try:
@@ -117,7 +229,13 @@ def install(repo, dest, cfg, names):
 if __name__ == '__main__':
     repo, dest, cfg, *names = sys.argv[1:]
     try:
-        install(Path(repo), Path(dest), Path(cfg) if cfg else None, names)
-    except (OSError, KeyboardInterrupt) as error:
+        fd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if cfg == '--rollback' and not names:
+            restore(Path(dest))
+        else:
+            configure = names and names[-1] == '--configure'
+            install(Path(repo), Path(dest), Path(cfg) if cfg else None, names[:-1] if configure else names, configure)
+    except (OSError, KeyboardInterrupt, ValueError, KeyError, TypeError) as error:
         report(f'安装失败：{error}', sys.stderr)
         sys.exit(1)

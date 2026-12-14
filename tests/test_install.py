@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
+from pathlib import Path
 from _util import need_system_bash
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -80,6 +81,50 @@ class Install(unittest.TestCase):
         r = self.run_sh('--check', settings=self.cmds())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('subagentStatusLine', r.stdout)
+
+    def test_configure_only_merges_missing_key_with_private_backup(self):
+        before = {'env': {'HELLO': 'world'}, 'permissions': {'allow': []}}
+        settings = Path(self.dest) / 'settings.json'
+        r = self.run_sh('--manage', 'install', 'main', '--configure', settings=before)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        config = json.loads(settings.read_text())
+        self.assertIn('statusline-command.sh', config.pop('statusLine')['command'])
+        self.assertEqual(config, before)
+        backup, = Path(self.dest).glob('settings.json.bak.*')
+        self.assertEqual(json.loads(backup.read_text()), before)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.run_sh('--check').returncode, 0)
+        other = {'statusLine': {'type': 'command', 'command': 'unrelated'}}
+        self.assertNotEqual(self.run_sh('--configure', settings=other).returncode, 0)
+        self.assertEqual(json.loads(settings.read_text()), other)
+        self.assertNotEqual(self.run_sh('--configure', '--check').returncode, 0)
+
+    def test_main_snapshot_supports_old_three_file_set_and_rejects_drift(self):
+        dest = Path(self.dest)
+        for name in ('statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py'):
+            (dest / name).write_text('# previous ' + name)
+        self.assertEqual(self.run_sh('--configure').returncode, 0)
+        settings = (dest / 'settings.json').read_bytes()
+        self.assertEqual(self.run_sh().returncode, 0)
+        rollback = ('--manage', 'rollback', 'main')
+        r = self.run_sh(*rollback)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((dest / 'statusline-command.sh').read_text(), '# previous statusline-command.sh')
+        self.assertFalse((dest / 'statusline-history.py').exists())
+        self.assertEqual((dest / 'settings.json').read_bytes(), settings)
+        self.assertEqual(self.run_sh(*rollback).returncode, 0)
+        self.assertEqual(self.run_sh('--check').returncode, 0)
+        (dest / 'statusline-tokens.py').write_text('manual change')
+        self.assertNotEqual(self.run_sh(*rollback).returncode, 0)
+        self.assertEqual((dest / 'statusline-tokens.py').read_text(), 'manual change')
+
+    def test_plugin_failure_does_not_undo_successful_main_install(self):
+        env = dict(self.env, PATH=self.minimal_path())
+        r = self.run_sh('--manage', 'install', 'both', env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('主栏成功', r.stdout)
+        self.assertIn('AgentRow', r.stderr)
+        self.assertTrue((Path(self.dest) / 'statusline-history.py').exists())
 
     def test_check_flags_dangling_subagent_key(self):
         self.run_sh('--with-subagent')

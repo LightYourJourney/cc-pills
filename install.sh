@@ -2,6 +2,9 @@
 # cc-pills 安装 / 检查 / 卸载
 #
 #   bash install.sh                 复制脚本到 ${CLAUDE_CONFIG_DIR:-~/.claude}
+#   bash install.sh --configure      备份并写入缺失的 statusLine，遇到已有其他命令则停止
+#   bash install.sh --manage install|update|rollback main|plugin|both [--configure]
+#                                    独立安装、升级或恢复主栏与可选 AgentRow
 #   bash install.sh --with-subagent  同时安装 subagent 状态行
 #   bash install.sh --with-conf      用户配置不存在时写入示例配置（${XDG_CONFIG_HOME:-~/.config}/claude-statusline.conf）
 #   bash install.sh --verbose       附加经脱敏的配置命令，分享前仍需检查
@@ -20,6 +23,11 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DEST=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf
 FILES=(statusline-command.sh statusline-tokens.py statusline-theme.py statusline-history.py)
+if [ "${1:-}" = --manage ]; then
+  shift
+  exec python3 -I "$REPO/tools/manage.py" "$BASH" "$@"
+fi
+CONFIGURE=()
 WITH_SUB=0; WITH_CONF=0; MODE=install; FORCE=0; VERBOSE=0
 # --doctor 只是别名：诊断实现在 tools/doctor.sh（只读，与安装无关），这里不重复逻辑
 if [ "${1:-}" = --doctor ]; then
@@ -31,6 +39,7 @@ fi
 for a in "$@"; do
   case $a in
     --with-subagent) WITH_SUB=1 ;;
+    --configure) CONFIGURE=(--configure) ;;
     --with-conf) WITH_CONF=1 ;;
     --check|--uninstall)
       # 模式由最后一个参数决定的话，「--check --uninstall」会照卸不误（--check 承诺不改任何文件）
@@ -44,6 +53,9 @@ for a in "$@"; do
     *) echo "未知参数：${a}（--help 看用法）" >&2; exit 2 ;;
   esac
 done
+if [ "$MODE" != install ] && [ "${#CONFIGURE[@]}" -gt 0 ]; then
+  echo "--configure 只能用于安装" >&2; exit 2
+fi
 # 面板脚本：--with-subagent 指定、或已经装过（含断链；重装时一起更新，否则它悄悄停在旧版）
 if [ "$WITH_SUB" = 1 ] || [ -e "$DEST/subagent-statusline.sh" ] || [ -L "$DEST/subagent-statusline.sh" ]; then
   FILES+=(subagent-statusline.sh)
@@ -145,7 +157,7 @@ install)
     mkdir -p "$(dirname "$CONF")" || exit 1
   fi
   # -I 隔离当前目录和 PYTHONPATH。先暂存全组，失败时逆序恢复已替换的文件。
-  python3 -I "$REPO/tools/lib/install_files.py" "$REPO" "$DEST" "$config_target" "${FILES[@]}" || exit 1
+  python3 -I "$REPO/tools/lib/install_files.py" "$REPO" "$DEST" "$config_target" "${FILES[@]}" ${CONFIGURE[@]+"${CONFIGURE[@]}"} || exit 1
   rc=0
   echo
   [ "$SJ_BAD" = 1 ] && { echo "⚠ $SJ_BAD_MSG"; exit "$rc"; }

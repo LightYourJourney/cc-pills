@@ -199,3 +199,6 @@ jobs:
           "$cli" plugin test mods/agent-row 2>&1 | tee "$RUNNER_TEMP/plugin.log"
           grep -Eq '^[[:space:]]*[1-9][0-9]* pass$' "$RUNNER_TEMP/plugin.log"
           grep -Eq '^[[:space:]]*0 fail$' "$RUNNER_TEMP/plugin.log"
+      - name: 验证本地市场的插件升级和回滚
+        if: matrix.claude == '2.1.346'
+        run: PATH="$RUNNER_TEMP/cli/node_modules/.bin:$PATH" python3 -I tools/check_plugin_restore.py
