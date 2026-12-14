@@ -159,7 +159,7 @@ class Accounting(fixtures.Base):
             env = {'ANTHROPIC_BASE_URL': 'https://gateway.example'}
             sb.write_tok('t1', rsource='ccswitch', rcost='1', rtoday='4', rglobal='10', rlimit='20')
             spend = dict(period='weekly', used_percentage=50, used_usd=10, limit_usd=20)
-            self.assertIn('$1.00 $10.00', strip(sb.render(sb.stdin(spend=spend), env=env)))
+            self.assertIn('$1.00 全库 $10.00', strip(sb.render(sb.stdin(spend=spend), env=env)))
             spend.update(period='daily', used_percentage=100)
             result = strip(sb.render(sb.stdin(spend=spend), env=env))
             self.assertIn('UTC 今日 100% 用尽', result)
@@ -198,6 +198,17 @@ class Accounting(fixtures.Base):
         self.assertAlmostEqual(result['mae_seconds'], 200/3)
         self.assertEqual(result['early_rate'], 1/3)
         self.assertEqual(result['late_rate'], 1/3)
+
+    def test_only_recent_pace_warns_before_confirmed_eta(self):
+        state = {'trk': {}}
+        for now, value in [(4000, 0), (4390, 5), (4400, 10)]:
+            self.t.track(state, 'q5', value, now)
+        fields = {}
+        self.assertEqual(self.t.forecast(state, 'q5', 10, 18000, 4400, [50,80], fields), ('warn', 'risk'))
+        self.assertEqual(fields, {})
+        self.t.track(state, 'q5', 15, 4490)
+        self.t.forecast(state, 'q5', 15, 18000, 4490, [50,80], fields)
+        self.assertGreater(int(fields['q5eta']), 4490)
 
     def test_delayed_billing_is_not_new_spend(self):
         self.append(self.row(age=1600))
@@ -586,6 +597,27 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(self.state('test')['trk']['cost']['ep'], 'ledger')
         self.assertEqual(self.local()['rcost'], '4.0000')
         self.assertEqual(self.state('test')['trk']['cost']['ep'], 'local')
+
+    def test_provenance_warnings_and_stale_display(self):
+        env = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+        with Sandbox() as sb:
+            sb.write_tok('t', rcost='2', rest='estimate', rtoday='21', rgest='estimate',
+                         rpartial='day', ralert='possible')
+            out = strip(sb.render(sb.stdin('t'), 220, env=env))
+            for label in ('~$2.00', '~$21.00?', '可能超支'):
+                self.assertIn(label, out)
+            Path(sb.tmp, 'claude-sl-tok-t.cache.ts').write_text('1\\n')
+            self.assertIn('已过期', strip(sb.render(sb.stdin('t'), 220, env=env)))
+            self.assertIn('偏快', self.render_risk(sb))
+        with Sandbox(conf_extra='cost_source = ccswitch') as sb:
+            sb.write_tok('t', rsource='ccswitch', rcost='2', rest='mixed', rtoday='7', rgest='ledger')
+            out = strip(sb.render(sb.stdin('t'), 220, env=env))
+            self.assertIn('含估$2.00', out)
+            self.assertIn('全库 $7.00', out)
+
+    def render_risk(self, sb):
+        sb.write_tok('r', q5lv='warn', q5out='risk')
+        return strip(sb.render(sb.stdin('r', q5=10), 220))
 
     def test_config_to_renderer_with_gateway_and_manual_rollback(self):
         from _util import SCRIPT

@@ -171,7 +171,7 @@ TMP_PREFIX = '.claude-sl-state.'
 FIELDS = ('in', 'out', 'rate', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
           'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0',
           'q5reset', 'q7reset', 'spwindow', 'rdate', 'rglobal', 'runcertain', 'q5eta', 'q7eta', 'deta', 'speta',
-          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest')
+          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate')
 
 
 def fmt(n):
@@ -1190,12 +1190,14 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
         if not amount and used:
             unpriced += 1
     tail_today = Decimal(0)
+    has_estimate = False
     for e in unl.values():
         c = ledger.estimate(e)
         if c is None:
             unpriced += 1
             continue
         cost += c
+        has_estimate = True
         if last <= e[U_TS] <= now:
             fresh += c
         if midnight <= e[U_TS] < next_midnight:
@@ -1209,6 +1211,8 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
     total = _ledger_sum(cost)
     result = {
         'cost': total,
+        'estimate': has_estimate,
+        'estimated_today': bool(tail_today),
         'fresh': fresh,
         'uncertain': uncertain,
         'unpriced': int(unpriced),
@@ -1311,8 +1315,14 @@ def window_pace(st, key, used, cap, left, el, minel, recent, now, th, output=Non
         changes = st['trk'].get(key, {}).get('changes', [])
         deltas = [v for when, v in changes if 0 <= now - when <= 2 * TRACK[key][0]]
         recent = len(deltas) >= 2 and max(deltas) <= 0.9 * sum(deltas)
-    rates = [x for x in (float(used) / el if el >= minel and used > 0 else None,
-                         rate(st, key, now) if recent else None) if x is not None]
+    average = float(used) / el if el >= minel and used > 0 else None
+    latest = rate(st, key, now) if recent else None
+    # Only recent pace predicts exhaustion. Wait for three increases spanning a minute.
+    if (0 < used < cap and latest and average and average * left < float(cap - used) <= latest * left):
+        samples = [t for t, v in changes if 0 <= now - t <= 2 * TRACK[key][0]]
+        if len(samples) < 3 or samples[-1] - samples[0] < 60:
+            return 'warn', 'risk'
+    rates = [x for x in (average, latest) if x is not None]
     field = 'deta' if key == 'day' else key + 'eta'
     return pace(used, cap, left, rates, th, URGENT[key],
                 deadline=(output, field, now) if output is not None else None)
@@ -1592,7 +1602,11 @@ def main():
     d['runcertain'] = '1' if relay and relay['uncertain'] else '-'
     if relay:
         d['rsource'] = local or 'ccswitch'
+        d['rest'] = 'estimate' if local else ('mixed' if relay['estimate'] else 'ledger')
+        d['rgest'] = 'estimate' if local or relay['estimated_today'] else 'ledger'
         if local:
+            if relay['today_global'] is None and not relay.get('unknown'):
+                d['rstate'] = 'pending'
             d['rend'] = str(int(next_midnight))
             if relay.get('alert'):
                 d['ralert'] = relay['alert']
@@ -1607,6 +1621,9 @@ def main():
         d['rlimit'] = ledger_amount(relay['limit']) if relay['limit'] is not None else '-'
     else:
         d['rcost'] = d['runpriced'] = d['rtoday'] = d['rlimit'] = '-'
+        if local:
+            d['rstate'] = 'error'
+            d['rsource'] = local
     tin = st['in'] + st['cw'] + st['cr']
     if tin and not st['unknown_reads']:
         # 完整与紧凑写法各自从 token 整数比计算，避免先到一位小数再到整数的二次进位。

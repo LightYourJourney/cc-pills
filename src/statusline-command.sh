@@ -217,7 +217,7 @@ JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
-TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest "
+TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest rstate:r_state "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -1058,7 +1058,7 @@ if [ "$mode" = sub ]; then
 else
   cost_key
   if [ "$r_source" != "$COST_KEY" ]; then
-    r_cost=""; r_today=""; r_global=""; r_limit=""; dlv=""; dout=""
+    r_cost=""; r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; r_state=""
   fi
   [ -n "$r_cost" ] || p_rate=""
 fi
@@ -1366,7 +1366,7 @@ al() { [ "$1" = bad ] && R=CRIT || R=WARN; }
 # risky <等级> [已用%]：有风险（会提前用完 / 已用 ≥ BAD_AT / 很快用完）→ 真
 risky() { case "$1" in warn|high|bad) return 0 ;; esac; [ -n "${2:-}" ] && [ "$2" -ge "$BAD_AT" ]; }
 # outtxt <用完倒计时> → 全局 OT：「用尽」原样，其余加 out 前缀
-outtxt() { case "$1" in '') OT="" ;; 用尽) OT="用尽" ;; *) OT="out $1" ;; esac; }
+outtxt() { case "$1" in '') OT="" ;; 用尽) OT="用尽" ;; risk) OT="偏快" ;; *) OT="out $1" ;; esac; }
 
 # 环境
 g=""; gs=""                                            # 长分支名（显示宽 > 24）可缩到 20 列 + …
@@ -1435,6 +1435,9 @@ fi
 if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   money "$r_cost"; c=$MONEY; [ -n "$c" ] && [ "${r_unpriced:-0}" -gt 0 ] 2>/dev/null && c="${c}+"
   [ -n "$c" ] && [ "$r_uncertain" = 1 ] && c="${c}?"
+  if [ -n "$c" ]; then
+    case $r_est in estimate) c="~$c" ;; mixed) c="含估$c" ;; esac
+  fi
   if [ "$r_partial" = unknown ] || [ "$r_partial" = both ]; then c=未定价; fi
   item cost usd ACC "$c"
   item rate usd SEC "${c:+$p_rate}"
@@ -1444,6 +1447,7 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   elif [ -n "$r_today" ]; then
     if [ -n "$sp" ] && [ -n "$r_global" ]; then money "$r_global"; else money "$r_today"; fi
     t1=$MONEY; money "$r_limit"
+    if [ -n "$t1" ] && [ "$r_gest" = estimate ] && [[ $r_source == local* ]]; then t1="~$t1"; fi
     if [ -n "$t1" ] && [ -n "$MONEY" ] && { [ -z "$sp" ] || [[ $r_source == local* ]]; }; then
       pl "$dlv"; item day day "$R" "${t1}/${MONEY}"
       al "$dlv"; outtxt "$dout"; item dout day "$R" "$OT" "!"
@@ -1452,16 +1456,32 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
       if [[ $r_source == local* ]]; then
         [ -n "$t1" ] && { [ "$r_partial" = day ] || [ "$r_partial" = both ]; } && t1="$t1?"
       else
-        [ -n "$t1" ] && [ "$r_uncertain" = 1 ] && t1="$t1?"
+        if [ -n "$t1" ]; then
+          [ "$r_uncertain" = 1 ] && t1="$t1?"
+          [ "$r_gest" = estimate ] && t1="含估$t1"
+          t1="全库 $t1"
+        fi
       fi
       item today usd SEC "$t1"
+      case $r_alert in
+        possible) item day day WARN "可能超支"; NODROP[day]=1 ;;
+        reached) item day day CRIT "已达预算"; NODROP[day]=1 ;;
+      esac
     fi
+  elif [ "$r_state" = pending ]; then
+    item today usd SEC "计算中"
   fi
 elif [ -n "$costraw" ]; then
   money "$costraw"
   if [ "$mode" = sub ]; then item cost usd ACC "$MONEY"
   else                       item cost usd ACC "${MONEY:+${MONEY}*}"; fi
   item rate usd SEC "${MONEY:+$p_rate}"
+fi
+if [ "$mode" = relay ] && [ -z "$r_cost" ]; then
+  if [ "$tok_ok" = 0 ]; then item today usd SEC "已过期"
+  elif [ "$r_state" = error ]; then item today usd WARN "计价异常"
+  elif [ -n "$tp" ] && [ "$tp" != "-" ]; then item today usd SEC "计算中"
+  fi
 fi
 # 网关花费限额 rate_limits.spend_limit：今日 / 本周 / 本月 $已用/$限额，
 # 缺美元时显示百分比；着色与 5h / 7d 同规则，节奏由 statusline-tokens.py 按 period 窗口外推
