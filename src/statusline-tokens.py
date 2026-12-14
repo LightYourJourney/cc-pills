@@ -7,7 +7,8 @@
   q5=<已用%>,<resets_at>  5 小时额度（rate_limits.five_hour）
   q7=<已用%>,<resets_at>  7 天额度（rate_limits.seven_day）
   sp=<已用%>,<resets_at>,<period>  网关花费限额（rate_limits.spend_limit；period = daily|weekly|monthly）
-  relay=<cc-switch.db>   中转站模式：读 CC Switch 账本（见 4）
+  local=<计价键>         中转站默认按 Transcript 计价，prices 为自定义价，budget 为本地日预算
+  relay=<cc-switch.db>   显式回退：读 CC Switch 账本（见 4）
   th=<WARN_AT>,<BAD_AT>  告警阈值（与 bash 侧同源）
   fmt=<版本>             输出格式版本，原样写进首行（版本号只在 bash 侧 TOK_V 一处维护）
 环境变量 CLAUDE_SL_TMP：会话状态文件的目录（默认 ${TMPDIR:-/tmp}/claude-sl-<uid>；
@@ -23,7 +24,8 @@
      大请求会让 600s 读数一分钟内跳 $14，1200s 把最大跳变压到 $7、超 $8 的跳变归零
      （滑动窗口反而更跳：单笔花费进出窗口即阶跃）。
   3. 主对话 compact 次数（主 transcript 的 system/compact_boundary 且非 sidechain）。
-  4. 中转站会话花费 =【CC Switch 账本】+【尚未入账的尾部】。
+  4. 默认对本会话去重用量按模型逐笔估价，本地自然日合计跨项目按消息 ID 去重。
+     仅在手动回退模式，中转站会话花费 =【CC Switch 账本】+【尚未入账的尾部】。
      只读取本会话 Claude 账单。先按 session:<message.id> 匹配，再将成功代理请求与
      四种 token 相同且时间相差不超过 10 分钟的消息按时间顺序一对一匹配。
      缺少会话归属的候选不抵扣，标 ?。每轮重放最近 30 天的候选，允许迟到账单和删除。
@@ -64,6 +66,7 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
   hit0 命中率%（整数，紧凑写法用）
   q5lv q5out / q7lv q7out / dlv dout / splv spout   5h、7d、中转站日限额、网关花费限额的等级与用完倒计时
   rcost 中转站会话花费    runpriced 未计价消息数    rtoday 中转站今日    rlimit 日限额
+  rsource 计价来源与配置指纹    rpartial 当日不完整（day）、会话完全缺价（unknown）或两者（both）
   q5reset / q7reset 重置时刻    spwindow 网关重置时刻/周期    rdate 今日费用所属的本地日期
 末行另有 tp=<主 transcript 路径>：只给诊断工具判断陈旧缓存的会话是否还活跃，不在 FIELDS 里，渲染侧不认。
 （等级 ∈ ok / warn / high / bad，见 5）。transcript 未追平或任何异常时输出空——bash 侧
@@ -108,12 +111,16 @@ import json
 import math
 import os
 import re
-import sqlite3
 import stat
 import sys
 import tempfile
 import time
 import zlib
+
+try:
+    import sqlite3
+except ImportError:  # 精简 Python 仍可按本地 Transcript 计价
+    sqlite3 = None
 
 MAX_CHUNK = 32 * 1024 * 1024  # 每片解析字节数（每片之后落盘一次）
 TIME_BUDGET = 1.0             # 单次调用连读分片的时间预算（秒）
@@ -154,7 +161,8 @@ TMP_PREFIX = '.claude-sl-state.'
 # 输出的键（各自一行「键=值」）；bash 侧的 TOK_MAP 要认全这些键，由 tests/test_tokens.py 的契约测试守护
 FIELDS = ('in', 'out', 'rate', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
           'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0',
-          'q5reset', 'q7reset', 'spwindow', 'rdate', 'rglobal', 'runcertain', 'q5eta', 'q7eta', 'deta', 'speta')
+          'q5reset', 'q7reset', 'spwindow', 'rdate', 'rglobal', 'runcertain', 'q5eta', 'q7eta', 'deta', 'speta',
+          'rsource', 'rpartial')
 
 
 def fmt(n):
@@ -358,9 +366,19 @@ def transcript_event(line, track_unl):
     return TranscriptUsage(mid, msg.get('stop_reason') is not None, inp, out, write, read, hour, model, stamp)
 
 
-def scan_chunk(path, fs, st, pend, main, track_unl):
+def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
     """从 fs['off'] 读一片并累加进 st；返回是否已追平该文件尾。"""
-    with open(path, 'rb') as f:
+    # 跨会话扫描只读取本人普通文件，避免打开扫描时被换入的链接或管道。
+    if day:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        stream = os.fdopen(fd, 'rb')
+    else:
+        stream = open(path, 'rb')
+    with stream as f:
+        if day:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise ValueError('unexpected transcript')
         # 旧断点也可能落在超长行中间。前一字节决定当前游标是否在行首。
         off = fs['off']
         f.seek(max(0, off - 1))
@@ -394,6 +412,8 @@ def scan_chunk(path, fs, st, pend, main, track_unl):
                 st['comp'] += 1
             continue
         mid, stop, inp, out, cw, cr, cw1, model, stamp = event
+        if day and stamp is not None and not day[0] <= stamp < day[1]:
+            continue
         missing = (int(cr is None and bool(inp or cw)) | (2 if inp is None else 0)
                    | (4 if cw is None else 0) | (8 if out is None else 0))
         vals = (inp or 0, out or 0, cw or 0, cr or 0, int(bool(missing & 7)))
@@ -473,6 +493,224 @@ def save(state_path, st):
                 os.unlink(tmp)
             except OSError:
                 pass
+
+
+# ── 本地计价。标准 API 美元/百万 token，2026-12-14 核对 ─────────────────
+# https://platform.claude.com/docs/en/about-claude/pricing
+# 每个模型显式指定缓存读取价。写入为输入价的 1.25 倍（5m）和 2 倍（1h）。
+def standard_price(base, read):
+    base = Decimal(base)
+    return base, 5 * base, Decimal(read), Decimal('1.25') * base, 2 * base
+
+
+LOCAL_PRICES = {
+    'claude-' + model: standard_price(base, read)
+    for models, base, read in (
+        ('opus-4 opus-4-1', '15', '1.50'),
+        ('opus-4-5 opus-4-6 opus-4-7 opus-4-8 opus-5', '5', '0.50'),
+        ('opus-5-5', '4', '0.20'),
+        ('sonnet-4 sonnet-4-5 sonnet-4-6', '3', '0.30'),
+        ('sonnet-5', '2', '0.20'),
+        ('sonnet-5-5', '2', '0.10'),
+        ('haiku-4-5', '1', '0.10'),
+        ('haiku-5-5', '0.10', '0.01'),
+        ('fable-5 mythos-5', '10', '1'),
+        ('fable-5-1 mythos-5-1', '10', '0.25'),
+        ('fable-5-2 mythos-5-2', '8', '0.20'),
+    ) for model in models.split()
+}
+HAIKU_LONG = standard_price('0.50', '0.05')
+
+
+def custom_prices(spec):
+    prices = {}
+    for record in spec.split(';'):
+        if not record:
+            continue
+        model, *values = record.split(',')
+        if model and len(values) == 5 and all(re.fullmatch(r'[0-9]{1,6}(?:\.[0-9]{1,9})?', x) for x in values):
+            prices[model.lower()] = tuple(map(Decimal, values))
+    return prices
+
+
+def local_estimate(row, prices):
+    model = row[U_MODEL].lower().removesuffix('[1m]')
+    # 只处理正式日期后缀，不推断代理前缀、相似名称或未知版本。
+    base = re.sub(r'-20[0-9]{6}$', '', model)
+    rates = prices.get(model) or prices.get(base)
+    inp, out, read, write, hour = row[U_IN:U_CW1+1]
+    if rates is None:
+        rates = LOCAL_PRICES.get(base)
+        if base == 'claude-haiku-5-5' and inp + read + write > 100000:
+            rates = HAIKU_LONG
+    if rates is None:
+        return None
+    pi, po, pr, pw, ph = rates
+    hour = min(hour, write)
+    return (inp*pi + out*po + read*pr + (write-hour)*pw + hour*ph) / 1_000_000
+
+
+def project_logs(root, midnight):
+    """只枚举 Claude Code 的固定目录层级，不递归用户工作区、不跟随目录链接。"""
+    def children(path):
+        try:
+            with os.scandir(path) as entries:
+                yield from entries
+        except FileNotFoundError:
+            return
+
+    def logs(path):
+        for entry in children(path):
+            if entry.name.endswith('.jsonl') and entry.is_file(follow_symlinks=False):
+                info = entry.stat(follow_symlinks=False)
+                if info.st_uid == os.getuid() and info.st_mtime >= midnight:
+                    yield entry.path, info
+
+    for project in children(root):
+        if not project.is_dir(follow_symlinks=False):
+            continue
+        yield from logs(project.path)
+        for session in children(project.path):
+            if not session.is_dir(follow_symlinks=False):
+                continue
+            sub = os.path.join(session.path, 'subagents')
+            if os.path.islink(sub):
+                continue
+            yield from logs(sub)
+            workflows = os.path.join(sub, 'workflows')
+            if not os.path.islink(workflows):
+                for group in children(workflows):
+                    if group.is_dir(follow_symlinks=False):
+                        yield from logs(group.path)
+
+
+def read_checkpoint(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding='utf-8') as f:
+        info = os.fstat(f.fileno())
+        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+            raise OSError
+        return json.load(f)
+
+
+def new_state():
+    return {k: v.copy() if isinstance(v, (dict, list)) else v for k, v in EMPTY.items()}
+
+
+def daily_file(path, info, old, day, deadline):
+    """其他会话只缓存当日计数和游标，复用当前会话的消息合并规则。"""
+    ident = [info.st_dev, info.st_ino]
+    state = old if isinstance(old, dict) and valid_state(old) else new_state()
+    fs = state['files'].get(path)
+    if (not fs or fs.get('file_id') != ident or info.st_size < fs['off']
+            or (info.st_size == fs['off'] and info.st_mtime_ns != fs.get('mtime'))
+            or (info.st_size > fs['off'] and tail_fp(path, fs['off']) != fs['fp'])):
+        state = new_state()
+        fs = state['files'][path] = dict(off=0, fp=0, file_id=ident, msgs=0, last_id=None)
+    pend = OrderedDict(state['pend'])
+    done = True
+    while fs['off'] < info.st_size:
+        if time.monotonic() >= deadline:
+            done = False
+            break
+        done = scan_chunk(path, fs, state, pend, False, True, day)
+        fs['fp'] = tail_fp(path, fs['off'])
+        if done:
+            break
+    fs['mtime'] = info.st_mtime_ns
+    state['pend'] = list(pend.items())
+    return state, done
+
+
+def local_today(st, day, prices):
+    """按本地自然日汇总在当前 Claude 配置目录下活跃的会话。未追平时隐藏合计。"""
+    root = os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'), 'projects')
+    index = os.path.join(TMP, '.claude-sl-local-day.json')
+    try:
+        cache = read_checkpoint(index)
+        previous = cache['files'] if cache['day'] == list(day) and cache['v'] == 1 else {}
+        if not isinstance(previous, dict):
+            previous = {}
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        previous = {}
+    updated = {}
+    retained = {}
+    deadline = time.monotonic() + TIME_BUDGET
+    seen_files = {tuple(fs['file_id']) for fs in st['files'].values()}
+    complete, changed = True, False
+    for path, info in sorted(project_logs(root, day[0])):
+        identity = info.st_dev, info.st_ino
+        if identity in seen_files:
+            if path in previous:
+                retained[path] = previous[path]
+            continue
+        seen_files.add(identity)
+        old = previous.get(path)
+        old_fs = old.get('files', {}).get(path, {}) if isinstance(old, dict) and isinstance(old.get('files'), dict) else {}
+        changed |= not isinstance(old_fs, dict) or old_fs.get('off') != info.st_size
+        state, done = daily_file(path, info, old, day, deadline)
+        changed |= state is not old
+        updated[path] = state
+        if not done:
+            complete = False
+            # 未扫描到的记录下一轮继续使用，绝不发布部分扫描的合计。
+            break
+    if not complete:
+        previous.update(updated)
+        save(index, dict(v=1, day=day, files=previous))
+        return None, True
+    if changed or len(previous) != len(updated) + len(retained):
+        save(index, dict(v=1, day=day, files={**retained, **updated}))
+    # 同一消息可能随分叉复制到另一会话，优先采用已结束且输出更完整的一份。
+    rows = {}
+    partial = False
+    for state in chain((st,), updated.values()):
+        partial |= bool(state['anonymous'])
+        pending = dict(state['pend'])
+        for mid, row in state['unl'].items():
+            if row[U_TS] < 0:
+                partial = True
+                continue
+            if not day[0] <= row[U_TS] < day[1]:
+                continue
+            stop = (pending.get(mid) or state['history'][mid])[1]
+            rank = (stop, row[U_OUT], not row[U_INCOMPLETE])
+            if mid not in rows or rank > rows[mid][0]:
+                rows[mid] = rank, row
+    total, priced = Decimal(0), False
+    for _, row in rows.values():
+        amount = local_estimate(row, prices)
+        partial |= amount is None or bool(row[U_INCOMPLETE])
+        if amount is not None:
+            total += amount
+            priced = True
+    return (None if partial and not priced else total), partial
+
+
+def local_ledger(st, now, day, prices, budget):
+    last = int(st.get('trk', {}).get('cost', {}).get('lt', now))
+    total = fresh = Decimal(0)
+    unpriced, known = st['anonymous'], 0
+    uncertain = False
+    for row in st['unl'].values():
+        amount = local_estimate(row, prices)
+        uncertain |= bool(row[U_INCOMPLETE]) or row[U_TS] < 0
+        if amount is None:
+            unpriced += 1
+            continue
+        known += 1
+        total += amount
+        if last <= row[U_TS] <= now:
+            fresh += amount
+    try:
+        today, partial = local_today(st, day, prices)
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        today, partial = None, True
+    if partial:
+        budget = None
+    return dict(cost=total, fresh=fresh, uncertain=uncertain, unpriced=unpriced,
+                today_global=today, today_cur=today if budget else None, limit=budget,
+                provider_id='local', unknown=bool(unpriced and not known), partial=partial)
 
 
 # ── CC Switch 查价（移植自 usage_stats.rs find_model_pricing_row）──────────
@@ -623,6 +861,8 @@ class CCSwitchLedger:
     @classmethod
     @contextmanager
     def open(cls, db, timeout=1):
+        if sqlite3 is None:
+            raise RuntimeError('CC Switch requires sqlite3')
         conn = sqlite3.connect(ro_uri(db), uri=True, timeout=timeout)
         try:
             conn.execute('BEGIN')
@@ -1077,7 +1317,8 @@ def main():
     cost = cost_v[0] if cost_v and cost_v[0] >= 0 else None
     th_v = nums('th')
     th = th_v if th_v and len(th_v) >= 2 else [50, 80]
-    relay_path = kv.get('relay')
+    local = kv.get('local')
+    relay_path = None if local else kv.get('relay')
     db = relay_path if relay_path and os.path.isfile(relay_path) else None
     if not os.path.isfile(path) or not sid or re.search(r'[\x00-\x1f\x7f-\x9f]', sid):
         return
@@ -1087,12 +1328,7 @@ def main():
     st = dict(EMPTY)
     try:
         # 与 bash 侧同一条：只读本人的普通文件，不跟随符号链接（O_NOFOLLOW）。
-        fd = os.open(state_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, encoding='utf-8') as f:
-            info = os.fstat(f.fileno())
-            if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
-                raise OSError
-            loaded = json.load(f)
+        loaded = read_checkpoint(state_path)
         if (loaded.get('v') == STATE_V and valid_state(loaded)
                 and (not hashed or loaded.get('sid') == sid)):
             st.update(loaded)
@@ -1100,7 +1336,8 @@ def main():
         pass
     file_stats = {p: os.stat(p) for p in transcript_files(path)}
     # 路径移走但旧文件仍在，或首次接入账本时，旧游标不再代表这次要统计的文件与尾部。
-    rebuild_ledger = db and (db != st.get('ledger_db') or st.get('ledger_v') != 2)
+    ledger_key = local or db
+    rebuild_ledger = ledger_key and (ledger_key != st.get('ledger_db') or st.get('ledger_v') != 2)
     if not st['files'].keys() <= file_stats.keys() or rebuild_ledger:
         st = dict(EMPTY)
     for p, info in file_stats.items():         # 约束 6：替换、变短或游标处的内容变化 → 整体重扫
@@ -1112,8 +1349,8 @@ def main():
             break
     if hashed:
         st['sid'] = sid
-    st['ledger_db'] = db
-    if db:
+    st['ledger_db'] = ledger_key
+    if ledger_key:
         st['ledger_v'] = 2
     st['files'] = {k: dict(v) for k, v in st['files'].items()}
     st['trk'] = dict(st['trk'])
@@ -1145,7 +1382,7 @@ def main():
             break
         while True:
             off = fs['off']
-            done = scan_chunk(p, fs, st, pend, p == path, db is not None)
+            done = scan_chunk(p, fs, st, pend, p == path, bool(ledger_key))
             if fs['off'] != off:               # 每片落盘：被杀只丢当前一片（约束 1）。没读到新内容
                 persist(p)                     # 就不落：否则每个已追平的文件都写一遍整份状态
             if done or time.monotonic() - t0 >= TIME_BUDGET:
@@ -1155,23 +1392,32 @@ def main():
     now = time.time()
     midnight, next_midnight = day_bounds(now)
     relay = None
-    if db and caught_up:
+    if local and caught_up:
+        relay = local_ledger(st, now, (midnight, next_midnight), custom_prices(kv.get('prices', '')),
+                             _limit_usd(kv.get('budget')))
+    elif db and caught_up:
         try:
             relay = relay_ledger(db, sid, st, now, midnight, next_midnight)
         except Exception:
             relay = None
     if relay:
         # 历史账单补记、价格修正不属于本次采样区间。先平移旧基线，仅对新发生的增量计速。
+        epoch = local or 'ledger'
         prior = st['trk'].get('cost')
-        if prior and prior.get('ep') == 'ledger' and now > prior['lt']:
+        if prior and prior.get('ep') == epoch and now > prior['lt']:
             base = float(relay['cost'] - relay['fresh'])
             prior['lv'] = max(prior['lv'], base)
-        track(st, 'cost', float(relay['cost']), now, epoch='ledger')   # 中转站：$/h 跟账本走（见文档 4）
+        if local and (relay['unpriced'] or relay['uncertain']):
+            st['trk'].pop('cost', None)
+        else:
+            track(st, 'cost', float(relay['cost']), now, epoch=epoch)
+        if local and relay['partial']:
+            st['trk'].pop('day', None)
         if relay['limit'] is not None and relay['today_cur'] is not None:
             # 供应商切换 = 新窗口：epoch 带上 provider_id，避免把两家的速率混在一起
             track(st, 'day', float(relay['today_cur']), now,
                   epoch=f"{int(midnight)}:{relay['provider_id']}")
-    elif cost is not None and not relay_path:          # 中转站模式下不改喂 stdin 费用（口径不同）
+    elif cost is not None and not (relay_path or local):          # 中转站模式下不改喂 stdin 费用（口径不同）
         track(st, 'cost', cost, now, epoch='stdin')
     spv = kv.get('sp', '').split(',')
     sp = None
@@ -1196,7 +1442,7 @@ def main():
     if not caught_up:
         return                                 # 未追平不出数（约束 2）
     # 中转站读库失败时追踪器停在上一次账本读数，不能当现值输出（与上面喂追踪器同一条件）
-    r = rate(st, 'cost', now) if (relay or (cost is not None and not relay_path)) else None
+    r = rate(st, 'cost', now) if (relay or (cost is not None and not (relay_path or local))) else None
     # r 有限也可能在折算 $/h 时溢出（cost 接近 DBL_MAX）：按「没有速率」处理，
     # 否则 fmt_usd 会把 inf 格式化成「$inf/h」
     rate_s = fmt_usd(r * 3600) if r is not None and math.isfinite(r * 3600) else '-'
@@ -1221,6 +1467,11 @@ def main():
     d['rglobal'] = ledger_amount(relay['today_global']) if relay and relay['today_global'] is not None else '-'
     d['runcertain'] = '1' if relay and relay['uncertain'] else '-'
     if relay:
+        d['rsource'] = local or 'ccswitch'
+        if relay.get('partial'):
+            d['rpartial'] = 'day'
+        if relay.get('unknown'):
+            d['rpartial'] = 'both' if relay.get('partial') else 'unknown'
         d['rcost'], d['runpriced'] = ledger_amount(relay['cost']), str(relay['unpriced'])
         cur_ok = relay['limit'] is not None and relay['today_cur'] is not None
         shown = relay['today_cur'] if cur_ok else relay['today_global']

@@ -23,7 +23,7 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 
 默认隐藏完整命令。详细模式会过滤常见令牌、口令、认证头与 URL 参数，仍可能留下 Cookie 参数、嵌套数组、路径等敏感信息。分享前请检查输出，尤其是 [过滤规则](DECISIONS.md#运行诊断doctor) 未覆盖的写法。
 
-默认诊断不联网，不修改配置、缓存或数据库内容。模拟渲染使用临时目录。SQLite 只读打开 WAL 数据库时可能生成 `-wal` 和 `-shm` 旁文件。
+默认诊断不联网，不修改配置、缓存或数据库内容。模拟渲染使用临时目录。只有手动设置 `cost_source = ccswitch` 并使用中转站时才检查 CC Switch。SQLite 只读打开 WAL 数据库时可能生成 `-wal` 和 `-shm` 旁文件。
 若 macOS 系统 Python 无法只读打开缺少旁文件的账本，请启动 CC Switch，或将其他 Python 3.9+ 放到 PATH 前面，再运行诊断。
 
 首行给出判定依据的版本和来源，提 issue 时请带上。之后
@@ -38,7 +38,9 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 | 少了 `$/h`、`hit`、`io`、`msgs`、`out` | `缓存/token`（超过 `TOK_STALE` 会丢弃派生项） |
 | 少了分支 / 目录 | `环境/git`、`缓存/git` |
 | 少了服务状态 | `缓存/状态页`（超过 `STATUS_STALE` 会隐藏） |
-| 中转站显示 `$x*` | `数据/CCSwitch库`（只读打开，不改库） |
+| 本地显示「未定价」或 `+` | 检查日志中的模型 ID，按[配置示例](CONFIGURATION.zh.md#中转站计价)填写 `model_price` |
+| 本地今日金额缺失或带 `?` | 等待后台追平，检查时间戳、计数和未知模型。当天用量不完整时暂停预算预测 |
+| 手动回退显示 `$x*` | `数据/CCSwitch库`（只读打开，不改库） |
 | 改了配置没生效 | `安装/配置文件`（认不出的键与非法值会被静默忽略） |
 | 面板没有自定义行 | `安装/subagentStatusLine` |
 
@@ -74,10 +76,10 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 | 面板的写回失败标记不是普通文件（目录或符号链接，读不出原因） | WARN | `缓存/面板锁` |
 | 缓存目录不可写 | FAIL | `缓存/后台刷新` |
 | 显式 `CLAUDE_SL_TMP` 指向的目录不存在（渲染不会创建） | FAIL | `缓存/根` |
-| 中转站模式但找不到 CC Switch 库 | WARN | `数据/CCSwitch库` |
+| 手动回退但找不到 CC Switch 库 | WARN | `数据/CCSwitch库` |
 | CC Switch 供应商不唯一 / 日限额值非法 / 当前供应商缺少可归属的 ID | WARN | `数据/CCSwitch库` |
 | 日限额未设置（当前供应商唯一） | SKIP | `数据/CCSwitch库` |
-| 订阅模式（不打开数据库） | SKIP | `数据/CCSwitch库` |
+| 订阅或本地模式（不打开数据库） | SKIP | `数据/CCSwitch库` |
 | 主栏与仓库不同且未使用 `--runtime`，或缺少有效的 `--facts` | SKIP | `数据/stdin` |
 | 获准运行的副本能答 `--facts`，但渲染坏掉（无输出、透传 stdin 或输出恒定） | FAIL | `数据/stdin` |
 | 计费模式 | UNKNOWN | `数据/计费模式` |

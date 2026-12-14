@@ -4,6 +4,20 @@
 
 ## Read the amounts
 
+Subscription mode keeps Claude Code's equivalent cost. Relay mode defaults to local pricing. See [relay configuration](CONFIGURATION.md#relay-pricing).
+
+### Local pricing
+
+Session cost covers the full readable transcript and subtasks. For each unique message ID, multiply input, output, cache reads, five-minute writes and one-hour writes by their corresponding rates and divide by one million. One-hour writes count toward total writes. Unspecified write durations use the five-minute rate. Decimal amounts are rounded to cents for display.
+
+Built-in rates follow [Anthropic standard API pricing](https://platform.claude.com/docs/en/about-claude/pricing), checked on 2026-12-14 and stored offline. Haiku 5.5 uses its higher rate for the entire request above 100,000 input tokens including cache reads and writes. Custom rates take priority. Matching ignores case, a trailing `[1m]` and standard date suffixes. Proxy aliases require explicit rates. Estimates exclude tools, batch discounts, fast mode, regional and proxy multipliers.
+
+The daily total covers the current session and readable transcripts modified since local midnight under the active Claude configuration's `projects` folder, including subtasks. Message timestamps determine the date. Copied message IDs count once. Deleted files, unflushed events, imports with old modification times and other configuration roots are outside this scope. The private `.claude-sl-local-day.json` cache stores daily counters and cursors without conversation text. The daily total stays hidden while a scan catches up.
+
+Local budgets and UTC gateway caps are independent. Incomplete daily data disables local budget forecasts. Partial amounts carry `+` or `?`. Fully unpriced sessions show `未定价`. While the background scan catches up, `$x*` can show Claude Code's estimate. The helper never switches sources automatically.
+
+### Manual CC Switch fallback
+
 The relay cost combines this Claude session's ledger entries with a priced estimate of
 its outstanding transcript usage. A trailing `+` means some usage could not be priced.
 A trailing `?` flags uncertainty about attribution, time or usage. If both markers

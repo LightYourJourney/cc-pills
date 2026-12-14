@@ -152,9 +152,9 @@ class Accounting(fixtures.Base):
             self.assertIn('spout=18d0h', emit.call_args.args[0])
 
     def test_weekly_gateway_and_delayed_dollars(self):
-        with Sandbox() as sb:
+        with Sandbox(conf_extra='cost_source = ccswitch') as sb:
             env = {'ANTHROPIC_BASE_URL': 'https://gateway.example'}
-            sb.write_tok('t1', rcost='1', rtoday='4', rglobal='10', rlimit='20')
+            sb.write_tok('t1', rsource='ccswitch', rcost='1', rtoday='4', rglobal='10', rlimit='20')
             spend = dict(period='weekly', used_percentage=50, used_usd=10, limit_usd=20)
             self.assertIn('$1.00 $10.00', strip(sb.render(sb.stdin(spend=spend), env=env)))
             spend.update(period='daily', used_percentage=100)
@@ -246,3 +246,146 @@ class Accounting(fixtures.Base):
         result = self.t.relay_ledger(self.db, 'sess', {'unl': {}}, self.now, midnight, tomorrow)
         for key, value in [('cost', session), ('today_global', local), ('today_cur', provider)]:
             self.assertEqual(result[key], Decimal(value) / 10000)
+
+
+class LocalAccounting(fixtures.Base):
+    def setUp(self):
+        super().setUp()
+        self.env['CLAUDE_CONFIG_DIR'] = os.path.join(self.d, 'cfg')
+        self.now = int(time.time())
+        self.start = int(self.t.day_bounds(self.now)[0])
+        self.tp = self.write('cfg/projects/a/main.jsonl', [self.row('m')])
+
+    def row(self, mid, model='claude-opus-5-5', stamp=None, count=1000000):
+        event = json.loads(fixtures.line(mid, count, 0, 'end_turn', iso_utc(self.now if stamp is None else stamp)))
+        event['message']['model'] = model
+        return json.dumps(event)
+
+    def local(self, *extra):
+        result = self.run_tok(self.tp, 'test', 'local=local', 'budget=15', *extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return dict(line.split('=', 1) for line in result.stdout.splitlines())
+
+    def test_local_never_uses_ccswitch_and_has_no_30_day_cutoff(self):
+        db = fixtures.Relay.make_db(self, self.now)
+        self.write('cfg/projects/a/main.jsonl', [self.row('m'), self.row('old', stamp=self.now - 40*86400)])
+        result = self.local('relay=' + db, 'cost=9999')
+        self.assertEqual(result['rsource'], 'local')
+        self.assertEqual(result['rcost'], '8.0000')
+        self.assertEqual(result['rtoday'], '4.0000')
+        self.assertEqual(result['rlimit'], '15.0000')
+        self.assertEqual(self.state('test')['trk']['cost']['ep'], 'local')
+
+    def test_local_price_units_and_strict_model_matching(self):
+        row = ['claude-sonnet-4-5-20250929', 1000000, 1000000, 1000000, 2000000, 1000000, self.now, 0]
+        self.assertEqual(self.t.local_estimate(row, {}), Decimal('28.05'))
+        prices = self.t.custom_prices('custom,1,2,3,4,5;custom,10,20,30,40,50;')
+        row[0] = 'custom'
+        self.assertEqual(self.t.local_estimate(row, prices), Decimal('150'))
+        for model in ('unknown', 'other/claude-opus-5-5', 'claude-opus-5-50'):
+            row[0] = model
+            self.assertIsNone(self.t.local_estimate(row, prices))
+
+    def test_long_context_uses_individual_prompt_including_cache(self):
+        row = ['claude-haiku-5-5', 1, 0, 99999, 0, 0, self.now, 0]
+        self.assertEqual(self.t.local_estimate(row, {}), Decimal('0.00100009'))
+        row[self.t.U_CW] = 1
+        self.assertEqual(self.t.local_estimate(row, {}), Decimal('0.005001075'))
+
+    def test_all_projects_active_subagents_forks_and_midnight(self):
+        self.write('cfg/projects/a/main/subagents/sub.jsonl', [self.row('a')])
+        self.write('cfg/projects/b/other.jsonl', [
+            self.row('m'), self.row('b', stamp=self.start), self.row('yesterday', stamp=self.start - 1)])
+        self.write('cfg/projects/b/other/subagents/workflows/w/work.jsonl', [self.row('w')])
+        self.write('cfg/projects/b/other/subagents/sub.jsonl', [self.row('s')])
+        link = self.write('not-in-projects.jsonl', [self.row('x')])
+        os.symlink(link, os.path.join(self.d, 'cfg/projects/b/link.jsonl'))
+        self.write('cfg/projects/b/random/junk.jsonl', [self.row('trash')])
+        result = self.local()
+        self.assertEqual(result['rcost'], '8.0000')
+        self.assertEqual(result['rtoday'], '20.0000')
+        self.assertEqual(result['dout'], '用尽')
+        self.assertEqual(self.local()['rtoday'], '20.0000')
+
+    def test_other_session_incremental_append_replacement_and_delete(self):
+        other = self.write('cfg/projects/b/session.jsonl', [self.row('b')])
+        self.assertEqual(self.local()['rtoday'], '8.0000')
+        with open(other, 'a') as f:
+            f.write(self.row('c') + '\n')
+        self.assertEqual(self.local()['rtoday'], '12.0000')
+        os.replace(self.write('replace', [self.row('b', count=500000)]), other)
+        self.assertEqual(self.local()['rtoday'], '6.0000')
+        os.remove(other)
+        self.assertEqual(self.local()['rtoday'], '4.0000')
+
+    def test_unfinished_cross_session_scan_hides_only_today_and_recovers(self):
+        self.write('cfg/projects/other/log.jsonl', [self.row('b')])
+        self.local()
+        self.write('cfg/projects/other/extra.jsonl', [self.row('c')])
+        argv = [fixtures.PATH, self.tp, 'test', 'local=local', 'budget=15']
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(self.t, 'TIME_BUDGET', 0), mock.patch.object(self.t, 'emit') as emit:
+            self.t.main()
+        output = dict(x.split('=', 1) for x in emit.call_args.args[0])
+        self.assertEqual(output['rcost'], '4.0000')
+        self.assertNotIn('rtoday', output)
+        self.assertNotIn('rlimit', output)
+        self.assertEqual(self.local()['rtoday'], '12.0000')
+
+    def test_no_sqlite_needed_for_local_pricing(self):
+        argv = [fixtures.PATH, self.tp, 'test', 'local=local']
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(self.t, 'sqlite3', None), mock.patch.object(self.t, 'emit') as emit:
+            self.t.main()
+        self.assertIn('rcost=4.0000', emit.call_args.args[0])
+
+    def test_unknown_or_partial_does_not_predict_budget(self):
+        self.write('cfg/projects/b/session.jsonl', [self.row('u', 'unknown')])
+        result = self.local()
+        self.assertEqual(result['rpartial'], 'day')
+        self.assertNotIn('rlimit', result)
+        self.assertNotIn('dout', result)
+        self.assertEqual(result['rcost'], '4.0000')
+        self.write('cfg/projects/a/main.jsonl', [self.row('m', 'unknown')])
+        result = self.local()
+        self.assertEqual(result['rpartial'], 'both')
+        self.assertNotIn('rtoday', result)
+        self.assertNotIn('rate', result)
+        self.assertEqual(self.local('prices=unknown,2,3,4,5,6')['rtoday'], '4.0000')
+
+    def test_source_switch_does_not_reuse_rates_or_matched_rows(self):
+        db = fixtures.Relay.make_db(self, self.now)
+        self.local()
+        result = self.run_tok(self.tp, 'test', 'relay=' + db)
+        self.assertIn('rsource=ccswitch', result.stdout)
+        self.assertEqual(self.state('test')['trk']['cost']['ep'], 'ledger')
+        self.assertEqual(self.local()['rcost'], '4.0000')
+        self.assertEqual(self.state('test')['trk']['cost']['ep'], 'local')
+
+    def test_config_to_renderer_with_gateway_and_manual_rollback(self):
+        from _util import SCRIPT
+        import subprocess
+        with Sandbox(conf_extra='model_price = claude-opus-5-5,2,9,0.1,3,4\ndaily_budget_usd = 9.50') as sb:
+            argv = ['bash', SCRIPT, '--refresh', sb.repo, self.tp, 'local', 'relay', '999']
+            def refresh():
+                subprocess.run(argv, check=True, capture_output=True, env=sb.env, timeout=60)
+
+            def render():
+                return strip(sb.render(sb.stdin('local', cost=999, spend={'period': 'daily', 'used_percentage': 33}),
+                                       env={'ANTHROPIC_BASE_URL': 'https://example.com'}))
+
+            refresh()
+            out = render()
+            self.assertIn('$2.00/$9.50', out)
+            self.assertIn('UTC 今日', out)
+            self.assertNotIn('$999', out)
+            conf = os.path.join(sb.cfg, 'claude-statusline.conf')
+            with open(conf, 'a') as f:
+                f.write('cost_source = ccswitch\n')
+            self.assertNotIn('$2.00', render())
+            refresh()
+            self.assertIn('$999.00*', render())
+            with open(conf, 'a') as f:
+                f.write('cost_source = local\nmodel_price = claude-opus-5-5,3,9,0.1,3,4\n')
+            refresh()
+            self.assertIn('$3.00/$9.50', render())

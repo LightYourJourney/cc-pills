@@ -39,7 +39,7 @@ class SandboxIsolation(unittest.TestCase):
             self.assertTrue(os.path.isdir(home))
 
     def test_relay_refresh_passes_sandboxed_ledger_to_token_helper(self):
-        with Sandbox() as sb:
+        with Sandbox(conf_extra='cost_source = ccswitch') as sb:
             tp = os.path.join(sb.dir, 'relay.jsonl')
             with open(tp, 'w') as f:
                 f.write(json.dumps({'type': 'assistant', 'timestamp': '2026-12-10T06:00:00Z',

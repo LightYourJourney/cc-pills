@@ -247,6 +247,10 @@ class DoctorSandbox:
                     os.unlink(db + suffix)
         return db
 
+    def use_ccswitch(self):
+        with open(os.path.join(self.cfg, 'claude-statusline.conf'), 'a') as f:
+            f.write('\ncost_source = ccswitch\n')
+
     def healthy(self, relay=False, tok_age=0):
         """健康态：装好副本、settings 两个键、私有缓存目录、新鲜色板与 token 缓存。"""
         self.install()
@@ -254,6 +258,7 @@ class DoctorSandbox:
         self.make_cache(theme_line=line, tok_age=tok_age)
         env = {}
         if relay:
+            self.use_ccswitch()
             env['ANTHROPIC_BASE_URL'] = 'https://relay.example/v1'
         return env
 
@@ -1450,10 +1455,18 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '缓存/退避'), 'WARN')
 
     # ── 5. 数据来源：CC Switch 库 ───────────────────────────────────────
+    def test_default_relay_does_not_probe_ccswitch(self):
+        self.sb.healthy()
+        self.sb.make_ccswitch(columns=None)
+        r = self.sb.run(env={'ANTHROPIC_BASE_URL': 'https://relay.example'})
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'SKIP')
+        self.assertIn('本地 Transcript', self.sb.detail(r, '数据/CCSwitch库'))
+
     def test_relay_from_settings_env_warns(self):
         """CC Switch 的标准写法是把 BASE_URL 写进 settings.json 的 env；只查 shell 变量会得出
         相反结论（SKIP 而不是「中转站但没库」）。"""
         self.sb.healthy()
+        self.sb.use_ccswitch()
         s = {'statusLine': {'type': 'command',
                             'command': f'bash {self.sb.dest}/statusline-command.sh'},
              'subagentStatusLine': {'type': 'command',
@@ -1472,6 +1485,7 @@ class Doctor(unittest.TestCase):
     def test_relay_host_hides_password_with_slash(self):
         """密码里有未编码的 /：先截路径再去 user:pass@ 会把「user:pass 的前半」当成 host 显示。"""
         self.sb.healthy()
+        self.sb.use_ccswitch()
         self.sb.write_settings({'statusLine': {'type': 'command',
                                                'command': f'bash {self.sb.dest}/statusline-command.sh'},
                                 'env': {'ANTHROPIC_BASE_URL': 'https://usr:pa/ss@relay.example/v1'}})
@@ -1482,6 +1496,7 @@ class Doctor(unittest.TestCase):
     def test_relay_from_settings_env_beats_shell_official(self):
         """Claude Code 把 settings 的 env 注入状态栏进程；shell 里的旧官方地址不能盖掉它。"""
         self.sb.healthy()
+        self.sb.use_ccswitch()
         s = {'statusLine': {'type': 'command',
                             'command': f'bash {self.sb.dest}/statusline-command.sh'},
              'env': {'ANTHROPIC_BASE_URL': 'https://relay.example/v1'}}
@@ -1495,6 +1510,7 @@ class Doctor(unittest.TestCase):
     def test_invalid_settings_base_url_falls_back_to_shell(self):
         """不是字符串 / 空串 / 含 NUL（进不了环境变量）的值按没有处理，回落 shell。"""
         self.sb.healthy()
+        self.sb.use_ccswitch()
         for value in ({'bad': 'invalid-shape'}, '', 'https://invalid\0-host'):
             with self.subTest(value=value):
                 self.sb.write_settings({'env': {'ANTHROPIC_BASE_URL': value}})
@@ -1509,6 +1525,7 @@ class Doctor(unittest.TestCase):
         doctor 不自己过滤、不回落 shell，结论与 --facts 的 relay_env 一致；只在显示 host 时剔除控制字符。
         官方地址带尾部换行时渲染侧按中转站处理，所以值必须原样（含尾部换行）交给它。"""
         self.sb.healthy()
+        self.sb.use_ccswitch()
         official = 'https://api.anthropic.com'
         for value, host in ((official + '\n', 'api.anthropic.com'), (official + '\t', 'api.anthropic.com'),
                             ('https://relay.example\n', 'relay.example'),

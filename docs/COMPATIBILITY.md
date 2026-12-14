@@ -2,7 +2,7 @@
 
 [English](#english) · [返回中文说明](../README.zh.md)
 
-主栏直接使用 Claude Code 提供的 JSON。只有启用中转站模式时，后台助手才会读取 CC Switch 账本。安装、缓存和断点格式沿用 1.2.0。
+主栏直接使用 Claude Code 提供的 JSON。中转站默认本地计算，只有显式设置 `cost_source = ccswitch` 才读取 CC Switch。1.4.0 使用 v5 token 缓存，保留 v13 断点格式。
 
 | 输入 | 覆盖版本 | 验证方式 |
 |---|---|---|
@@ -34,6 +34,6 @@
 
 The [Claude fixtures](../tests/contracts/claude-code.json) exercise representative input shapes based on the [status line reference](https://code.claude.com/docs/en/statusline). They include missing, extra and conflicting fields. No live conversation is required. The [database fixtures](../tests/contracts/cc-switch.json) link to each upstream schema. Tests cover detail-only logs, daily rollups and mixed log sources. Desktop apps, full migrations and live writes are outside this matrix.
 
-The helper checks actual columns in a single read-only snapshot. Missing prices keep recorded charges and flag unpriced estimates with `+`. Missing essential reconciliation fields trigger the [ledger fallback](ACCOUNTING.md). To add another ledger, implement the five methods in [AlternativeLedger](../tests/test_compat.py) and pass the object to `aggregate_ledger`. Use Decimal amounts and Unix seconds.
+The default relay mode prices local transcripts. Only `cost_source = ccswitch` enables the ledger. The helper checks actual columns in a single read-only snapshot. Missing prices keep recorded charges and flag unpriced estimates with `+`. Missing essential reconciliation fields trigger the [ledger fallback](ACCOUNTING.md). To add another ledger, implement the five methods in [AlternativeLedger](../tests/test_compat.py) and pass the object to `aggregate_ledger`. Use Decimal amounts and Unix seconds.
 
 Run `bash run_tests.sh compat` for the offline matrix. For a new CLI version, update both the [CI matrix](../.github/workflows/tests.yml) and [release checks](../tools/release.py). Each version must pass before tagging.

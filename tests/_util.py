@@ -172,6 +172,8 @@ class Sandbox:
                        env=dict(self.env, **(env or {})), capture_output=True, timeout=TIMEOUT)
 
     def write_tok(self, sid, **kw):
+        if 'rcost' in kw:
+            kw.setdefault('rsource', 'local')
         with open(os.path.join(self.tmp, f'claude-sl-tok-{sid}.cache'), 'w') as f:
             f.write(tok_line(**kw))
 

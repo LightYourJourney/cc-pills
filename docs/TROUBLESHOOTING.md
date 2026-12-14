@@ -26,7 +26,7 @@ Full commands are hidden by default. Verbose output filters common tokens, passw
 Review it before sharing. Cookie flags, nested arrays and paths may still contain sensitive data. See the [filter rules](DECISIONS.md#运行诊断doctor) in Chinese.
 
 Default diagnostics work offline and leave config, cache and database content unchanged. Render checks use temporary storage.
-SQLite may create `-wal` and `-shm` sidecars during a read-only open. If Apple's system Python cannot open a WAL ledger without its sidecars, start CC Switch or put another Python 3.9+ first in PATH, then run the diagnostic again.
+Only relay mode with `cost_source = ccswitch` checks the CC Switch database. SQLite may create `-wal` and `-shm` sidecars during a read-only open. If Apple's system Python cannot open a WAL ledger without its sidecars, start CC Switch or put another Python 3.9+ first in PATH, then run the diagnostic again.
 
 The first line identifies the version and source used for diagnosis.
 Include it in bug reports. Then one line per check — `[PASS] group/item  detail` — with PASS / WARN / FAIL / SKIP / UNKNOWN
@@ -41,7 +41,9 @@ diagnostic modules cannot load, 2 = bad arguments.
 | No `$/h`, `hit`, `io`, `msgs`, `out` | `缓存/token` (older than `TOK_STALE` drops derived items) |
 | No branch / directory | `环境/git`, `缓存/git` |
 | Service status missing | `缓存/状态页` (older than `STATUS_STALE` hides it) |
-| Relay shows `$x*` | `数据/CCSwitch库` (opened read-only; never modified) |
+| Local mode shows `未定价` or `+` | Check the transcript model ID and set [custom prices](CONFIGURATION.md#relay-pricing) |
+| Local daily cost missing or marked `?` | Wait for the scan, then check timestamps, counts and unknown models. Incomplete data disables budget predictions |
+| Manual fallback shows `$x*` | `数据/CCSwitch库` (opened read-only; never modified) |
 | Config change has no effect | `安装/配置文件` (unknown keys and bad values are ignored silently) |
 | Panel has no custom lines | `安装/subagentStatusLine` |
 
@@ -77,10 +79,10 @@ The render path never calls the diagnostic, so refreshes do not get slower.
 | Panel's write-failure marker is not a regular file (directory or symlink, reason unreadable) | WARN | `缓存/面板锁` |
 | Cache directory not writable | FAIL | `缓存/后台刷新` |
 | Explicit `CLAUDE_SL_TMP` missing (renderer never creates it) | FAIL | `缓存/根` |
-| Relay mode but no CC Switch database | WARN | `数据/CCSwitch库` |
+| Manual fallback without a CC Switch database | WARN | `数据/CCSwitch库` |
 | CC Switch provider not unique / invalid daily limit / current provider has no attributable ID | WARN | `数据/CCSwitch库` |
 | Daily limit not set (single current provider) | SKIP | `数据/CCSwitch库` |
-| Subscription mode (database not opened) | SKIP | `数据/CCSwitch库` |
+| Subscription or local mode (database not opened) | SKIP | `数据/CCSwitch库` |
 | Main script differs without `--runtime`, or lacks valid `--facts` | SKIP | `数据/stdin` |
 | An authorized copy answers `--facts` but renders badly (no output, passes stdin through, or always the same) | FAIL | `数据/stdin` |
 | Billing mode | UNKNOWN | `数据/计费模式` |

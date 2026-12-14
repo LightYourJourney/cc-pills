@@ -14,6 +14,9 @@
 | `safe_margin` | 预留给 Claude Code 自身边距的列数（默认 4） |
 | `truncate_length` | 目录保留的末尾段数（默认 3） |
 | `status_page` | `on` 在后台刷新时请求 status.claude.com，间隔约一分钟，忽略 `.curlrc`。`off` 关闭请求及显示 |
+| `cost_source` | 中转站默认 `local`，设为 `ccswitch` 手动切回旧版只读账本 |
+| `daily_budget_usd` | 本地每日预算，正数，最多六位整数和两位小数。默认不设置 |
+| `model_price` | 模型 ID 及五个非负单价，每项最多六位整数和九位小数。可重复配置 |
 | `step = drop/shrink <项>` | 第一条有效的 `step` 会替换默认序列，后续步骤按配置顺序执行 |
 
 窄屏下，隐藏主项会同时隐藏依赖它的数值。例如 `step = drop ctx` 会连同上下文 token 数和压缩次数一起隐藏。没有可用列宽时保留完整内容。
@@ -41,6 +44,20 @@ bash tools/preview.sh tint tokyo-glass
 ```
 
 预览使用 `src/` 和独立缓存目录，不碰线上会话的缓存。预热时关闭状态页请求，告警场景使用内置数据。
+
+## 中转站计价
+
+默认值无需写进配置。以下示例给本机所有项目合计设置 20 美元日预算，并为一个自定义模型设价。
+
+```ini
+cost_source = local
+daily_budget_usd = 20
+model_price = my-model,3,15,0.30,3.75,6
+```
+
+模型 ID 后五列依次是输入、输出、缓存读取、5 分钟写入、1 小时写入，单位为美元/百万 token。模型 ID 取自 Transcript 的 `message.model`。同名最后一行有效。修改价格会按新价格重算历史用量。用量不足以定价时见[费用口径](ACCOUNTING.zh.md)。
+
+要恢复 1.3.0 的中转站计费，在同一配置文件将 `cost_source` 改为 `ccswitch`。仅此模式会读取 `~/.cc-switch/cc-switch.db`，并改用该库价格和供应商限额。改回 `local` 或删除该键即可恢复本地模式。切换后等待后台刷新，旧来源的金额和速率会隐藏。订阅模式不受影响。
 
 ## 缓存
 

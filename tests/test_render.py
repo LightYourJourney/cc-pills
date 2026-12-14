@@ -492,7 +492,7 @@ class Robustness(unittest.TestCase):
     def test_model_abbrev_edges_remaining_pct_and_nodrop_protection(self):
         """[ 在 - 前的模型名缩略不反向变长；-foo 不缩成空胶囊；remaining_percentage 回落生效；
         网关 spend_limit 优先于 CC Switch 日限额；风险态额度在窄屏下不被 drop。"""
-        with Sandbox() as sb:
+        with Sandbox(conf_extra='cost_source = ccswitch') as sb:
             o = strip(sb.render(sb.stdin(model='glm[1M]-flash', effort=''), cols=35))
             self.assertNotIn('[1M][1M]', o)
             r = sb.render(sb.stdin(model='-foo', effort=''), cols=25, raw=True)
@@ -504,7 +504,7 @@ class Robustness(unittest.TestCase):
             d['context_window']['remaining_percentage'] = 30
             self.assertIn('ctx 70%', strip(sb.render(d)))
             # spend_limit 优先于 CC Switch 日限额
-            sb.write_tok('spwin', rcost='3.2100', rtoday='12.0000', rlimit='50.0000', splv='warn', spout='1h')
+            sb.write_tok('spwin', rsource='ccswitch', rcost='3.2100', rtoday='12.0000', rlimit='50.0000', splv='warn', spout='1h')
             d2 = sb.stdin('spwin', spend={'used_percentage': 60, 'used_usd': 30, 'limit_usd': 50, 'period': 'daily'})
             o2 = strip(sb.render(d2, cols=220, env={'ANTHROPIC_BASE_URL': 'https://gw.example'}))
             self.assertIn('今日 $30.00/$50.00', o2)
@@ -1263,8 +1263,8 @@ class Semantics(unittest.TestCase):
             self.assertIn('↺', o, '已用低于 warn_at 但处于风险态时丢掉了重置倒计时')
 
     def test_expired_spend_limit_does_not_mask_current_provider_limit(self):
-        with Sandbox() as sb:
-            sb.write_tok('t1', rcost='12', rtoday='8', rlimit='20')
+        with Sandbox(conf_extra='cost_source = ccswitch') as sb:
+            sb.write_tok('t1', rsource='ccswitch', rcost='12', rtoday='8', rlimit='20')
             data = sb.stdin(spend={'period': 'weekly', 'used_percentage': 100,
                                    'resets_at': sb.now - 10})
             out = strip(sb.render(data, env={'ANTHROPIC_BASE_URL': 'https://gw.example'}))
@@ -1289,9 +1289,9 @@ class Semantics(unittest.TestCase):
         CC Switch 的日限额项不与网关限额并排（网关优先）。"""
         base = {'ANTHROPIC_BASE_URL': 'https://gw.example'}
         sp = {'used_percentage': 47, 'used_usd': 23.4, 'limit_usd': 50}
-        with Sandbox() as sb:
+        with Sandbox(conf_extra='cost_source = ccswitch') as sb:
             for tok in ({'rtoday': '8'}, {'rtoday': '8', 'rlimit': '20'}):
-                sb.write_tok('t1', rcost='12', **tok)
+                sb.write_tok('t1', rsource='ccswitch', rcost='12', **tok)
                 o = strip(sb.render(sb.stdin(spend=dict(sp, period='daily')), 300, env=base))
                 self.assertIn('今日 $23.40/$50.00', o)
                 self.assertNotIn('$8.00', o, f'{tok}：按日限额下不该再有今日金额')

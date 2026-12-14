@@ -14,6 +14,9 @@
 | `safe_margin` | columns reserved for Claude Code's own padding (default 4) |
 | `truncate_length` | trailing path segments kept for the directory (default 3) |
 | `status_page` | `on` checks status.claude.com during background refresh, about once a minute, ignoring `.curlrc`. `off` disables requests and the status indicator |
+| `cost_source` | Relay pricing defaults to `local`. Set `ccswitch` for the legacy read-only ledger |
+| `daily_budget_usd` | Optional positive daily budget in USD, up to six integer and two fractional digits |
+| `model_price` | Repeatable model ID and five nonnegative prices, each up to six integer and nine fractional digits |
 | `step = drop/shrink <item>` | The first valid step replaces the default sequence. Further steps run in order. |
 
 Dropping a parent item also hides the values that depend on it. For example, `step = drop ctx`
@@ -45,6 +48,20 @@ bash tools/preview.sh tint tokyo-glass
 
 Preview runs against `src/` in an isolated cache directory; it never touches a live session's
 caches. Palette warm-up runs with status-page requests disabled, and the alert scenarios use built-in data.
+
+## Relay pricing
+
+The defaults require no configuration. This example sets a $20 budget across local projects and prices one custom model.
+
+```ini
+cost_source = local
+daily_budget_usd = 20
+model_price = my-model,3,15,0.30,3.75,6
+```
+
+Use the transcript's `message.model` followed by USD per million tokens for input, output, cache reads, five-minute writes and one-hour writes, in that order. The last entry for a model wins. Price changes apply to historical usage. See [accounting rules](ACCOUNTING.md).
+
+To restore 1.3.0 relay accounting, change `cost_source` to `ccswitch`. Only this mode reads `~/.cc-switch/cc-switch.db` and uses its prices and provider limits. Change the value back to `local` or remove the key to return to local pricing. Source changes hide the previous amounts and rate until the background refresh completes. Subscription mode is unaffected.
 
 ## Cache
 

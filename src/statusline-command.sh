@@ -57,7 +57,9 @@
 #   模式判定：stdin 有 5h / 7d 额度 → 订阅；否则设了非官方 ANTHROPIC_BASE_URL → 中转站；
 #   都没有 → 按订阅处理（订阅会话首个 API 响应之前还没有 rate_limits）。
 #   - 订阅：显示 $x——Claude Code 按标价估算的【等价价值】，订阅用户并不为它付费。
-#   - 中转站：CC Switch 账本 + 尚未入账的尾部（实时），由 statusline-tokens.py 计算。
+#   - 中转站默认按 Transcript 与本地价格计算，日预算覆盖所有项目。缺价消息不猜价，
+#     今日统计不完整时隐藏预算与预测。网关限额与本地预算独立。
+#   - 手动回退到 ccswitch：CC Switch 账本 + 尚未入账的尾部（实时），由 statusline-tokens.py 计算。
 #     账本与尾部按会话身份一对一核对，候选归属不明时标 ?。尾部按 CC Switch 的价格表
 #     与计价规则自算。有未计价消息（模型不在价格表）时显示「$x+」下限。另显示今日
 #     中转站花费（无标签，紧跟在会话费用之后）；CC Switch 给当前供应商设了日限额
@@ -185,7 +187,7 @@ fi
 umask 077
 unset CDPATH   # 相对工作目录按调用位置解析，忽略交互 shell 的目录搜索路径
 
-VERSION=1.3.0           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
+VERSION=1.4.0           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
 # ── 可调参数 ────────────────────────────────────────────────────────────
 THEME=auto               # auto | tokyonight | dracula | catppuccin | onedark | nord
 GLYPHS=nerd              # nerd | ascii（终端字体没有 Nerd Font 时用 ascii）
@@ -213,9 +215,9 @@ PALETTE_V=5              # 色板缓存格式版本：theme.py 新增 / 改名�
                          # v5：新增 X_*（256 色复核后的备用色号）
 JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
-TOK_V=4                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
+TOK_V=5                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
-TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta "
+TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -236,6 +238,11 @@ fi
 root_ok "$SLT" && SLT_OK=1
 GIT_TTL=5                # git 缓存刷新间隔（秒）；.git/HEAD 或 index 变了立即刷新
 CCSWITCH_DB="$HOME/.cc-switch/cc-switch.db"
+COST_SOURCE=local
+DAILY_BUDGET=""
+MODEL_PRICES=""
+PRICE_RE='^[A-Za-z0-9_./:@+-]+(,[0-9]{1,6}(\.[0-9]{1,9})?){5}$'
+BUDGET_RE='^[0-9]{1,6}(\.[0-9]{1,2})?$'
 
 # ── 默认降级序列（逐项裁定去留的产物，见 docs/DECISIONS.md）────────────────
 # 宽度不够时从前往后逐步执行，放得下即停。每步一个动作：
@@ -269,6 +276,13 @@ if [ -f "$SL_CONF" ] && [ -r "$SL_CONF" ]; then
     k=${k#$'\xef\xbb\xbf'}; k=${k//[[:space:]]/}; v=${v%%#*}; rv=${v//$'\r'/}; v=${v//[[:space:]]/}
     case "$k" in
       ''|\#*) ;;
+      cost_source) case "$v" in local|ccswitch) COST_SOURCE=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
+      daily_budget_usd)
+        if [[ $v =~ $BUDGET_RE && $v == *[1-9]* ]]; then DAILY_BUDGET=$v; else CONF_BAD="$CONF_BAD $k"; fi ;;
+      model_price)
+        if [[ $v =~ $PRICE_RE ]] && [ "${#v}" -le 1104 ] && [ "${#MODEL_PRICES}" -lt 32000 ]; then
+          MODEL_PRICES="${MODEL_PRICES}${v};"
+        else CONF_BAD="$CONF_BAD $k"; fi ;;
       theme)  case "$v" in auto|tokyonight|dracula|catppuccin|onedark|nord) THEME=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
       glyphs) case "$v" in nerd|ascii) GLYPHS=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
       status_page) case "$v" in on|off) STATUS_PAGE=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
@@ -492,7 +506,7 @@ if [ "${1:-}" = --facts ]; then
     "palette_usable=$PAL_OK" "color_depth=$CDEPTH" \
     "theme_ttl=$THEME_TTL" "tok_stale=$TOK_STALE" "status_stale=$STATUS_STALE" "lock_stale=$LOCK_STALE" \
     "cache_max_age=$CACHE_MAX_AGE" \
-    "tok_v=$TOK_V" "tok_keys=${tok_keys# }" "relay_env=$relay" "ccswitch_db=$CCSWITCH_DB"
+    "tok_v=$TOK_V" "tok_keys=${tok_keys# }" "relay_env=$relay" "cost_source=$COST_SOURCE" "ccswitch_db=$CCSWITCH_DB"
   exit 0
 fi
 
@@ -534,6 +548,15 @@ git_data() {
       }')
   fi
   printf '%s\t%s\t%s' "${root:--}" "${branch:--}" "${status:--}"
+}
+
+# 跨来源或调价时不沿用上次的金额与预测。默认配置不需要计算摘要。
+cost_key() {
+  COST_KEY=$COST_SOURCE
+  if [ "$COST_SOURCE" = local ] && [ -n "$MODEL_PRICES$DAILY_BUDGET" ]; then
+    fnv64 "$MODEL_PRICES|$DAILY_BUDGET"
+    COST_KEY=local$PK
+  fi
 }
 
 # ── 后台刷新模式（--refresh <dir> <tp> <sid> <mode> <cost> <q5> <q7> <sp>）──────
@@ -633,7 +656,10 @@ if [ "${1:-}" = "--refresh" ]; then
   fi
 
   relayarg="-"
-  [ "$mode" = relay ] && relayarg=$CCSWITCH_DB
+  if [ "$mode" = relay ]; then
+    cost_key
+    if [ "$COST_SOURCE" = ccswitch ]; then relayarg=$CCSWITCH_DB; else relayarg=$COST_KEY; fi
+  fi
 
   if [ -n "$tp" ] && [ "$tp" != "-" ] && [ -n "$sid" ] && [ "$sid" != "-" ]; then
     # 输入都没变、且距上次不足 TOK_MIN_GAP 秒 → 跳过 python
@@ -650,7 +676,13 @@ if [ "${1:-}" = "--refresh" ]; then
       [ "$q5arg" != "-" ] && args+=("q5=${q5arg}")
       [ "$q7arg" != "-" ] && args+=("q7=${q7arg}")
       [ "$sparg" != "-" ] && args+=("sp=${sparg}")
-      [ "$relayarg" != "-" ] && args+=("relay=${relayarg}")
+      if [ "$mode" = relay ]; then
+        if [ "$COST_SOURCE" = ccswitch ]; then
+          args+=("relay=$CCSWITCH_DB")
+        else
+          args+=("local=$COST_KEY" "prices=$MODEL_PRICES" "budget=$DAILY_BUDGET")
+        fi
+      fi
       tok=$(CLAUDE_SL_TMP=$SLT python3 "${HERE}/statusline-tokens.py" "$tp" "$sid" "${args[@]}" 2>/dev/null)
       # 约束 10：输出为空不覆盖旧缓存。新鲜度时间戳：同步路径据此丢弃长期未更新的派生值
       # （约束 10 只防抖，不防永久陈旧）
@@ -989,8 +1021,12 @@ fi
 if [ "$mode" = sub ]; then
   [ -n "$r_cost" ] && p_rate=""
   r_cost=""; r_today=""; r_limit=""
-elif [ -z "$r_cost" ]; then
-  p_rate=""
+else
+  cost_key
+  if [ "$r_source" != "$COST_KEY" ]; then
+    r_cost=""; r_today=""; r_global=""; r_limit=""; dlv=""; dout=""
+  fi
+  [ -n "$r_cost" ] || p_rate=""
 fi
 # comp 要进 [ -gt ]：非数字、超过 9 位（19 位会让 [ ] 报「需要整数」写 stderr）按没有处理，
 # 其余按十进制规范化（007 → 7，约束 18）
@@ -1365,21 +1401,25 @@ fi
 if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   money "$r_cost"; c=$MONEY; [ -n "$c" ] && [ "${r_unpriced:-0}" -gt 0 ] 2>/dev/null && c="${c}+"
   [ -n "$c" ] && [ "$r_uncertain" = 1 ] && c="${c}?"
+  if [ "$r_partial" = unknown ] || [ "$r_partial" = both ]; then c=未定价; fi
   item cost usd ACC "$c"
   item rate usd SEC "${c:+$p_rate}"
-  # 网关花费限额优先于 CC Switch 日限额（见下）。按日的网关限额标 UTC，仅保留
-  # 限额那一项；按周 / 按月（或周期未知）时今日金额照常显示，否则看不到今天花了多少
-  if [ -n "$sp" ] && [ "$spper" = daily ]; then
+  # 网关与本地预算独立。手动回退时网关优先于供应商限额，日网关还会隐藏供应商今日金额。
+  if [ -n "$sp" ] && [ "$spper" = daily ] && [ "$COST_SOURCE" = ccswitch ]; then
     :
   elif [ -n "$r_today" ]; then
     if [ -n "$sp" ] && [ -n "$r_global" ]; then money "$r_global"; else money "$r_today"; fi
     t1=$MONEY; money "$r_limit"
-    if [ -n "$t1" ] && [ -z "$sp" ] && [ -n "$MONEY" ]; then
+    if [ -n "$t1" ] && [ -n "$MONEY" ] && { [ -z "$sp" ] || [[ $r_source == local* ]]; }; then
       pl "$dlv"; item day day "$R" "${t1}/${MONEY}"
       al "$dlv"; outtxt "$dout"; item dout day "$R" "$OT" "!"
       risky "$dlv" && NODROP[day]=1
     else
-      [ -n "$t1" ] && [ "$r_uncertain" = 1 ] && t1="${t1}?"
+      if [[ $r_source == local* ]]; then
+        [ -n "$t1" ] && { [ "$r_partial" = day ] || [ "$r_partial" = both ]; } && t1="$t1?"
+      else
+        [ -n "$t1" ] && [ "$r_uncertain" = 1 ] && t1="$t1?"
+      fi
       item today usd SEC "$t1"
     fi
   fi

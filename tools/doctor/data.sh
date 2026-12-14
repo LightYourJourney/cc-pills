@@ -167,6 +167,8 @@ except Exception:
 if [ "$relay" = 0 ]; then
   # 订阅模式下渲染侧从不打开 CC Switch 库（statusline-tokens.py 约束 7），诊断也不打开
   res SKIP 数据/CCSwitch库 "未使用中转站（${note}），不会打开数据库"
+elif [ "${F_cost_source:-ccswitch}" = local ]; then
+  res SKIP 数据/CCSwitch库 "使用本地 Transcript 计价（${note}），不会打开数据库"
 elif [ ! -e "$CCSWITCH_DB" ]; then
   res WARN 数据/CCSwitch库 "未找到 ${CCSWITCH_DB}（${note}）：中转站费用会回落为 \$x*（标价估算），日限额不显示" \
     "安装 CC Switch 并让它记录用量，或忽略（只是估算口径不同）"

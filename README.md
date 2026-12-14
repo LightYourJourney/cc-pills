@@ -28,8 +28,8 @@ measured against)
   and checked against WCAG contrast on every text/pill pair.
 - **Quota pacing, not just percentages.** Projects "will run out in…" from the window average
   and a recent-rate EWMA; colours the current state, only warns about the forecast.
-- **Relay (CC Switch) accounting.** Subscription shows the estimated equivalent value; a
-  relay shows ledger + not-yet-settled tail, with `+` when some messages are unpriced.
+- **Local relay estimates.** The default uses transcripts to calculate session and daily costs.
+  Override model prices or set a daily budget. Only `cost_source = ccswitch` enables the optional ledger.
 - **Never invents numbers.** A missing field hides its item. `warm=false` alone is not "cold".
   Used ≥ 100 % reads "用尽" (exhausted) rather than a negative remainder.
   Implausible values hide their item too: a reset countdown or API duration over a year, a token count
@@ -209,15 +209,9 @@ The `hit` percentage measures cache-read tokens as a share of total input tokens
 
 On the first refresh after upgrading to checkpoint format v13, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
 
-Token counts, costs, `$/h`, hit rates and quota pacing are **client-side estimates**, not
-billing records. Relay estimates cover about 30 days. Matching ledger entries once per session
-can produce different totals from CC Switch. A `?` flags uncertain estimates.
-See [accounting and forecast checks](docs/ACCOUNTING.md). The daily limit requires a unique current provider with an attributable ID.
-Without one, the daily amount covers all providers and the limit and forecast are hidden.
-The helper adds ledger entries and daily totals in decimal before rounding to cents for display.
-A `+` flags pending usage without a price, including model names over 1024 characters.
-If the ledger is unavailable,
-the session cost falls back to the Claude Code estimate marked with `*`, and the hourly rate is hidden.
+Token counts, costs, `$/h`, hit rates and quota pacing are **client-side estimates**. Subscription mode shows Claude Code's equivalent cost. Local relay costs can differ from a provider's bill. Daily estimates combine readable sessions in the active Claude configuration directory. Incomplete daily data disables local budget forecasts.
+
+A trailing `+` means some messages have no price, `?` flags incomplete data, and `*` identifies Claude Code's fallback estimate. Fully unpriced usage shows `未定价`. See [accounting rules](docs/ACCOUNTING.md) and [price and fallback configuration](docs/CONFIGURATION.md).
 
 ## License
 

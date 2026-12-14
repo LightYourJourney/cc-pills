@@ -1,4 +1,4 @@
-"""Reproducible warm renders and synthetic SQLite reconciliation. JSON on stdout."""
+"""Reproducible warm renders, local transcript pricing and SQLite reconciliation. JSON on stdout."""
 import argparse
 from decimal import Decimal
 import json
@@ -48,6 +48,31 @@ def render(columns, count):
                     and all(label in strip(line) for label in required) and width(line) <= columns - 4)
 
         return measure(lambda: sb.render(payload, columns, raw=True), check, count)
+
+
+def local_pricing(count):
+    """Two projects, one copied message, 5,000 unique requests. Never inspect the user's projects."""
+    with tempfile.TemporaryDirectory() as tmp:
+        now = int(time.time())
+        stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
+        for project, start, end in [('a', 0, 2500), ('b', 2499, 5000)]:
+            folder = Path(tmp) / 'projects' / project
+            folder.mkdir(parents=True)
+            with (folder / 'main.jsonl').open('w') as f:
+                for i in range(start, end):
+                    msg = dict(id=str(i), model='claude-sonnet-4-6', stop_reason='end_turn',
+                               usage=dict(input_tokens=1000, output_tokens=200,
+                                          cache_read_input_tokens=0, cache_creation_input_tokens=0))
+                    f.write(json.dumps(dict(timestamp=stamp, message=msg)) + '\n')
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=tmp, CLAUDE_SL_TMP=tmp)
+        args = [sys.executable, '-I', TOKENS.__file__, str(Path(tmp) / 'projects/a/main.jsonl'),
+                'main', 'local=local', 'budget=100']
+        def run():
+            out = subprocess.check_output(args, env=env, text=True, timeout=30)
+            return dict(line.split('=', 1) for line in out.splitlines())
+
+        return measure(run, lambda r: r.get('rcost') == '15.0000' and r.get('rtoday') == '30.0000'
+                       and r.get('rlimit') == '100.0000' and r.get('runpriced') == '0', count)
 
 
 def ledger(size, count):
@@ -140,6 +165,7 @@ def main():
                arch=platform.machine(), python=platform.python_version(), sqlite=sqlite3.sqlite_version,
                bash=command('bash', '--version'), jq=command('jq', '--version'))
     results = {f'render_{cols}': render(cols, args.samples) for cols in (80, 220)}
+    results['local_5000'] = local_pricing(args.samples)
     results['reconcile_5000'] = backlog(args.samples)
     for size in args.rows:
         results.update(ledger(size, args.samples))
