@@ -695,6 +695,11 @@ class SubagentState(unittest.TestCase):
         st = os.path.join(self.d, 'n.json')
         self.assertEqual(self.panel({'columns': 120, 'tasks': [{'id': 'n', 'description': ''}]}, st), [])
 
+    def test_status_tag_only_row_has_no_leading_space(self):
+        st = os.path.join(self.d, 'tag.json')
+        rows = self.panel({'columns': 120, 'tasks': [{'id': 'x', 'status': 'failed'}]}, st)
+        self.assertEqual([r['content'] for r in rows], ['[failed]'])
+
     def test_write_back_keeps_running_pending_and_empty_status_only(self):
         """写回只收运行中的行：running、pending、空串、缺 status（按 running）；已结束的不记
         速率基线。"""

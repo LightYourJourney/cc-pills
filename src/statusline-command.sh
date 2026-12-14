@@ -378,6 +378,17 @@ session_key() {
   fi
 }
 
+# git 缓存与 $PWD 不经过 jq。固定 C locale，避免 Linux 的 UTF-8 [[:cntrl:]] 在替换为空格前
+# 吞掉 U+2028 和 U+2029。先删 C0 和 DEL，再按字节循环删 UTF-8 C1（U+0080–U+009F）。
+# \xc2 \x01 \x9b 删掉中间的 C0 会拼出 CSI，\xc2 \xc2 \x80 \x9b 删一次也会拼出 CSI。
+clean_display() {
+  local LC_ALL=C _s=${!1}
+  _s=${_s//[[:cntrl:]]/}
+  while [[ $_s == *$'\xc2'[$'\x80'-$'\x9f']* ]]; do _s=${_s//$'\xc2'[$'\x80'-$'\x9f']/}; done
+  # 仅处理显示文本，保留原始路径与会话标识用于缓存查找。
+  _s=${_s//$'\xe2\x80\xa8'/ }
+  printf -v "$1" '%s' "${_s//$'\xe2\x80\xa9'/ }"
+}
 # 路径 → 缓存文件名用的键 → 全局 PK。可逆转义（_ → _u、空格 → _s、/ → _d、大写 X → _cX），不同路径
 # 不撞名——缓存根在不区分大小写的文件系统上（macOS 默认的 APFS）也不撞：只差大小写的两个目录此前
 # 落到同一个文件，互相显示对方的分支（11-25）；
@@ -408,7 +419,7 @@ fi
 # 色板按 profile 背景算，键必须一一对应：此前把非 [A-Za-z0-9_-] 一律换成 _，「深色」「浅色」、
 # 「Dark Mode」「Dark_Mode」落到同一个文件，谁先刷新就用谁的颜色。改用 pathkey 的可逆转义，
 # 只剔除控制字符（不能进文件名与 --facts 的行）
-pathkey "${PKEY//[[:cntrl:]]/}"; PKEY=$PK
+clean_display PKEY; pathkey "$PKEY"; PKEY=$PK
 THEME_CACHE="${SLT}/claude-sl-theme-${PKEY}.cache"
 # 色板缓存首行应有的样子；带格式版本 v$PALETTE_V，旧版脚本生成的缓存首行不符即重算
 THEME_WANT="THEME=${THEME}/${PILL_CHROMA}/${PILL_STYLE}/v${PALETTE_V}"
@@ -423,10 +434,18 @@ fi
 
 # 约束 12：mtime / size。macOS 直接调 /usr/bin/stat（BSD）；其余先 GNU 后 BSD
 if [ "${OSTYPE#darwin}" != "$OSTYPE" ] && [ -x /usr/bin/stat ]; then
-  mtime() { /usr/bin/stat -f %m "$1" 2>/dev/null; }
+  mtime() {
+    local m; m=$(/usr/bin/stat -f %m "$1" 2>/dev/null)
+    case $m in ''|*[!0-9]*) m="" ;; esac
+    printf '%s' "$m"
+  }
   transcript_sig() { /usr/bin/stat -Lf %d:%i:%z:%m -- "$1" 2>/dev/null; }
 else
-  mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
+  mtime() {
+    local m; m=$(stat -c %Y "$1" 2>/dev/null) || m=$(stat -f %m "$1" 2>/dev/null)
+    case $m in ''|*[!0-9]*) m="" ;; esac     # GNU 的 -f 是文件系统信息：多行文本按取不到处理
+    printf '%s' "$m"
+  }
   transcript_sig() { stat -Lc %d:%i:%s:%Y -- "$1" 2>/dev/null || stat -Lf %d:%i:%z:%m -- "$1" 2>/dev/null; }
 fi
 # 缓存读取前确认：是普通文件、可读、不是符号链接、且属于当前用户。跨用户预置的同名
@@ -446,17 +465,6 @@ put() {
   rm -f "$t" 2>/dev/null; return 1
 }
 
-# git 缓存与 $PWD 不经过 jq。固定 C locale，避免 Linux 的 UTF-8 [[:cntrl:]] 在替换为空格前
-# 吞掉 U+2028 和 U+2029。先删 C0 和 DEL，再按字节循环删 UTF-8 C1（U+0080–U+009F）。
-# \xc2 \x01 \x9b 删掉中间的 C0 会拼出 CSI，\xc2 \xc2 \x80 \x9b 删一次也会拼出 CSI。
-clean_display() {
-  local LC_ALL=C _s=${!1}
-  _s=${_s//[[:cntrl:]]/}
-  while [[ $_s == *$'\xc2'[$'\x80'-$'\x9f']* ]]; do _s=${_s//$'\xc2'[$'\x80'-$'\x9f']/}; done
-  # 仅处理显示文本，保留原始路径与会话标识用于缓存查找。
-  _s=${_s//$'\xe2\x80\xa8'/ }
-  printf -v "$1" '%s' "${_s//$'\xe2\x80\xa9'/ }"
-}
 # 设了非官方 ANTHROPIC_BASE_URL → 真（模式判定的后半句，见头部「费用口径」）
 relay_env() {
   local LC_ALL=C url=${ANTHROPIC_BASE_URL:-} authority restore=0 rc=0
@@ -665,7 +673,7 @@ if [ "${1:-}" = "--refresh" ]; then
   [ -n "$fw" ] && [ "$fw" != "$THEME_WANT" ] && ft=0
   # 先检查退避。助手退出后再确认实际写出的色板可以用于当前配置。
   if [ $((now - ft)) -ge "$THEME_TTL" ] && { [ "$tage" -ge "$THEME_TTL" ] || ! palette_current; }; then
-    if python3 "${HERE}/statusline-theme.py" "$THEME" "$THEME_CACHE" "$PILL_CHROMA" "$PILL_STYLE" "$PALETTE_V" >/dev/null 2>&1 &&
+    if python3 -I "${HERE}/statusline-theme.py" "$THEME" "$THEME_CACHE" "$PILL_CHROMA" "$PILL_STYLE" "$PALETTE_V" >/dev/null 2>&1 &&
        palette_current; then
       rm -f "$failf" 2>/dev/null
     else put "$failf" theme-fail "$now"$'\t'"$THEME_WANT"   # 失败退避：同配置 THEME_TTL 内不再每轮重跑
@@ -725,7 +733,7 @@ if [ "${1:-}" = "--refresh" ]; then
           args+=("local=$COST_KEY" "prices=$MODEL_PRICES" "budget=$DAILY_BUDGET" "dated=$DATED_PRICES" "zone=$BUDGET_ZONE")
         fi
       fi
-      tok=$(CLAUDE_SL_TMP=$SLT python3 "${HERE}/statusline-tokens.py" "$tp" "$sid" "${args[@]}" 2>/dev/null)
+      tok=$(CLAUDE_SL_TMP=$SLT python3 -I "${HERE}/statusline-tokens.py" "$tp" "$sid" "${args[@]}" 2>/dev/null)
       # 约束 10：输出为空不覆盖旧缓存。新鲜度时间戳：同步路径据此丢弃长期未更新的派生值
       # （约束 10 只防抖，不防永久陈旧）
       # 助手总是最后打印 tp=…：末行不是它就是半截输出（非 UTF-8 locale 下打印「用尽」抛异常那次，
@@ -1181,21 +1189,30 @@ JOIN=" "                 # 组内分隔：单个空格（「 · 」每处多占 
 # 孤立的 0xC2–0xDF（非法 UTF-8）在 UTF-8 locale 下被 ${#s} 算作 1 个字符、终端显示成 U+FFFD
 # 也占 1 列，按首字节扣半列会把这类名字算窄（模型只许偏宽、不许偏窄）。
 # 非 UTF-8 locale 下 ${#s} 本就是字节数，结果偏大（宁可多降级，不溢出截断）。
+UTF8=0; u=…; [ "${#u}" = 1 ] && UTF8=1               # 三字节字符在当前 locale 下算一个字符 = UTF-8
 dw() {
-  local s=$1 n m b t
+  local s=$1 n m b t w
   n=${#s}
   s=${s//[↑↓↺↻…⇡⇣·]/}; s=${s//$'\xee\x82\xa0'/}
   m=${#s}
   local LC_ALL=C
   b=${#s}
-  t=${s//[$'\xc2'-$'\xdf'][$'\x80'-$'\xbf']/}
-  DW=$(( n + (b - m - (b - ${#t}) / 2) / 2 ))
+  if [ "$UTF8" = 0 ]; then
+    t=${s//[$'\xc2'-$'\xdf'][$'\x80'-$'\xbf']/}
+    DW=$(( n + (b - m - (b - ${#t}) / 2) / 2 ))
+    return
+  fi
+  # 三字节 / 四字节字符各比单列多占 1 列（双字节仍 1 列）；分别数完整序列，不能合并后除以 2 取整
+  t=${s//[$'\xe0'-$'\xef'][$'\x80'-$'\xbf'][$'\x80'-$'\xbf']/}
+  w=$(( (b - ${#t}) / 3 ))
+  t=${s//[$'\xf0'-$'\xf7'][$'\x80'-$'\xbf'][$'\x80'-$'\xbf'][$'\x80'-$'\xbf']/}
+  w=$(( w + (b - ${#t}) / 4 ))
+  DW=$(( n + w ))
 }
 
 # 非 UTF-8 locale（LC_ALL=C 等）下 ${s:0:n} / ${s%?} 按字节算，截断会落在多字节字符中间，输出里
 # 出现非法 UTF-8（12-10 用户裁定）。下面两个函数只在这种 locale 下调用（UTF8=0）——UTF-8 locale 的
 # 截断本来就落在字符边界，输出逐字节不变；全用内建、按字节匹配（约束 17）。
-UTF8=0; u=…; [ "${#u}" = 1 ] && UTF8=1               # 三字节字符在当前 locale 下算一个字符 = UTF-8
 # utf8_tail <变量名>：去掉末尾不完整的 UTF-8 序列（首字节后面的后继字节不够数）
 utf8_tail() {
   local LC_ALL=C s=${!1}

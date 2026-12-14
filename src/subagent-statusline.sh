@@ -278,8 +278,12 @@ rendered=$(printf '%s\n' "$prev" "$input" | jq -sc "$JQ_FIELDS"'
      elif $name != "" and $headBudget >= 4 then (($name | cut($headBudget)) + $sepTail)
      else $tail end) as $line
 
-  | select(($line + $stTag) != "")            # 什么都没有可显示：不输出，这一行回到默认渲染
-  | { id: .id, content: ($line + $stTag) }
+  # 什么都没有可显示：不输出，这一行回到默认渲染；只有状态标签时去掉标签前的分隔空格
+  | (if $line != "" then $line + $stTag
+     elif $stTag != "" then ($stTag | ltrimstr(" "))
+     else "" end) as $body
+  | select($body != "")
+  | { id: .id, content: $body }
   ) catch empty)
 ' 2>/dev/null) || exit 0
 [ -n "$rendered" ] || exit 0

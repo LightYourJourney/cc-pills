@@ -1165,6 +1165,17 @@ class Robustness(unittest.TestCase):
         self.assertEqual(outs[0], outs[1], '同长度的西里尔目录名被按更宽处理')
         self.assertEqual(outs[1][0], outs[1][1], '刚好放得下时不应降级')
 
+    def test_four_byte_emoji_are_two_columns_each(self):
+        """4 字节 UTF-8（emoji）每个占 2 列；多个字符不能因 /2 取整算宽，否则刚好放得下也会降级。"""
+        with Sandbox() as sb:
+            d = os.path.join(sb.repo, 'a😀😀')
+            os.makedirs(d)
+            sb.refresh(d)
+            st = sb.stdin(cwd=d, q5=60)
+            full = width(sb.render(st, 400))
+            self.assertEqual(width(sb.render(st, full + SAFE)), full,
+                             'emoji 目录名让刚好放得下的行降级了')
+
     def test_cjk_branch_truncated_by_display_width(self):
         with Sandbox() as sb:
             subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/功能/超长中文分支名称测试显示宽度截断'],
@@ -1771,6 +1782,15 @@ class Facts(unittest.TestCase):
             self.assertIn('step(drop nothing)', f_['conf_bad'])
             self.assertIn('step(explode)', f_['conf_bad'])
             self.assertNotIn('api', f_['conf_bad'])
+
+    def test_theme_key_strips_c1_controls_in_c_locale(self):
+        """LC_ALL=C 下 [[:cntrl:]] 不认 UTF-8 C1 控制字符：色板键的剔除不能依赖 locale。"""
+        with Sandbox() as sb:
+            f_, r = facts(sb, env={'LC_ALL': 'C', 'LANG': 'C', 'TERM_PROGRAM': 'iTerm.app',
+                                   'ITERM_PROFILE': 'a\u009bb'})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn('\u009b', f_['theme_cache'])
+            self.assertIn('ab', f_['theme_cache'])
 
     def test_accepts_every_theme_and_style_the_palette_helper_knows(self):
         """配置白名单落后于 statusline-theme.py 时，合法的 theme / pill_style 会被静默忽略。"""

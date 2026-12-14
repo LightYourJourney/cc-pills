@@ -636,6 +636,29 @@ class Lifecycle(CacheBase):
             self.assertTrue(os.path.exists(os.path.join(p, n)), f'{n} 不该被清理')
         self.assertTrue(os.path.exists(corrupt), '读不出的会话状态被误删（无法确认 transcript 已消失）')
 
+    def test_non_numeric_stat_output_does_not_disable_pruning(self):
+        """GNU stat 的 -f 是文件系统信息：-c 失败回落到 -f 拿到多行文本时，mtime 必须按取不到处理，
+        不能让算术报错使每日清理永久跳过。"""
+        p = self.private()
+        os.makedirs(p, mode=0o700)
+        victim = os.path.join(p, 'claude-sl-tok-old.cache')
+        with open(victim, 'w') as f:
+            f.write('x\n')
+        self.old(victim)
+        b = os.path.join(self.d, 'fakebin')
+        os.makedirs(b)
+        real = shutil.which('stat')
+        shim = os.path.join(b, 'stat')
+        with open(shim, 'w') as f:
+            f.write('#!/bin/sh\ncase "$1 $2" in\n'
+                    '  "-c %Y") exit 1 ;;\n'
+                    '  "-f %m") printf \'  File: "%s"\\n    ID: 0 Namelen: 255 Type: tmpfs\\n\' "$3"; exit 0 ;;\n'
+                    'esac\nexec "' + real + '" "$@"\n')
+        os.chmod(shim, 0o755)
+        r = self.refresh(dict(self.env, OSTYPE='linux', PATH=b + os.pathsep + self.env['PATH']))
+        self.assertEqual(r.stderr, b'', r.stderr)
+        self.assertFalse(os.path.exists(victim), 'mtime 拿到多行文本时每日清理没有运行')
+
     def test_prune_covers_every_temp_file_name(self):
         """被杀进程遗留的临时文件靠 .claude-sl-* 谓词回收：每个生产者的临时名都得落在里面。"""
         src = os.path.dirname(SCRIPT)
@@ -669,6 +692,22 @@ class Lifecycle(CacheBase):
         self.refresh(self.env)
         self.assertFalse(os.path.exists(between), '30.5 天前的缓存没有被清理（阈值不是精确 30 天）')
         self.assertTrue(os.path.exists(fresh), '29 天前的缓存被误删')
+
+    def test_helpers_ignore_pythonpath(self):
+        """后台助手一律 python3 -I：PYTHONPATH 里的 sitecustomize.py 不能在刷新里执行。"""
+        evil = os.path.join(self.d, 'evil')
+        os.makedirs(evil)
+        marker = os.path.join(self.d, 'sitecustomize-ran')
+        with open(os.path.join(evil, 'sitecustomize.py'), 'w') as f:
+            f.write(f'open({marker!r}, "a").write("x")\n')
+        tp = os.path.join(self.d, 'live.jsonl')
+        with open(tp, 'w') as f:
+            f.write('{}\n')
+        env = dict(self.env, PYTHONPATH=evil)
+        r = subprocess.run(['bash', SCRIPT, '--refresh', self.d, tp, 'pyt', 'sub'],
+                           capture_output=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(marker), 'PYTHONPATH 里的 sitecustomize 在后台助手里执行了')
 
     def test_prune_skips_symlinks_and_subdirectories(self):
         p = self.private()
@@ -1560,7 +1599,7 @@ class RefreshState(unittest.TestCase):
                 with open(files[name], 'w') as f:
                     f.write(text)
             env, marker = self.fake_python(
-                f'case "$1" in *statusline-tokens.py) printf \'{body}\' ;; *) exit 1 ;; esac')
+                f'case "$*" in *statusline-tokens.py*) printf \'{body}\' ;; *) exit 1 ;; esac')
             subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'half', 'sub', '1.5'],
                            env=env, capture_output=True, timeout=60)
             self.assertGreaterEqual(self.calls(marker), 1, '假 token 助手没被调用，用例没测到目标')
