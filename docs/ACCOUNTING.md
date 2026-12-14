@@ -12,7 +12,9 @@ Session cost covers the full readable transcript and subtasks. For each unique m
 
 Built-in rates follow [Anthropic standard API pricing](https://platform.claude.com/docs/en/about-claude/pricing), checked on 2026-12-14 and stored offline. Haiku 5.5 uses its higher rate for the entire request above 100,000 input tokens including cache reads and writes. Custom rates take priority. Matching ignores case, a trailing `[1m]` and standard date suffixes. Proxy aliases require explicit rates. Estimates exclude tools, batch discounts, fast mode, regional and proxy multipliers.
 
-The daily total covers the current session and readable transcripts modified since local midnight under the active Claude configuration's `projects` folder, including subtasks. Message timestamps determine the date. Copied message IDs count once. Deleted files, unflushed events, imports with old modification times and other configuration roots are outside this scope. The private `.claude-sl-local-day.json` cache stores daily counters and cursors without conversation text. The daily total stays hidden while a scan catches up.
+The daily total covers the current session and readable transcripts modified since local midnight under the active Claude configuration's `projects` folder, including subtasks. Message timestamps determine the date. Copied message IDs count once. Deleted files, unflushed events, imports with old modification times and other configuration roots are outside this scope. A message without an ID makes the daily total incomplete only if its timestamp falls today or is unknown. The daily total stays hidden while a scan catches up.
+
+When a final update omits a counter, the previous reading survives. An explicit zero replaces it. A zero-usage start can supply the model and timestamp for later updates. For copies of one message across forks, completed updates take priority, then higher output counts, then more complete billing details. Conflicting readings at the same stage and output count make the daily total incomplete and suspend budget warnings.
 
 Local budgets and UTC gateway caps are independent. Incomplete daily data disables local budget forecasts. Partial amounts carry `+` or `?`. Fully unpriced sessions show `未定价`. While the background scan catches up, `$x*` can show Claude Code's estimate. The helper never switches sources automatically.
 
@@ -73,8 +75,10 @@ Misses use observations in exhausted windows. Empty denominators return `null`.
 
 ## Checkpoints
 
-The v13 checkpoint keeps message IDs and usage across the main and child logs,
+The v14 checkpoint keeps message IDs and usage across the main and child logs,
 including IDs outside the 4,096-entry hot queue. Disk and memory use grow with
 distinct messages. A rotating 256 KiB checksum complements the cursor fingerprint.
 An earlier in-place edit in a large log may take several refreshes to detect.
+Each other transcript has a private `.claude-sl-day-<SHA256>.json` checkpoint keyed by its path. It stores daily counters, message metadata and the cursor without conversation text. All logs share a one-second scan budget checked between chunks. A chunk can take longer. Each completed chunk saves progress atomically so the next refresh can resume.
+
 Run `bash run_tests.sh accounting tokens` to exercise reconciliation and replay.

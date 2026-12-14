@@ -2,7 +2,7 @@
 
 [English](#english) · [返回中文说明](../README.zh.md)
 
-主栏直接使用 Claude Code 提供的 JSON。中转站默认本地计算，只有显式设置 `cost_source = ccswitch` 才读取 CC Switch。1.4.0 使用 v5 token 缓存，保留 v13 断点格式。
+主栏直接使用 Claude Code 提供的 JSON。中转站默认本地计算，只有显式设置 `cost_source = ccswitch` 才读取 CC Switch。1.4.1 使用 v6 token 缓存和 v14 断点，升级后自动从日志重建。
 
 | 输入 | 覆盖版本 | 验证方式 |
 |---|---|---|

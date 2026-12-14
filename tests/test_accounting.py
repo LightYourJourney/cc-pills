@@ -7,6 +7,7 @@ import os
 import random
 import sqlite3
 import sys
+import tempfile
 import time
 from unittest import mock
 
@@ -266,6 +267,183 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(result.returncode, 0, result.stderr)
         return dict(line.split('=', 1) for line in result.stdout.splitlines())
 
+    def test_final_block_preserves_missing_fields_but_accepts_explicit_zero(self):
+        first = json.loads(self.row('m', count=2000000))
+        first['message']['stop_reason'] = None
+        first['message']['usage']['output_tokens'] = 100
+        for usage, expected in [({}, '8.0020'), ({'output_tokens': 150}, '8.0030'),
+                                (dict.fromkeys(first['message']['usage'], 0), '0.0000')]:
+            with self.subTest(usage=usage):
+                self.write('cfg/projects/a/main.jsonl', [json.dumps(first)])
+                self.assertEqual(self.local()['rcost'], '8.0020')
+                final = dict(message=dict(id='m', stop_reason='end_turn', usage=usage))
+                with open(self.tp, 'a') as f:
+                    f.write(json.dumps(final) + '\n')
+                result = self.local('budget=7')
+                self.assertEqual(result['rcost'], expected)
+                self.assertEqual(result['rtoday'], expected)
+                self.assertEqual(result.get('dout'), '用尽' if expected != '0.0000' else None)
+                self.assertNotIn('rpartial', result)
+
+    def test_zero_usage_start_preserves_metadata_across_refreshes(self):
+        first = json.loads(self.row('m', count=0))
+        first['message']['stop_reason'] = None
+        self.write('cfg/projects/a/main.jsonl', [json.dumps(first)])
+        self.assertEqual(self.local()['rcost'], '0.0000')
+        self.assertFalse(self.state('test')['unl'])
+        final = dict(message=dict(id='m', stop_reason='end_turn', usage={'input_tokens': 1000000}))
+        with open(self.tp, 'a') as f:
+            f.write(json.dumps(final) + '\n')
+        result = self.local()
+        self.assertEqual(result['rcost'], '4.0000')
+        self.assertEqual(result['rtoday'], '4.0000')
+        self.assertNotIn('rpartial', result)
+
+    def test_daily_cost_independent_of_active_fork(self):
+        event = json.loads(self.row('shared', count=0))
+        usage = event['message']['usage']
+        usage['cache_creation_input_tokens'] = 1000000
+        self.write('cfg/projects/a/main.jsonl', [json.dumps(event)])
+        usage['cache_creation'] = {'ephemeral_1h_input_tokens': 1000000}
+        other = self.write('cfg/projects/b/other.jsonl', [json.dumps(event)])
+        for tp, sid in ((self.tp, 'a'), (other, 'b'), (self.tp, 'a')):
+            result = self.run_tok(tp, sid, 'local=local', 'budget=7').stdout
+            self.assertIn('rtoday=8.0000', result)
+            self.assertIn('dout=用尽', result)
+
+    def test_conflicting_fork_readings_are_stable_but_do_not_predict(self):
+        other = self.write('cfg/projects/b/other.jsonl', [self.row('m', count=2000000)])
+        amounts = []
+        for tp, sid in ((self.tp, 'a'), (other, 'b')):
+            output = self.run_tok(tp, sid, 'local=local', 'budget=3').stdout
+            values = dict(item.split('=', 1) for item in output.splitlines())
+            self.assertEqual(values['rpartial'], 'day')
+            self.assertNotIn('rlimit', values)
+            self.assertNotIn('dout', values)
+            amounts.append(values['rtoday'])
+        self.assertEqual(amounts[0], amounts[1])
+
+    def test_anonymous_usage_only_affects_its_own_day(self):
+        for external in (True, False):
+            with self.subTest(external=external):
+                name = 'cfg/projects/b/other.jsonl' if external else 'cfg/projects/a/main.jsonl'
+                today = [] if external else [self.row('m')]
+                for stamp, partial in [(self.start - 1, False), (self.start, True), (self.start - 1, False)]:
+                    path = self.write(name, today + [self.row(None, stamp=stamp)])
+                    result = self.local('budget=3')
+                    self.assertEqual(result['rtoday'], '4.0000')
+                    self.assertEqual(result.get('rpartial'), 'day' if partial else None)
+                    self.assertEqual(result.get('dout'), None if partial else '用尽')
+                if external:
+                    os.unlink(path)
+
+    def test_other_session_rewrite_and_append_matches_cold_scan(self):
+        name = 'cfg/projects/b/other.jsonl'
+        self.write(name, [self.row('a'), self.row('b')])
+        self.assertEqual(self.local()['rtoday'], '12.0000')
+        self.write(name, [self.row('a', count=3000000), self.row('b'), self.row('c')])
+        warm = self.local('budget=20')
+        self.assertEqual(warm['rtoday'], '24.0000')
+        self.assertEqual(warm['dout'], '用尽')
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(self.env, CLAUDE_SL_TMP=tmp):
+            self.assertEqual(self.local('budget=20'), warm)
+
+    def run_in_process(self):
+        argv = [fixtures.PATH, self.tp, 'test', 'local=local', 'budget=15']
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(self.t, 'emit') as emit:
+            self.t.main()
+        return dict(item.split('=', 1) for item in emit.call_args.args[0])
+
+    def test_budget_spent_inside_current_log_cannot_restart_in_daily_scan(self):
+        other = self.write('cfg/projects/b/other.jsonl', [self.row('b')])
+        clock = [0]
+        scan = self.t.scan_chunk
+
+        def spend_budget(path, *args):
+            clock[0] += self.t.TIME_BUDGET
+            self.assertEqual(path, self.tp)
+            return scan(path, *args)
+
+        with mock.patch.object(self.t.time, 'monotonic', side_effect=lambda: clock[0]), \
+                mock.patch.object(self.t, 'scan_chunk', side_effect=spend_budget):
+            first = self.run_in_process()
+        self.assertEqual(first['rcost'], '4.0000')
+        self.assertNotIn('rtoday', first)
+        self.assertFalse(os.path.exists(self.t.daily_checkpoint(other)))
+        self.assertEqual(self.run_in_process()['rtoday'], '8.0000')
+
+    def test_interrupted_daily_scan_resumes_last_completed_chunk(self):
+        lines = [self.row('msg' + str(i)) for i in range(6)]
+        other = self.write('cfg/projects/b/other.jsonl', lines)
+        size = len((lines[0] + '\n').encode())
+        self.t.MAX_CHUNK = size * 2
+        scan = self.t.scan_chunk
+        offsets = []
+
+        def interrupted(path, fs, *args):
+            if path == other:
+                offsets.append(fs['off'])
+                if len(offsets) == 3:
+                    raise KeyboardInterrupt
+            return scan(path, fs, *args)
+
+        with mock.patch.object(self.t, 'scan_chunk', side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_in_process()
+            checkpoint = self.t.daily_checkpoint(other)
+            self.assertEqual(self.t.read_checkpoint(checkpoint)['files'][other]['off'], 4*size)
+            self.assertEqual(self.run_in_process()['rtoday'], '28.0000')
+            self.assertEqual(offsets, [0, 2*size, 4*size, 4*size])
+        with mock.patch.object(self.t, 'save', wraps=self.t.save) as saves:
+            self.assertEqual(self.run_in_process()['rtoday'], '28.0000')
+            self.assertNotIn(checkpoint, [call.args[0] for call in saves.call_args_list])
+
+    def test_daily_checkpoint_rejects_stale_version_and_corrupt_mask(self):
+        other = self.write('cfg/projects/b/other.jsonl', [self.row('b')])
+        self.assertEqual(self.local()['rtoday'], '8.0000')
+        path = self.t.daily_checkpoint(other)
+        for key, value in [('v', self.t.STATE_V-1), ('missing', {'b': self.t.ALL_BITS+1}),
+                           ('unl', {'b': ['claude-opus-5-5', 1, 0, 0, 0, 0, self.now, 0],
+                                    'orphan': ['claude-opus-5-5', 1, 0, 0, 0, 0, self.now, 0]})]:
+            old = self.t.read_checkpoint(path)
+            old[key] = value
+            old['unl']['b'][self.t.U_IN] = 9000000
+            self.t.save(path, old)
+            self.assertEqual(self.local()['rtoday'], '8.0000')
+            self.assertEqual(self.t.read_checkpoint(path)['v'], self.t.STATE_V)
+
+    def test_daily_rotation_eventually_detects_rewrite_outside_tail(self):
+        self.t.VERIFY_BLOCK = 512
+        name = 'cfg/projects/b/other.jsonl'
+        lines = [self.row(str(i)) for i in range(8)]
+        path = self.write(name, lines)
+        self.assertEqual(self.run_in_process()['rtoday'], '36.0000')
+        lines[0] = self.row('0', count=3000000)
+        self.write(name, lines + [self.row('8')])
+        for _ in range(os.path.getsize(path) // 512 + 2):
+            if self.run_in_process()['rtoday'] == '48.0000':
+                break
+        else:
+            self.fail('旧区块从未被复核，早期改写未计入')
+        self.assertEqual(self.run_in_process()['rtoday'], '48.0000')
+
+    def test_final_output_retains_model_timestamp_and_hour_detail(self):
+        first = json.loads(self.row('m', count=0))
+        msg = first['message']
+        msg['stop_reason'] = None
+        msg['usage'].update(cache_creation_input_tokens=1000000,
+                            cache_creation={'ephemeral_1h_input_tokens': 1000000})
+        self.write('cfg/projects/a/main.jsonl', [json.dumps(first)])
+        self.assertEqual(self.local()['rcost'], '8.0000')
+        end = dict(message=dict(id='m', stop_reason='end_turn', usage={'output_tokens': 50}))
+        with open(self.tp, 'a') as f:
+            f.write(json.dumps(end) + '\n')
+        result = self.local()
+        self.assertEqual(result['rcost'], '8.0010')
+        self.assertEqual(result['rtoday'], result['rcost'])
+        self.assertNotIn('rpartial', result)
+
     def test_local_never_uses_ccswitch_and_has_no_30_day_cutoff(self):
         db = fixtures.Relay.make_db(self, self.now)
         self.write('cfg/projects/a/main.jsonl', [self.row('m'), self.row('old', stamp=self.now - 40*86400)])
@@ -322,11 +500,8 @@ class LocalAccounting(fixtures.Base):
         self.write('cfg/projects/other/log.jsonl', [self.row('b')])
         self.local()
         self.write('cfg/projects/other/extra.jsonl', [self.row('c')])
-        argv = [fixtures.PATH, self.tp, 'test', 'local=local', 'budget=15']
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, 'argv', argv), \
-                mock.patch.object(self.t, 'TIME_BUDGET', 0), mock.patch.object(self.t, 'emit') as emit:
-            self.t.main()
-        output = dict(x.split('=', 1) for x in emit.call_args.args[0])
+        with mock.patch.object(self.t, 'TIME_BUDGET', 0):
+            output = self.run_in_process()
         self.assertEqual(output['rcost'], '4.0000')
         self.assertNotIn('rtoday', output)
         self.assertNotIn('rlimit', output)

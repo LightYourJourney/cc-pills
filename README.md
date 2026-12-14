@@ -207,7 +207,7 @@ Use `--publish` to create and push the annotated version tag after all nine requ
 
 The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If the denominator is zero or a contributing message lacks a required input count, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available. An explicitly reported zero counts as a valid reading.
 
-On the first refresh after upgrading to checkpoint format v13, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
+On the first refresh after upgrading to checkpoint format v14, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
 
 Token counts, costs, `$/h`, hit rates and quota pacing are **client-side estimates**. Subscription mode shows Claude Code's equivalent cost. Local relay costs can differ from a provider's bill. Daily estimates combine readable sessions in the active Claude configuration directory. Incomplete daily data disables local budget forecasts.
 
