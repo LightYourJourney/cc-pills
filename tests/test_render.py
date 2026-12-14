@@ -1769,7 +1769,7 @@ class Facts(unittest.TestCase):
                 f.write(conf)
             f_, r = facts(sb)
             self.assertEqual(r.stderr, '')
-            self.assertEqual(f_['cc-pills-facts'], '4')
+            self.assertEqual(f_['cc-pills-facts'], '5')
             self.assertEqual((f_['bash_min'], f_['py_min']), ('4.2', '3.9'))
             self.assertRegex(f_['version'], r'^\d+\.\d+\.\d+$')
             self.assertTrue(f_['tok_v'].isdigit())

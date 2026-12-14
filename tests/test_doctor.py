@@ -801,6 +801,22 @@ class Doctor(unittest.TestCase):
         r = self.sb.run(env={'CLAUDE_SUBAGENT_SL_STATE': os.path.join(self.sb.d, 'own.json')})
         self.assertEqual(self.sb.status(r, '缓存/面板锁'), 'SKIP')
 
+    def test_scoped_explicit_cache_root_status(self):
+        """自定义 CLAUDE_CONFIG_DIR + 显式 CLAUDE_SL_TMP：profile 子目录由刷新创建；父根缺失才是
+        显式路径错误，且要报出实际缺失的根而不是让 --facts 加载失败。"""
+        profile = os.path.join(self.sb.d, 'profile')
+        os.makedirs(profile)
+        slt_root = os.path.join(self.sb.d, 'slt')
+        os.makedirs(slt_root, mode=0o700)
+        r = self.sb.run(env={'CLAUDE_CONFIG_DIR': profile, 'CLAUDE_SL_TMP': slt_root})
+        self.assertEqual(self.sb.status(r, '缓存/根'), 'SKIP', r.stdout)
+        self.assertIn('首次后台刷新会以 0700 创建', self.sb.detail(r, '缓存/根'))
+        missing = os.path.join(self.sb.d, 'missing-slt')
+        r = self.sb.run(env={'CLAUDE_CONFIG_DIR': profile, 'CLAUDE_SL_TMP': missing})
+        self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL', r.stdout)
+        self.assertIn(missing, self.sb.detail(r, '缓存/根'))
+        self.assertIn('CLAUDE_SL_TMP', self.sb.detail(r, '缓存/根'))
+
     def test_explicit_tmp_missing_fails(self):
         """显式 CLAUDE_SL_TMP 不存在时渲染不会创建，不能报「首次刷新会创建」。"""
         self.sb.install()
@@ -1630,6 +1646,20 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'SKIP')
         self.assertIn('正常', self.sb.detail(r, '数据/CCSwitch库'))
 
+    def test_modified_installed_tokens_helper_is_not_executed(self):
+        """默认只运行仓库里的 tokens 助手；与自述同一信任边界，有差异的已安装副本仅在 --runtime 执行。"""
+        env = self.sb.healthy(relay=True)
+        self.sb.make_ccswitch([('p1', 'claude', 1, 50, None)])
+        marker = os.path.join(self.sb.d, 'tokens-ran')
+        with open(os.path.join(self.sb.dest, 'statusline-tokens.py'), 'w') as f:
+            f.write('#!/usr/bin/env python3\nimport sys\n'
+                    f'open({marker!r}, "a").write("x")\nprint("1\\t1\\tok")\nsys.exit(0)\n')
+        r = self.sb.run(env=env)
+        self.assertFalse(os.path.exists(marker), '默认 doctor 执行了有差异的已安装 tokens 助手')
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'PASS', r.stdout)
+        r = self.sb.run('--runtime', env=env)
+        self.assertTrue(os.path.exists(marker), '--runtime 应允许执行差异副本')
+
     def test_db_with_invalid_limit_warns(self):
         """限额为 0 / 非数字时渲染侧按「未设置」处理，诊断不能说「口径可确定」。"""
         env = self.sb.healthy(relay=True)
@@ -2310,6 +2340,16 @@ class Doctor(unittest.TestCase):
         # 反例：冒号后没有空白（URL / api_key:hint）不动
         plain = 'see https://host/path for api_key:hint'
         self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_yaml_quoted_with_escapes_or_unclosed(self):
+        """YAML 引号值：双引号里的 \" 不截断抹除；未闭合引号抹到行尾，不留半截凭据。"""
+        for text, kept, gone in (
+            ('password: "pa\\"ss"', 'password: ***', 'pa\\"ss'),
+            ('password: "secret', 'password: ***', 'secret'),
+            ("password: 'secret", 'password: ***', 'secret'),
+        ):
+            with self.subTest(text=text):
+                self.assert_scrub(text, present=(kept,), absent=(gone,))
 
     def test_scrub_python_dict(self):
         """Python 字典字面量 {'api_key': 'abc123'}：只抹值，键名与引号结构保留。"""

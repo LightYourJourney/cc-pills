@@ -11,6 +11,7 @@
 # 所有会话都会看到伪造的「claude major」，被中断还会残留（2026-10-28 终审）。
 set -u
 unset CDPATH
+unset CLAUDE_CONFIG_DIR                # 预览用隔离缓存根；外层自定义配置目录会让渲染改走 profile 子目录
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=${CC_PILLS_SRC:-$HERE/../src}
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf"

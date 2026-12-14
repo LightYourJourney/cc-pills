@@ -184,10 +184,13 @@ elif wal_ro_blocked "$CCSWITCH_DB"; then
   res WARN 数据/CCSwitch库 "${CCSWITCH_DB} 是 WAL 模式、旁边没有 -wal 文件（通常是 CC Switch 没在运行），而 ${py} 链接的 SQLite 以只读方式打不开这样的库（macOS 自带的 python3 链接苹果的 SQLite，有这个限制）：中转站费用会回落为 \$x*（标价估算），日限额不显示" \
     "打开 CC Switch（它运行时旁文件就在）；或让 python3 指向非系统自带的 python（如 brew install python，并让它排在 PATH 前面）"
 else
-  # 限额口径由 statusline-tokens.py 自己答（与渲染用的是同一段代码），取与事实来源同目录的那一份
-  tokpy=${FACTS_SRC%/*}/statusline-tokens.py
-  { [ -f "$tokpy" ] && [ -r "$tokpy" ]; } || tokpy=$REPO/src/statusline-tokens.py
-  probe=$(python3 "$tokpy" --provider-state "$CCSWITCH_DB" 2>/dev/null)
+  # 限额口径由 statusline-tokens.py 自己答（与渲染用的是同一段代码）。与自述同一条信任边界：
+  # 默认只执行仓库源码；差异副本仅在 --runtime 时运行，绝不默认执行已安装的那份。
+  tokpy=$REPO/src/statusline-tokens.py
+  cand=${FACTS_SRC%/*}/statusline-tokens.py
+  if [ "$RUNTIME" = 1 ] && [ -f "$cand" ] && [ -r "$cand" ]; then tokpy=$cand; fi
+  [ -f "$tokpy" ] && [ -r "$tokpy" ] || tokpy=$cand
+  probe=$(python3 -I "$tokpy" --provider-state "$CCSWITCH_DB" 2>/dev/null)
   case "$probe" in
     '') res WARN 数据/CCSwitch库 "无法只读打开 ${CCSWITCH_DB}：中转站费用会回落为 \$x*（标价估算）" \
           "确认没有被其他进程独占，且文件确实是 SQLite 库；本工具不会写它" ;;

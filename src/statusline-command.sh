@@ -337,11 +337,8 @@ scoped=0
 if [ "$scope" != "$HOME/.claude" ]; then
   fnv64 "$scope"
   scoped=1
-  if [ -n "${CLAUDE_SL_TMP:-}" ]; then
-    if [ "$SLT_OK" = 1 ]; then SLT="$SLT/profile-$PK"; else SLT=""; fi
-  else
-    SLT="$SLT-profile-$PK"
-  fi
+  # 显式根不可用时仍拼出预期路径：--facts 要如实报出它，刷新只会在父根安全时创建子目录
+  SLT="$SLT/profile-$PK"
   SLT_OK=0
   root_ok "$SLT" && SLT_OK=1
 fi
@@ -544,11 +541,11 @@ if [ "${1:-}" = --facts ]; then
   slt_explicit=0; [ -n "${CLAUDE_SL_TMP:-}" ] && slt_explicit=1
   relay=0; relay_env && relay=1
   tok_keys=""; for m in $TOK_MAP; do tok_keys="$tok_keys ${m%%:*}"; done
-  printf '%s\n' "cc-pills-facts=4" "version=$VERSION" \
+  printf '%s\n' "cc-pills-facts=5" "version=$VERSION" \
     "bash_min=$((BASH_MIN / 100)).$((BASH_MIN % 100))" "py_min=$PY_MIN" "jq_min=$JQ_MIN" \
     "conf=$SL_CONF" "conf_readable=$CONF_READ" "conf_unknown=${CONF_UNKNOWN# }" "conf_bad=${CONF_BAD# }" \
     "theme=$THEME" "pill_style=$PILL_STYLE" "pill_chroma=$PILL_CHROMA" "status_page=$STATUS_PAGE" \
-    "slt=$SLT" "slt_explicit=$slt_explicit" "slt_ok=$SLT_OK" \
+    "slt=$SLT" "slt_explicit=$slt_explicit" "slt_ok=$SLT_OK" "scoped=$scoped" \
     "theme_cache=$THEME_CACHE" "theme_want=$THEME_WANT" \
     "palette_usable=$PAL_OK" "color_depth=$CDEPTH" \
     "theme_ttl=$THEME_TTL" "tok_stale=$TOK_STALE" "status_stale=$STATUS_STALE" "lock_stale=$LOCK_STALE" \
@@ -613,7 +610,8 @@ if [ "${1:-}" = "--refresh" ]; then
   session_key "$sid"
   # 私有缓存目录：默认位置不存在则创建（0700）；已存在但不是我们的就整轮放弃写缓存。
   # 显式 CLAUDE_SL_TMP 也要求目录存在且属于本人（预览 / 测试会自己建好）。
-  if [ -n "$SLT" ] && [ "$SLT_OK" != 1 ] && { [ "$scoped" = 1 ] || [ -z "${CLAUDE_SL_TMP:-}" ]; }; then
+  if [ -n "$SLT" ] && [ "$SLT_OK" != 1 ] && { [ "$scoped" = 1 ] || [ -z "${CLAUDE_SL_TMP:-}" ]; } \
+     && { [ "$scoped" = 0 ] || [ -z "${CLAUDE_SL_TMP:-}" ] || root_ok "${SLT%/*}"; }; then
     mkdir -m 700 "$SLT" 2>/dev/null
     root_ok "$SLT" && SLT_OK=1
   fi

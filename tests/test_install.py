@@ -154,6 +154,20 @@ class Install(unittest.TestCase):
         self.assertEqual([c for c in calls if len(c) > 1 and c[:2] == ('plugin', 'install')], [])
         self.assertEqual([c for c in calls if len(c) > 1 and c[:2] == ('plugin', 'update')], [])
 
+    def test_manage_settings_fifo_does_not_block(self):
+        """settings.json 是 FIFO 时 manage 不能阻塞在读取上（O_NONBLOCK + 普通文件检查）。"""
+        os.mkfifo(os.path.join(self.dest, 'settings.json'))
+        script = (
+            'import importlib.util, pathlib\n'
+            f'spec = importlib.util.spec_from_file_location("m", {os.path.join(REPO, "tools", "manage.py")!r})\n'
+            'm = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n'
+            f'm.DEST = pathlib.Path({self.dest!r})\n'
+            'm.cli = lambda *a: "2.1.346 (Claude Code)"\n'
+            'try:\n    m.plugin("install")\nexcept ValueError as e:\n    print(e)\n'
+        )
+        r = subprocess.run(['python3', '-I', '-c', script], capture_output=True, text=True, timeout=10)
+        self.assertIn('settings.json 不是普通文件', r.stdout)
+
     def test_installer_lists_and_verified_cli_versions_agree(self):
         """安装文件名单三处、插件管理版本白名单与 CI 作业两处必须同步，缺一处就会漏装或错配。"""
         files = re.search(r'^FILES=\(([^)]*)\)', Path(REPO, 'install.sh').read_text(), re.M).group(1).split()

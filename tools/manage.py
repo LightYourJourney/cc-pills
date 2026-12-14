@@ -47,18 +47,33 @@ def verify(expected, enabled):
         raise ValueError('插件版本或启用状态未通过核验')
 
 
+def settings_doc():
+    """Read settings.json without blocking on FIFOs or devices (O_NONBLOCK + regular-file check)."""
+    path = DEST / 'settings.json'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ValueError('无法读取 settings.json，确认旧 bash 面板是否已停用后再安装 AgentRow')
+    with os.fdopen(fd, encoding='utf-8') as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError('settings.json 不是普通文件，无法确认旧 bash 面板是否已停用后再安装 AgentRow')
+        try:
+            return json.load(f)
+        except ValueError:
+            raise ValueError('无法读取 settings.json，确认旧 bash 面板是否已停用后再安装 AgentRow')
+
+
 def plugin(action):
     left = []
     if os.path.lexists(DEST / 'subagent-statusline.sh'):
         left.append(f'删除 {DEST / "subagent-statusline.sh"}')
-    settings = DEST / 'settings.json'
-    if settings.exists():
-        try:
-            doc = json.loads(settings.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            raise ValueError('无法读取 settings.json，确认旧 bash 面板是否已停用后再安装 AgentRow')
-        if isinstance(doc, dict) and doc.get('subagentStatusLine') is not None:
-            left.append('从 settings.json 删掉 subagentStatusLine')
+    doc = settings_doc()
+    if doc is not None and not isinstance(doc, dict):
+        raise ValueError('settings.json 不是 JSON 对象，确认旧 bash 面板是否已停用后再安装 AgentRow')
+    if isinstance(doc, dict) and doc.get('subagentStatusLine') is not None:
+        left.append('从 settings.json 删掉 subagentStatusLine')
     if left:
         raise ValueError('旧 bash 面板与 AgentRow 会同时画两行，先停用旧面板：' + '，'.join(left))
     release = cli('--version').split()[0]

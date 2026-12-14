@@ -94,6 +94,16 @@ class DefaultDir(CacheBase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count('━━ 场景'), 3)
 
+    def test_preview_ignores_outer_claude_config_dir(self):
+        profile = os.path.join(self.d, 'profile')
+        os.makedirs(profile)
+        r = subprocess.run(['bash', 'tools/preview.sh', 'tint'],
+                           cwd=os.path.dirname(os.path.dirname(SCRIPT)),
+                           env=dict(self.env, PREVIEW_COLS='160', CLAUDE_CONFIG_DIR=profile),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('118M', strip(r.stdout))
+
     def test_default_dir_is_per_user_private(self):
         """没有 CLAUDE_SL_TMP 时只读 $TMPDIR/claude-sl-<uid>，不读 /tmp 的旧位置。"""
         p = self.private()
