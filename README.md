@@ -200,6 +200,10 @@ caches. Palette warm-up runs with status-page requests disabled, and the alert s
 
 ## Troubleshooting
 
+By default the doctor compares each installed script with this checkout and runs matching code
+from the checkout. A changed main script skips the render check. Use `bash tools/doctor.sh --runtime`
+only if you trust the local scripts. Modified code may have side effects.
+
 When an item disappears, the line loses its colours, or nothing renders at all, run the
 diagnostic first. It never modifies your config, cache or database content, makes no network
 requests, never dumps the environment, and scrubs credentials out of the `settings.json` command

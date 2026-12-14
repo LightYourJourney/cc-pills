@@ -116,7 +116,7 @@ for f in statusline-command.sh statusline-tokens.py statusline-theme.py subagent
   elif cmp -s "$src" "$dst"; then
     res PASS "安装/副本-$f" "与仓库一致"
   else
-    res WARN "安装/副本-$f" "与仓库不一致（手工改过，或仓库更新后没重装）" "bash install.sh"
+    res WARN "安装/副本-$f" "与仓库不一致（手工改过，或仓库更新后没重装）。仅在信任差异副本时使用 --runtime" "bash install.sh"
   fi
 done
 

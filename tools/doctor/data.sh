@@ -6,7 +6,8 @@ sec 数据来源
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/ccpills-doctor.XXXXXX" 2>/dev/null)
 trap '[ -n "${scratch:-}" ] && rm -rf "$scratch"' EXIT
 smoke=$DEST/statusline-command.sh
-[ -f "$smoke" ] || smoke=$REPO/src/statusline-command.sh
+# 一致时用相同内容的可信源码，避免重复打开安装路径。差异副本由 COPY_OLD 跳过。
+if [ "$RUNTIME" = 0 ] || [ ! -f "$smoke" ]; then smoke=$REPO/src/statusline-command.sh; fi
 mkfx() {   # mkfx <current_dir> <ctx 总输入> <已用%> <模型名> <费用> [5h%]
   # 单引号里不能换行续行（反斜杠是字面量），所以整条 JSON 写在一行。
   # 子进程的 cwd 固定为 $scratch，差异只来自 stdin 里的 workspace.current_dir —— 否则一个
@@ -25,10 +26,10 @@ runfx() {  # runfx <夹具> → 全局 RUNOUT（固定在同一目录执行）
 if [ "$COPY_OLD" = 1 ]; then
   # 与 load_facts 同一条守卫：答不出 --facts 的副本不执行。这个文件名不专属于 cc-pills，
   # 也不能指望它认 CLAUDE_SL_TMP / CLAUDE_SL_NO_REFRESH，跑它就破坏只读承诺。
-  res SKIP 数据/stdin "已安装副本答不出 --facts（多半是旧版），不执行它；先重装再诊断" "bash $REPO/install.sh"
+  res SKIP 数据/stdin "已安装副本有差异或不支持 --facts，跳过冒烟。请重装，或确认可信后加 --runtime" "bash $REPO/install.sh"
 elif [ ! -f "$smoke" ]; then
   res SKIP 数据/stdin "找不到可执行的 statusline-command.sh"
-elif [ ! -r "$smoke" ]; then
+elif [ ! -r "$smoke" ] || { [ -f "$DEST/statusline-command.sh" ] && [ ! -r "$DEST/statusline-command.sh" ]; }; then
   res SKIP 数据/stdin "已安装副本不可读，执行不了（见 安装/副本-statusline-command.sh）"
 elif [ -z "$scratch" ]; then
   res SKIP 数据/stdin "无法创建临时目录，跳过冒烟"

@@ -1231,6 +1231,20 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '安装/配置文件'), 'WARN')
         self.assertIn('普通文件', self.sb.detail(r, '安装/配置文件'))
 
+    def test_changed_copies_require_runtime_even_with_valid_markers(self):
+        self.sb.healthy()
+        marker = os.path.join(self.sb.d, 'executed')
+        for name in ('statusline-command.sh', 'subagent-statusline.sh'):
+            self.sb.set_installed(lambda src: f'echo {name} >> "{marker}"\n' + src, name)
+        r = self.sb.run()
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(self.sb.status(r, '数据/stdin'), 'SKIP')
+        self.assertIn('--runtime', r.stdout)
+        r = self.sb.run('--runtime')
+        self.assertEqual(self.sb.status(r, '数据/stdin'), 'PASS')
+        with open(marker) as f:
+            self.assertEqual(set(f.read().splitlines()), {'statusline-command.sh', 'subagent-statusline.sh'})
+
     def test_facts_come_from_installed_copy_first(self):
         """诊断回答的是「装着的那一版会怎么做」：已安装副本能自述（--facts）就以它为准，
         答不出（旧版、被换成别的脚本）才问仓库里的源文件。"""
@@ -1240,7 +1254,7 @@ class Doctor(unittest.TestCase):
             self.assertEqual(src.count('\nTHEME=auto '), 1)
             return src.replace('\nTHEME=auto ', '\nTHEME=nord ')
         self.sb.set_installed(nord)
-        self.assertIn('不能上色', self.sb.detail(self.sb.run(), '缓存/色板'), '没按已安装副本的 theme=nord 判读')
+        self.assertIn('不能上色', self.sb.detail(self.sb.run('--runtime'), '缓存/色板'), '没按已安装副本的 theme=nord 判读')
         self.sb.set_installed('#!/bin/sh\necho hello\n')
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/色板'), 'PASS', '已安装副本答不出时应回落到仓库源文件')
@@ -1252,7 +1266,7 @@ class Doctor(unittest.TestCase):
         src = os.path.join(SRC, 'statusline-command.sh')
         self.sb.set_installed('#!/usr/bin/env bash\n# cc-pills-facts=\n'
                               f'"$BASH" "{src}" --facts | sed "s/^theme=.*/theme=nord/"\nexit 3\n')
-        r = self.sb.run()
+        r = self.sb.run('--runtime')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('仓库源文件', r.stdout.splitlines()[0])
         self.assertEqual(self.sb.status(r, '缓存/色板'), 'PASS', '用了非 0 退出的副本报出的 theme=nord')
@@ -1284,7 +1298,7 @@ class Doctor(unittest.TestCase):
             self.assertEqual(src.count('cc-pills-facts=' + FACTS_V), 1)
             return src.replace('cc-pills-facts=' + FACTS_V, 'cc-pills-facts=999').replace('\nTHEME=auto ', '\nTHEME=nord ')
         self.sb.set_installed(other_version)
-        r = self.sb.run()
+        r = self.sb.run('--runtime')
         self.assertEqual(self.sb.status(r, '缓存/色板'), 'PASS', '用了别的自述版本报出的 theme=nord')
         self.assertIn('仓库源文件', r.stdout.splitlines()[0])
 
@@ -1325,7 +1339,7 @@ class Doctor(unittest.TestCase):
         self.assertRegex(first, r'^cc-pills \d+\.\d+\.\d+ ')
         self.assertNotIn('仓库', first)
         self.sb.set_installed(lambda src: re.sub(r'(?m)^VERSION=\S+', 'VERSION=0.0.7', src, count=1))
-        first = self.sb.run().stdout.splitlines()[0]
+        first = self.sb.run('--runtime').stdout.splitlines()[0]
         self.assertIn('cc-pills 0.0.7 ', first)
         self.assertRegex(first, r'仓库 \d+\.\d+\.\d+')
 
@@ -1390,9 +1404,9 @@ class Doctor(unittest.TestCase):
         # 天数取自已安装副本的自述，不在诊断侧另抄；装着答不出这一版自述的旧副本时不知道它清不清理锁
         # （1.0.6 及更早不清理）：不能说会删
         self.sb.set_installed(lambda src: src.replace('CACHE_MAX_AGE=30 ', 'CACHE_MAX_AGE=7 ', 1))
-        self.assertIn('7 天', self.sb.detail(self.sb.run(), '缓存/锁'))
+        self.assertIn('7 天', self.sb.detail(self.sb.run('--runtime'), '缓存/锁'))
         self.sb.set_installed(lambda src: src.replace('cc-pills-facts=' + FACTS_V, 'cc-pills-facts=2', 1))
-        d = self.sb.detail(self.sb.run(), '缓存/锁')
+        d = self.sb.detail(self.sb.run('--runtime'), '缓存/锁')
         self.assertNotIn(' 天后', d)
         self.assertIn('rmdir', d)
 
@@ -1839,7 +1853,7 @@ class Doctor(unittest.TestCase):
         self.sb.install()
         for script in ('statusline-command.sh', 'subagent-statusline.sh'):
             self.sb.set_installed(f'echo cc-pills-facts={FACTS_V}\n', script)
-        r = self.sb.run()
+        r = self.sb.run('--runtime')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'SKIP')
         self.assertIn('仓库源文件', r.stdout.splitlines()[0])
@@ -1866,7 +1880,7 @@ class Doctor(unittest.TestCase):
         """两份夹具必须在同目录里跑：否则只 printf "$PWD" 的脚本也会因 cwd 不同而「通过」。"""
         self.sb.install()
         self.sb.render_stub('#!/usr/bin/env bash\nprintf "%s" "$PWD"\n')
-        r = self.sb.run()
+        r = self.sb.run('--runtime')
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'FAIL')
         self.assertIn('相同', self.sb.detail(r, '数据/stdin'))
 
@@ -1874,7 +1888,7 @@ class Doctor(unittest.TestCase):
         """只会 echo 的脚本也能「非空」，必须靠两份夹具结果不同才判通过。"""
         self.sb.install()
         self.sb.render_stub('#!/usr/bin/env bash\necho hello\n')
-        r = self.sb.run()
+        r = self.sb.run('--runtime')
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'FAIL')
         self.assertIn('相同', self.sb.detail(r, '数据/stdin'))
 
@@ -1882,7 +1896,7 @@ class Doctor(unittest.TestCase):
         """cat 会把两份不同夹具原样输出，差分成立但主渲染没执行——必须拒绝 stdin 原文。"""
         self.sb.install()
         self.sb.render_stub('#!/usr/bin/env bash\ncat\n')
-        r = self.sb.run()
+        r = self.sb.run('--runtime')
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'FAIL')
         self.assertIn('原文', self.sb.detail(r, '数据/stdin'))
 
@@ -1890,7 +1904,7 @@ class Doctor(unittest.TestCase):
         """只提取一个字段的占位脚本也会因两份夹具不同而通过差分，所以要求 ctxin 加任一可辨识字段的渲染形态。"""
         self.sb.install()
         self.sb.render_stub('#!/usr/bin/env bash\njq -r .model.display_name\n')
-        r = self.sb.run()
+        r = self.sb.run('--runtime')
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'FAIL')
         self.assertIn('渲染形态', self.sb.detail(r, '数据/stdin'))
 
@@ -1899,7 +1913,7 @@ class Doctor(unittest.TestCase):
         self.sb.install()
         self.sb.render_stub("#!/usr/bin/env bash\n"
                     "jq -r '\"\\(.model.display_name) \\(.context_window.used_percentage)%\"'\n")
-        r = self.sb.run()
+        r = self.sb.run('--runtime')
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'FAIL')
         self.assertIn('渲染形态', self.sb.detail(r, '数据/stdin'))
 
@@ -1922,14 +1936,14 @@ class Doctor(unittest.TestCase):
     def test_smoke_render_fails_on_silent_script(self):
         self.sb.install()
         self.sb.render_stub('#!/usr/bin/env bash\nexit 0\n')
-        r = self.sb.run()
+        r = self.sb.run('--runtime')
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'FAIL')
 
     def test_smoke_render_detects_guard_fallback(self):
         """bash 版本守卫的最简行「Opus 5.5 · 37%」不能算冒烟通过——那说明主渲染没跑起来。"""
         self.sb.install()
         self.sb.render_stub('#!/usr/bin/env bash\nprintf "Opus 5.5 · 37%%"\n')
-        r = self.sb.run()
+        r = self.sb.run('--runtime')
         self.assertEqual(self.sb.status(r, '数据/stdin'), 'FAIL')
         self.assertIn('最简行', self.sb.detail(r, '数据/stdin'))
 
@@ -2790,7 +2804,7 @@ class Doctor(unittest.TestCase):
         os.makedirs(d)
         with open(os.path.join(d, 'owner'), 'w') as f:
             f.write('123.1\n')
-        r = self.sb.run()
+        r = self.sb.run('--runtime')
         self.assertEqual(self.sb.status(r, '缓存/锁'), 'FAIL')
 
     def test_scrub_pat_boundary_keeps_compat_and_strips_pat(self):

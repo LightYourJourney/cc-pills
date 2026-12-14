@@ -2,6 +2,7 @@
 # cc-pills 诊断（只读）
 #
 #   bash tools/doctor.sh                    检查本机安装与运行时状态
+#   bash tools/doctor.sh --runtime          允许运行与仓库不同的副本，仅在信任该副本时使用
 #   bash tools/doctor.sh --dir <路径>        指定当前项目目录（git 缓存 / 仓库判定用；默认 $PWD）
 #   bash tools/doctor.sh --transcript <路径>  检查某个会话的 transcript 是否可读
 #   bash install.sh --doctor                同一实现的别名
@@ -11,7 +12,7 @@
 #   SKIP 不适用（没装、没配、没用到）；UNKNOWN 取决于运行时数据，这里无法确定。
 # 末行汇总。退出码：0 = 无 FAIL；1 = 有 FAIL 或诊断模块无法加载；2 = 参数错误。
 #
-# 只读承诺
+# 默认模式的只读承诺（--runtime 会执行本地修改的脚本，无法保证其行为）
 # --------
 # - 不改写用户配置、缓存、数据库与系统文件；唯一的临时写是冒烟用的 mktemp -d（跑完即删）。
 # - 不联网：不调用 curl，不访问 status.claude.com。
@@ -48,8 +49,10 @@ FACTS_V=3               # 本工具读得懂的自述格式版本（渲染脚本
 
 DIR=$PWD
 TRANSCRIPT=""
+RUNTIME=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    --runtime) RUNTIME=1; shift ;;
     --dir)        [ $# -ge 2 ] && [ -n "$2" ] || { echo "--dir 需要一个非空路径" >&2; exit 2; }; DIR=$2; shift 2 ;;
     --transcript) [ $# -ge 2 ] && [ -n "$2" ] || { echo "--transcript 需要一个非空路径" >&2; exit 2; }; TRANSCRIPT=$2; shift 2 ;;
     -h|--help)    sed -n '2,/^set -u$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -122,13 +125,18 @@ done
 # 且不读 stdin、不写缓存、不派生后台刷新。空 stdin 与 CLAUDE_SL_NO_REFRESH=1 是兜底：
 # 万一自述分支失灵、落进普通渲染，也不读终端、不派生刷新。
 load_facts() {  # load_facts <脚本> <变量前缀>
-  local k v line facts required
+  local k v line facts required script=$1
   # 不可读的副本（chmod 000）按答不出处理：下面的 $(<…) 会把 Permission denied 打到 stderr
   [ -f "$1" ] && [ -r "$1" ] || return 1
-  # 只读承诺：不认识 --facts 的旧副本会把它当普通参数照常跑一遍（建缓存目录、写面板状态），
+  # 默认运行内容相同的可信源码，避免校验后再次打开可能已被替换的副本。
+  if [ "$RUNTIME" = 0 ] && [ "$1" != "$REPO/src/${1##*/}" ]; then
+    script=$REPO/src/${1##*/}
+    cmp -s "$1" "$script" || return 1
+  fi
+  # 不认识 --facts 的旧副本会把它当普通参数照常跑一遍（建缓存目录、写面板状态），
   # 所以源码里没有自述标记就不执行它。
-  case "$(<"$1")" in *cc-pills-facts=*) ;; *) return 1 ;; esac
-  facts=$(CLAUDE_SL_NO_REFRESH=1 "$BASH" "$1" --facts </dev/null 2>/dev/null) || return 1
+  case "$(<"$script")" in *cc-pills-facts=*) ;; *) return 1 ;; esac
+  facts=$(CLAUDE_SL_NO_REFRESH=1 "$BASH" "$script" --facts </dev/null 2>/dev/null) || return 1
   [ "${facts%%$'\n'*}" = "cc-pills-facts=$FACTS_V" ] || return 1
   # 中断或截短的副本可能只打印了首行。先检查诊断要使用的字段，再设置变量，
   # 否则 set -u 会在汇总前退出，半份数据也会混进后续的仓库回退。
@@ -172,7 +180,7 @@ elif [ -f "$DEST/statusline-command.sh" ] && [ ! -r "$DEST/statusline-command.sh
   ver_note="取自仓库源文件：已安装副本存在但不可读，见 安装/副本-statusline-command.sh"
 elif [ -f "$DEST/statusline-command.sh" ]; then
   COPY_OLD=1
-  ver_note="取自仓库源文件：已安装副本答不出 --facts，多半是旧版——先重装再诊断：bash $REPO/install.sh"
+  ver_note="取自仓库源文件：已安装副本有差异或为旧版，未采用其自述——先重装再诊断：bash $REPO/install.sh"
 else
   ver_note="取自仓库源文件：尚未安装"
 fi
