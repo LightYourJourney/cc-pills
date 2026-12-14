@@ -1009,6 +1009,56 @@ class Install(unittest.TestCase):
         self.assertFalse([n for n in os.listdir(self.dest) if '.bak.' in n],
                          '备份失败留下了空的 .bak 残留')
 
+    def test_group_install_rollback(self):
+        """在最后一次替换注入故障。先前的普通文件、断链、空位和新配置都要恢复。"""
+        import runpy
+        from pathlib import Path
+        from unittest.mock import patch
+
+        install = runpy.run_path(os.path.join(REPO, 'tools/lib/install_files.py'))['install']
+        names = ['statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py',
+                 'subagent-statusline.sh']
+        dest = Path(self.dest)
+        cfg = Path(self.cfg) / 'claude-statusline.conf'
+        original, link, absent, last = [dest / name for name in names]
+        original.write_text('old')
+        original.chmod(0o700)
+        link.symlink_to('missing')
+        last.write_text('old panel')
+        replace = os.replace
+        for mode in ('new', 'edited', 'replaced', 'existing'):
+            with self.subTest(mode=mode):
+                if mode == 'existing':
+                    cfg.write_text('user config')
+
+                def fail_last(src, dst):
+                    if dst == last:
+                        if mode == 'edited':
+                            cfg.write_text('user edit')
+                        if mode == 'replaced':
+                            tmp = cfg.with_suffix('.new')
+                            tmp.write_bytes(cfg.read_bytes())
+                            replace(tmp, cfg)
+                        raise OSError('injected')
+                    replace(src, dst)
+
+                with patch.dict(install.__globals__, report=lambda *args: None), patch('os.replace', fail_last), \
+                        self.assertRaisesRegex(OSError, 'injected'):
+                    install(Path(REPO), dest, cfg, names)
+                self.assertEqual(original.read_text(), 'old')
+                self.assertEqual(original.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(os.readlink(link), 'missing')
+                self.assertFalse(absent.exists())
+                self.assertEqual(last.read_text(), 'old panel')
+                self.assertFalse(list(dest.glob('.cc-pills-*')))
+                self.assertEqual(cfg.exists(), mode != 'new')
+                if mode == 'edited':
+                    self.assertEqual(cfg.read_text(), 'user edit')
+                if mode == 'existing':
+                    self.assertEqual(cfg.read_text(), 'user config')
+                if cfg.exists():
+                    cfg.unlink()
+
     def test_reinstall_replaces_dangling_panel_symlink(self):
         """面板脚本在 DEST 里是断链时，普通重装也要把它换成新副本（-L 判断）；
         否则它悄悄停在坏链接，直到 --check 才报。"""
@@ -1401,9 +1451,9 @@ class Install(unittest.TestCase):
         for name in ('pathlib', 'types', 'operator'):
             with open(os.path.join(evil, name + '.py'), 'w') as f:
                 f.write(f'open({marker!r}, "a").write({name!r} + "\\n")\nraise SystemExit(7)\n')
-        # 只记写配置那一次（argv[0] 是 -）：依赖检查里的 python3 -c 不在本用例范围内
+        # 只记写配置那一次（argv[0] 是 install_files.py 路径）：依赖检查里的 python3 -c 不在本用例范围内
         with open(os.path.join(evil, 'sitecustomize.py'), 'w') as f:
-            f.write('import sys\nif sys.argv[:1] == ["-"]:\n'
+            f.write('import sys\nif sys.argv[0].endswith("install_files.py"):\n'
                     f'    open({marker!r}, "a").write("sitecustomize\\n")\n')
         r = subprocess.run(['bash', INSTALL, '--with-conf'], cwd=evil, capture_output=True,
                            text=True, timeout=60, env=dict(self.env, PYTHONPATH=evil))

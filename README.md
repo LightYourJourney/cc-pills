@@ -143,6 +143,9 @@ panel stays until upstream actually stops calling it — reinstall with `--with-
 Copy-install means the repo is the source of truth and the installed files are snapshots:
 re-run `bash install.sh` after pulling. `--with-conf` preserves existing configs. If it needs
 to create a config and cannot, installation stops before replacing any scripts.
+If a replacement fails, the installer restores prior scripts in reverse order and removes only
+an unchanged config created by that run. Keep the reported recovery directory if rollback fails.
+Power loss and forced termination can interrupt recovery.
 `bash install.sh --check` reports drift; `--uninstall` removes the
 copies (and refuses if they differ from this checkout — edited locally, or not reinstalled after a
 pull — add `--force` to remove them anyway).

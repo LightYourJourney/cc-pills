@@ -138,69 +138,14 @@ install)
   check_deps || exit 1
   mkdir -p "$DEST" || exit 1
   protect_sources
+  config_target=
   if [ "$WITH_CONF" = 1 ]; then
-    if [ -e "$CONF" ] || [ -L "$CONF" ]; then
-      echo "  配置已存在，未覆盖：$CONF"
-    else
-      mkdir -p "$(dirname "$CONF")" || exit 1
-      # 先写配置再替换脚本。独占创建可保留预检后由另一进程新建的文件或链接。
-      # -I：不把当前目录放进 sys.path（cwd 里的同名 .py 会被当成标准库导入执行），也不读 PYTHON* 环境变量。
-      # Python 不打印中文：非 UTF-8 locale 下 print 会抛 UnicodeEncodeError（配置已写、脚本没装）。
-      # 结果只走退出码（0 已写入 / 3 已存在 / 其他失败），提示语由 bash 打印。
-      # 权限 0644 再过 umask：open("xb") 按 0666 创建，umask 000 时配置会是 666。
-      python3 -I - "$example" "$CONF" <<'PYCONF'
-import os
-import sys
-
-source, target = sys.argv[1:]
-try:
-    with open(source, "rb") as src:
-        template = src.read()
-    try:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    except FileExistsError:
-        sys.exit(3)
-    try:
-        with os.fdopen(fd, "wb") as out:
-            out.write(template)
-    except OSError:
-        os.unlink(target)
-        raise
-except OSError as error:
-    # 按字节写：错误文本里的路径可能编不进当前 locale，不能为了报错再抛一次
-    try:
-        sys.stderr.buffer.write(str(error).encode("utf-8", "backslashreplace") + b"\n")
-    except Exception:
-        pass
-    sys.exit(1)
-PYCONF
-      case $? in
-        0) echo "  已写入示例配置 → $CONF" ;;
-        3) echo "  配置已存在，未覆盖：$CONF" ;;
-        *) echo "写入示例配置失败：$CONF" >&2; exit 1 ;;
-      esac
-    fi
+    config_target=$CONF
+    mkdir -p "$(dirname "$CONF")" || exit 1
   fi
+  # -I 隔离当前目录和 PYTHONPATH。先暂存全组，失败时逆序恢复已替换的文件。
+  python3 -I "$REPO/tools/lib/install_files.py" "$REPO" "$DEST" "$config_target" "${FILES[@]}" || exit 1
   rc=0
-  for f in "${FILES[@]}"; do
-    src=$REPO/src/$f; dst=$DEST/$f
-    if [ -f "$dst" ] && ! cmp -s "$src" "$dst"; then
-      if bak=$(mktemp "$dst.bak.$(date +%Y%m%d%H%M%S).XXXXXX") && cp -p "$dst" "$bak"; then
-        echo "  备份旧副本 → $bak"
-      else
-        [ -z "$bak" ] || rm -f "$bak"
-        echo "  备份失败，未覆盖 ${f}（线上副本有改动，先处理再重装）" >&2; rc=1; continue
-      fi
-    fi
-    # 原子替换：install(1) 会先截断目标再写，重装那一刻每次状态栏刷新都可能读到
-    # 「文件不存在」（实测 1404 次探测里 370 次），空白一帧。同目录临时文件 + mv 不会。
-    tmp=$(mktemp "$DEST/.$f.tmp.XXXXXX") || { echo "  安装失败：无法创建临时文件 $f" >&2; rc=1; continue; }
-    if cp "$src" "$tmp" 2>/dev/null && chmod 0755 "$tmp" && mv -f "$tmp" "$dst"; then
-      echo "  已安装 $f → $dst"
-    else
-      rm -f "$tmp" 2>/dev/null; echo "  安装失败：${f} → $dst" >&2; rc=1
-    fi
-  done
   echo
   [ "$SJ_BAD" = 1 ] && { echo "⚠ $SJ_BAD_MSG"; exit "$rc"; }
   cmd=$(settings_cmd "$SJ" statusLine)
