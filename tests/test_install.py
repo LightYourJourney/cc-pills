@@ -196,7 +196,7 @@ class Install(unittest.TestCase):
         script = self.dest + '/statusline-command.sh'
         for cmd in (f'echo {script}', f'printf "%s" {script}', f'true # {script}',
                     f'echo bash -c "{script}"', f"bash -c 'echo {script}'",
-                    f'bash /tmp/other {script}', f'bash -n {script}',
+                    f'bash /tmp/other {script}', f'bash -n {script}', f'bash -s {script}',
                     f'tool --file {script}', f'P={script} echo ok', f'cat {script}'):
             with self.subTest(command=cmd):
                 result = self.run_sh('--check', settings={'statusLine': {'command': cmd}})

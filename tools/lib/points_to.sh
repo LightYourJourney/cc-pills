@@ -200,7 +200,7 @@ norm_path_cmd() {  # norm_path_cmd <command> → 全局 NORM
 dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
   local s=$1 word="" sqinner="" single=0 ncm=0 in_unq=0 shell=0 dashc=0 ch pre rest=""
   local inq="" qfirst=0 qesc=0 esc=0 i=0 n envok=0 skip=0 skipo=0 optend=0 longok=0 kind="" body hasc ok
-  local qb="" allow flav osign=- dbin="" offset=0 start=0 end=0 prefix=1
+  local qb="" allow flav osign=- dbin="" offset=0 start=0 end=0 prefix=1 read_stdin=0
   # 给出脚本名时同时识别直接调用。追加空格让最后一个词也经过相同的判断。
   if [ -n "${2:-}" ]; then s="$s "; PT_PATH=""; fi
   n=${#s}
@@ -271,6 +271,7 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
             if [ "$prefix" = 0 ] && [ "$shell" = 0 ]; then return 1; fi
             case $word in
               /*/"$2"|'$'*/"$2"|'~'/"$2"|'~'/*/"$2")
+                [ "$read_stdin" = 0 ] || return 1  # bash -s 从 stdin 读命令，路径只是参数
                 PT_PATH=${s:start:end-start}
                 return 0 ;;
               env|*/env|exec|command) [ "$prefix" = 1 ] || return 1 ;;
@@ -325,6 +326,7 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
                   # 单横线长选项 -norc / -restricted 里必有这类字母），放行集按 shell 种类分（见上面
                   # 12-11 一节）；o / O 只能在末尾并带走下一个词，O 只有 bash 带参数
                   body=${word#?}; ok=1; skip=0; skipo=0; osign=${word%"$body"}
+                  case $word in -*s*) read_stdin=1 ;; esac
                   case $flav in
                     bash) allow=abefhiklmpstuvxBCEHPTc ;;
                     zsh) allow=adefghiklmpstuvwxyBCDEFGHIJKLMNOPQRSTUVWXYZ0123456789c ;;
@@ -503,7 +505,7 @@ points_to() {  # points_to <command> <脚本名> <DEST> [no-c] → 0 明确指�
   norm_path_cmd "$3"; d=$NORM                                        # 目标目录同样折叠：CLAUDE_CONFIG_DIR 里带 // 时两边才对得上
   while [ "${d%/}" != "$d" ] && [ "$d" != "/" ]; do d=${d%/}; done   # 剥净全部尾斜杠
   norm_path_cmd "$1"
-  strip_dirty "$NORM" "$2"
+  CLEAN=$NORM
   has_path_tok "$CLEAN" "$d/$2" && return 0                          # 指向已安装副本
   # HOME 带尾斜杠时 d 已归一化、去掉尾斜杠，而拼前缀 / 比较用的 $HOME/.claude 还是原样：
   # 不比照归一化，~/.claude/… 与 $HOME/.claude/… 都会退回 rc=2（11-30 之前的回归）。
