@@ -157,8 +157,9 @@ export const register: Register = on => {
     // 预算不足 4 列就不放描述（与 bash 面板同阈值）：剩 2–3 列只能挤出「r…」这样的残片
     const budget = cols - dw(sepTail) - dw(tag)
     const desc2 = desc && budget >= 4 ? cut(desc, budget) : ''
-    // 描述放不下时不留一个孤零零的分隔符
-    const body = (desc2 ? desc2 + sepTail : tail) + tag
+    // 描述放不下时不留一个孤零零的分隔符；只有状态标签时也不留标签前的分隔空格
+    const base = desc2 ? desc2 + sepTail : tail
+    const body = base ? base + tag : tag.trimStart()
 
     // body 为空串等于「隐藏该行」：什么都没有可显示时原样放行，让引擎画自己的行
     if (!body) return next(e)

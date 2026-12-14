@@ -1148,6 +1148,7 @@ class Robustness(unittest.TestCase):
                            cwd=os.path.join(sb.dir, 'x/y_z'), check=True, timeout=60, env=sb.env)
             sb.refresh(os.path.join(sb.dir, 'x/y_z'))
             sb.refresh(os.path.join(sb.dir, 'x_y/z'))
+            self.assertIn('feat-collide', strip(sb.render(sb.stdin(cwd=os.path.join(sb.dir, 'x/y_z')))))
             self.assertNotIn('feat-collide', strip(sb.render(sb.stdin(cwd=os.path.join(sb.dir, 'x_y/z')))))
 
     def test_two_byte_scripts_are_one_column(self):

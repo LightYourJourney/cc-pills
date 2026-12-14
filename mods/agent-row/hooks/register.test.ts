@@ -104,6 +104,13 @@ test('a pending row is tagged, a running one is not', async ($, on) => {
   expect(await body({ status: 'running' })).not.toContain('[running]')
 })
 
+test('a status tag without other content has no leading space', async ($, on) => {
+  const body = harness($, on)
+  expect(await body({ label: '', description: '', model: undefined, effort: undefined,
+    tokenCount: 0, contextWindowSize: undefined, startTime: undefined,
+    status: 'failed' })).toBe('[failed]')
+})
+
 test('a bare agent leaves the row to the engine instead of hiding it', async ($, on) => {
   // body === "" 按「隐藏该行」处理：什么字段都没有时必须原样放行，否则这一行整个消失
   let seen: unknown = 'unset'
@@ -373,8 +380,8 @@ test('characters the engine refuses in a body are stripped before next()', async
 
   expect(await body({ ...bare, description: '\u{10eeee}abc' })).toBe('abc  — opus-5')
   expect(await body({ ...bare, description: '̅abc' })).toBe('abc  — opus-5')
-  // 孤立代理项（'ab\ud800c'）测不了：测试引擎持有的 description 与传进来的不是同一份，
-  // 原样透传 props 也会被当成改了 description 拒收
+  // 孤立代理项（'ab\ud800c'）在引擎层测不了（测试引擎持有的 description 与传进来的不是同一份），
+  // 但 adaptAgentInfo 已导出，可直接断言剔除结果
   // 紧跟 U+2800 的 kitty 变音符仍会被拒，但 oneLine 把 U+2800 换成普通空格后就不再触发：
   // 后面的文字（含组合变音符）原样保留
   expect(await body({ ...bare, description: 'x⠀y̅z' })).toBe('x y̅z  — opus-5')
@@ -383,6 +390,11 @@ test('characters the engine refuses in a body are stripped before next()', async
   expect(await body({ ...bare, description: '⠀ हिन्दी' })).toBe('हिन्दी  — opus-5')
   expect(await body({ ...bare, description: 'x⠀ café' })).toBe('x  café  — opus-5')
   expect(await body({ ...bare, description: '⠀ ❤️' })).toBe('❤️  — opus-5')
+})
+
+test('isolated surrogates are removed by adaptAgentInfo', () => {
+  expect(adaptAgentInfo({ description: 'ab\ud800c' }).desc).toBe('abc')
+  expect(adaptAgentInfo({ description: '👍🏽 ok' }).desc).toBe('👍🏽 ok')
 })
 
 test('ordinary emoji and combining accents survive oneLine', async ($, on) => {

@@ -38,9 +38,10 @@ def task(i):
 class SubagentState(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix='ccpills-sub-')
-        self.env = dict(os.environ)
-        self.env.pop('CLAUDE_SUBAGENT_SL_STATE', None)
-        self.env.pop('CLAUDE_SL_TMP', None)      # 默认路径用例不应被外层隔离变量干扰
+        self.env = dict(os.environ, HOME=self.d)
+        # 默认路径用例不应被外层隔离变量 / 自定义配置目录干扰（否则缓存根会多出 -profile- 后缀）
+        for k in ('CLAUDE_SUBAGENT_SL_STATE', 'CLAUDE_SL_TMP', 'CLAUDE_CONFIG_DIR', 'XDG_CONFIG_HOME'):
+            self.env.pop(k, None)
 
     def tearDown(self):
         shutil.rmtree(self.d, ignore_errors=True)

@@ -168,8 +168,10 @@ class Sandbox:
             f.write(f'{self.now}\n')
 
     def refresh(self, cwd, sid='test-init', mode='sub', env=None):
-        subprocess.run(['bash', SCRIPT, '--refresh', cwd, '-', sid, mode],
-                       env=dict(self.env, **(env or {})), capture_output=True, timeout=TIMEOUT)
+        r = subprocess.run(['bash', SCRIPT, '--refresh', cwd, '-', sid, mode],
+                           env=dict(self.env, **(env or {})), capture_output=True, timeout=TIMEOUT)
+        if r.returncode != 0:
+            raise AssertionError(f'--refresh 失败（{r.returncode}）：{r.stderr.decode(errors="replace")}')
 
     def write_tok(self, sid, **kw):
         if 'rcost' in kw:

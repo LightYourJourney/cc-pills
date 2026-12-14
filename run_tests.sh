@@ -70,7 +70,15 @@ run_plugin_tests() (
     exit 1
   fi
   if printf '%s\n' "$help" | grep -qw test; then
-    run_timeout 600 claude plugin test ../mods/agent-row
+    out=$(run_timeout 600 claude plugin test ../mods/agent-row); rc=$?
+    [ -n "$out" ] && printf '%s\n' "$out"
+    if [ "$rc" -ne 0 ]; then exit 1; fi
+    # 与 CI 同一判据：零用例退出 0 或输出失败行都不能当成通过
+    if ! printf '%s\n' "$out" | grep -Eq '^[[:space:]]*[1-9][0-9]* pass$' \
+       || ! printf '%s\n' "$out" | grep -Eq '^[[:space:]]*0 fail$'; then
+      echo "失败：claude plugin test 没有报告通过的用例，或输出里有失败行（mods/agent-row）" >&2
+      exit 1
+    fi
   else
     echo "skip: 当前 claude CLI 未提供 plugin test，mods/agent-row 的测试未跑"
   fi

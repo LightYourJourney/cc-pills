@@ -151,6 +151,7 @@ case "$*" in
     exit "${FAKE_HELP_RC:-0}" ;;
   'plugin test '*)
     [ -z "${FAKE_TEST_SLEEP:-}" ] || sleep "$FAKE_TEST_SLEEP"
+    if [ -n "${FAKE_TEST_OUT+x}" ]; then printf '%s' "$FAKE_TEST_OUT"; else printf '  40 pass\n  0 fail\n'; fi
     exit "${FAKE_TEST_RC:-0}" ;;
 esac
 exit 99
@@ -283,6 +284,17 @@ class RunTestsSh(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(self.names(), [PROBE, PLUGIN_TEST])
         self.assert_scratch_removed()
+
+    def test_plugin_test_without_passes_or_with_fail_lines_fails(self):
+        """退出 0 不等于通过：与 CI 同判据，必须报告至少一个 pass 且 0 fail。"""
+        for out in ('  0 pass\n  0 fail\n', '  40 pass\n  1 fail\n', '  40 pass\n'):
+            with self.subTest(out=out):
+                if os.path.exists(self.log):
+                    os.unlink(self.log)
+                r = self.run_sh(help_out=HELP_WITH_TEST, test_out=out)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn('没有报告通过的用例', r.stderr)
+                self.assertEqual(self.names(), [PROBE, PLUGIN_TEST])
 
     def test_plugin_test_timeout_fails_the_run(self):
         t0 = time.time()
