@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 
-from _util import run_facts
+from _util import DISPLAY, run_facts
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO, 'src', 'subagent-statusline.sh')
@@ -1215,9 +1215,11 @@ class SubagentState(unittest.TestCase):
     def test_token_count_carries_to_the_next_unit_at_the_display_boundary(self):
         """kfmt 按最终显示精度进位：999.5 起是 1k、999500 起是 1M、99950000 起是 100M（不出
         100.0M）、999450000 起是 1B；边界下面一格仍是上一个单位的最大值。"""
-        cases = [(999, '999'), (999.5, '1k'), (1000, '1k'), (999499, '999k'), (999500, '1M'),
-                 (1250000, '1.3M'), (99949999, '99.9M'), (99950000, '100M'), (999449999, '999M'),
-                 (999450000, '1B'), (1250000000, '1.3B')]
+        cases = DISPLAY['tokens']
+        for raw, expected in DISPLAY['singleLine']:
+            tasks = [{'id': 'a', 'description': raw}]
+            rows, _ = self.pinned({}, tasks)
+            self.assertEqual(rows['a'], expected)
         st = os.path.join(self.d, 'kfmt.json')
         rows = self.panel({'tasks': [{'id': str(n), 'tokenCount': tc} for n, (tc, _) in enumerate(cases)]}, st)
         self.assertEqual([r['content'] for r in rows], [f'tok {want}' for _, want in cases])

@@ -1,3 +1,4 @@
+import display from './display-cases.ts'
 import { expect, test } from 'claude-code/testing'
 import { kfmt, register, sweepStale } from './register.tsx'
 
@@ -165,10 +166,12 @@ test('kfmt never emits a four-digit mantissa and negative inputs are ignored', a
 
 test('oversized counts are hidden and Unicode separators stay on one line', async ($, on) => {
   const render = harness($, on)
-  const text = await render({ tokenCount: 999_950_000_000, description: 'one\u2028two\u2029three' })
-  expect(text).toContain('one two three')
-  expect(text).not.toContain('tok')
-  expect(text).not.toContain('ctx')
+  for (const [description, expected] of display.singleLine) {
+    const text = await render({ tokenCount: 999_950_000_000, description })
+    expect(text).toContain(expected)
+    expect(text).not.toContain('tok')
+    expect(text).not.toContain('ctx')
+  }
   expect(await render({ tokenCount: 999_949_999_999 })).toContain('tok 999.9B')
 })
 
@@ -506,12 +509,7 @@ test('every narrow symbol counts as one column', async () => {
 })
 
 test('kfmt carries to the next unit exactly at the display boundary', () => {
-  const cases: Array<[number, string]> = [
-    [999, '999'], [999.5, '1k'], [1000, '1k'], [999_499, '999k'], [999_500, '1M'],
-    [1_250_000, '1.3M'], [99_949_999, '99.9M'], [99_950_000, '100M'], [999_449_999, '999M'],
-    [999_450_000, '1B'], [1_250_000_000, '1.3B'],
-  ]
-  for (const [n, want] of cases) expect(kfmt(n)).toBe(want)
+  for (const [n, want] of display.tokens) expect(kfmt(Number(n))).toBe(want)
 })
 
 test('context left is clamped at zero when the reading exceeds the window', async ($, on) => {

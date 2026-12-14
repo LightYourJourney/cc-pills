@@ -22,6 +22,9 @@ import time
 import unicodedata
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Claude 插件测试只能导入插件目录内的代码。数据模块只含 export default 和 JSON，禁止执行 TS。
+with open(os.path.join(REPO, 'mods/agent-row/hooks/display-cases.ts'), encoding='utf-8') as _display:
+    DISPLAY = json.loads(_display.read().removeprefix('export default '))
 SRC = os.path.join(REPO, 'src')
 SCRIPT = os.path.join(SRC, 'statusline-command.sh')
 EXAMPLE_CONF = os.path.join(REPO, 'config', 'claude-statusline.conf.example')

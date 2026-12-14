@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest import mock
 
-from _util import FIELDS, IDX, RENDERER_FACTS, REPO, SRC, iso_utc
+from _util import DISPLAY, FIELDS, IDX, RENDERER_FACTS, REPO, SRC, iso_utc
 
 PATH = os.path.join(SRC, 'statusline-tokens.py')
 
@@ -895,6 +895,11 @@ class Pace(Base):
 
 
 class Format(Base):
+    def test_shared_integer_token_units(self):
+        for n, want in DISPLAY['tokens']:
+            if isinstance(n, int):
+                self.assertEqual(self.t.fmt(n), want, n)
+
     def test_no_four_digit_mantissa(self):
         """「1000k」「1000M」都该进位到下一档：三位数 M 不留小数时，999.5M 会被格式化成 1000M。"""
         for n in (999_499, 999_500, 99_950_000, 999_449_999, 999_450_000, 999_499_999, 999_500_000):

@@ -10,7 +10,7 @@ import subprocess
 import time
 import unittest
 
-from _util import (EXAMPLE_CONF, LOCALE, SCRIPT, STYLES, THEME, Sandbox, color_of, need_system_bash, run_facts,
+from _util import (DISPLAY, EXAMPLE_CONF, LOCALE, SCRIPT, STYLES, THEME, Sandbox, color_of, need_system_bash, run_facts,
                    strip, width)
 
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'golden', 'render.json')
@@ -412,8 +412,11 @@ class Robustness(unittest.TestCase):
 
     def test_main_token_units_match_session_totals(self):
         with Sandbox() as sb:
-            for n, want in ((2500, '3k'), (1_250_000, '1.3M'), (101_460_000, '101M'),
-                            (999_499_999, '1B'), (1_250_000_000, '1.3B')):
+            for raw, expected in DISPLAY['singleLine']:
+                self.assertIn(expected, strip(sb.render(sb.stdin(model=raw))))
+            for n, want in DISPLAY['tokens']:
+                if not isinstance(n, int):
+                    continue  # 主栏与累计统计只接收整数
                 out = strip(sb.render(sb.stdin(ctx_tok=n, cache='cold')))
                 self.assertIn('ctx 42% ' + want, out)
                 self.assertIn('+' + want, out)
