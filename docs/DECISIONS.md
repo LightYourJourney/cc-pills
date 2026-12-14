@@ -722,3 +722,7 @@
 
 - `VERSION` 写在 `statusline-command.sh` 一处，与 git tag `v<版本>` 对应，经 `--facts` 报出；
   doctor 首行打印已安装副本的版本，与仓库不同时两个都给。发布时改这个常量并打 tag。
+- 本地发布使用 `python3 -I tools/release.py` 预检，确认后加 `--publish`。需已登录的 GitHub CLI 和 Git 推送权限。
+  先推 main，等待 tests.yml 的 main push 作业全部通过。脚本核对干净工作区、远端仓库、目标提交、
+  最近一次匹配运行及其对应尝试的六个必要作业，再核对远端 main。仅创建并推送注解标签，
+  不覆盖远端标签，不创建 GitHub Release。该脚本不限制在它之外手工推标签的权限。

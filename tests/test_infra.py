@@ -294,5 +294,29 @@ class RunTestsSh(unittest.TestCase):
         self.assert_scratch_removed()
 
 
+class ReleaseGate(unittest.TestCase):
+    def test_only_complete_success_for_exact_push_can_publish(self):
+        import runpy
+        api = runpy.run_path(os.path.join(REPO, 'tools/release.py'))
+        verify = api['verify_ci']
+        workflow = dict(status='completed', conclusion='success', head_sha='abc',
+                        head_branch='main', event='push', path='.github/workflows/tests.yml')
+        jobs = [dict(name=n, head_sha='abc', status='completed', conclusion='success')
+                for n in sorted(api['REQUIRED'])]
+        with open(WORKFLOW) as f:
+            self.assertEqual(set(re.findall(r'^  (\w+):[ \t]*$', f.read().split('\njobs:\n')[1], re.M)),
+                             api['REQUIRED'])
+        self.assertIn('plugin', api['REQUIRED'])
+        verify('abc', workflow, jobs)
+        for field, value in [('head_sha', 'old'), ('event', 'pull_request'), ('head_branch', 'dev'),
+                             ('conclusion', 'failure'), ('status', 'in_progress'), ('path', 'other')]:
+            with self.assertRaises(ValueError):
+                verify('abc', dict(workflow, **{field: value}), jobs)
+        for altered in (jobs[:-1], [dict(jobs[0], conclusion='skipped')] + jobs[1:],
+                        [dict(jobs[0], head_sha='old')] + jobs[1:]):
+            with self.assertRaises(ValueError):
+                verify('abc', workflow, altered)
+
+
 if __name__ == '__main__':
     unittest.main()
