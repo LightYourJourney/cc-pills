@@ -596,7 +596,7 @@ def provider_probe(db):
 def _decimal_usd(value):
     """CC Switch 以 TEXT 存十进制费用。先转 REAL 再相加会把 0.03 + 0.005 算到半分以下。"""
     amount = Decimal(str(value or 0))
-    if not math.isfinite(amount):
+    if not amount.is_finite() or (amount.adjusted() >= 308 and not math.isfinite(amount)):
         raise ValueError('nonfinite ledger amount')
     return amount
 
@@ -609,31 +609,40 @@ def _ledger_sum(v):
     return f
 
 
-def provider_today(conn, pid, midnight, next_midnight, day):
-    """当前供应商今日可归属费用 = 明细行 + 当日 rollup（与上游 check_provider_limits 同口径）。
-    明细按 provider_id 精确过滤；provider_id='_session' 的会话日志不可归属，天然不在内。"""
-    detail = conn.execute(
-        "SELECT total_cost_usd FROM proxy_request_logs "
-        "WHERE provider_id = ? AND app_type = 'claude' AND created_at >= ? AND created_at < ?",
-        (pid, int(midnight), int(next_midnight)))
-    amount = sum((_decimal_usd(v) for v, in detail), Decimal(0))
-    return _ledger_sum(amount + daily_rollup(conn, day, pid))
-
-
-def daily_rollup(conn, day, pid=None):
-    """读取当天汇总。旧库确实没有表时返回 0，其它查询失败由调用方处理。"""
-    query = ("SELECT total_cost_usd FROM usage_daily_rollups "
-             "WHERE app_type = 'claude' AND date = ?")
-    params = (day,)
+def daily_amounts(conn, query, params, pid, initial=Decimal(0)):
+    """同一次扫描累加全局和限额分子。旧库缺 provider_id 时仍可给出全局值。"""
     if pid is not None:
-        query += " AND provider_id = ?"
-        params += (pid,)
+        try:
+            rows = conn.execute('SELECT total_cost_usd, provider_id = ? ' + query, (pid, *params))
+        except sqlite3.OperationalError as error:
+            if 'no such column: provider_id' not in str(error):
+                raise
+        else:
+            total, current = initial, Decimal(0)
+            for value, matches in rows:
+                amount = _decimal_usd(value)
+                total += amount
+                if matches:
+                    current += amount
+            return total, current
+    rows = conn.execute('SELECT total_cost_usd ' + query, params)
+    return sum((_decimal_usd(v) for v, in rows), initial), None
+
+
+def today_totals(conn, pid, midnight, next_midnight, day, tail):
+    total, current = daily_amounts(
+        conn, "FROM proxy_request_logs WHERE created_at >= ? AND created_at < ? AND app_type = 'claude'",
+        (int(midnight), int(next_midnight)), pid, tail)
     try:
-        return sum((_decimal_usd(v) for v, in conn.execute(query, params)), Decimal(0))
-    except sqlite3.OperationalError as e:
-        if 'no such table: usage_daily_rollups' not in str(e):
-            raise
-        return Decimal(0)
+        rollup, provider = daily_amounts(
+            conn, "FROM usage_daily_rollups WHERE app_type = 'claude' AND date = ?", (day,), pid)
+    except sqlite3.OperationalError as error:
+        if 'no such table: usage_daily_rollups' not in str(error):
+            return None, None
+    else:
+        total += rollup
+        current = current + provider if current is not None and provider is not None else None
+    return _ledger_sum(total), _ledger_sum(current) if current is not None else None
 
 
 def relay_ledger(db, sid, st, now, midnight, next_midnight):
@@ -703,18 +712,12 @@ def relay_ledger(db, sid, st, now, midnight, next_midnight):
         day = time.strftime('%Y-%m-%d', time.localtime(now))   # 本地日期，与 rollup.date 同口径
         try:
             pid, lim = current_provider(conn)
-            cur = provider_today(conn, pid, midnight, next_midnight, day) if (pid and lim is not None) else None
-        except (sqlite3.OperationalError, ValueError):   # 无法可靠归属时隐藏限额
-            pid, lim, cur = None, None, None
-        today_all = conn.execute(
-            "SELECT total_cost_usd FROM proxy_request_logs "
-            "WHERE created_at >= ? AND created_at < ? AND app_type = 'claude'",
-            (int(midnight), int(next_midnight)))
-        today = sum((_decimal_usd(v) for v, in today_all), tail_today)
-        try:
-            today_global = _ledger_sum(today + daily_rollup(conn, day))
-        except sqlite3.OperationalError:
-            today_global = None
+        except (sqlite3.OperationalError, ValueError):
+            pid, lim = None, None
+        today_global, cur = today_totals(conn, pid if lim is not None else None,
+                                         midnight, next_midnight, day, tail_today)
+        if lim is not None and cur is None:
+            pid, lim = None, None
         total = _ledger_sum(cost)
         result = {
             'cost': total,

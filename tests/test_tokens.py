@@ -1763,6 +1763,23 @@ class DailyLimit(Base):
         c.close()
         return db
 
+    def test_daily_details_and_rollups_are_scanned_once(self):
+        now = int(time.time())
+        db = self.provider_db(now, rollup='0.005')
+        queries = []
+        connect = sqlite3.connect
+
+        def trace(*args, **kwargs):
+            c = connect(*args, **kwargs)
+            c.set_trace_callback(queries.append)
+            return c
+
+        with mock.patch.object(self.t.sqlite3, 'connect', trace):
+            result = self.t.relay_ledger(db, 'sess', {'unl': {}}, now, *self.t.day_bounds(now))
+        self.assertEqual((result['today_cur'], result['today_global']), (5.005, 42.005))
+        self.assertEqual(sum('created_at >=' in q for q in queries), 1, queries)
+        self.assertEqual(sum('FROM usage_daily_rollups' in q for q in queries), 1, queries)
+
     def test_half_cent_from_daily_rollup_is_preserved(self):
         now = int(time.time())
         db = self.provider_db(now, rollup='0.005')
@@ -1946,8 +1963,8 @@ class DailyLimit(Base):
         with contextlib.closing(sqlite3.connect(db)) as conn:
             conn.execute("update proxy_request_logs set total_cost_usd = '1.5e308' where request_id = 'b1'")
             with self.assertRaises(ValueError):
-                self.t.provider_today(conn, 'B', midnight, tomorrow,
-                                      time.strftime('%Y-%m-%d', time.localtime(now)))
+                self.t.today_totals(conn, 'B', midnight, tomorrow,
+                                    time.strftime('%Y-%m-%d', time.localtime(now)), self.t.Decimal(0))
 
     def test_legacy_providers_table_without_meta_column(self):
         """旧版 CC Switch 库的 providers 表没有 meta 列：回落读 limit_daily_usd 列，日限额照常
