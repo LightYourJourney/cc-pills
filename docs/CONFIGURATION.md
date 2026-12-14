@@ -13,7 +13,7 @@
 | `warn_at`, `bad_at`, `ctx_warn`, `ctx_bad`, `crit_at` | thresholds (percent used) |
 | `safe_margin` | columns reserved for Claude Code's own padding (default 4) |
 | `truncate_length` | trailing path segments kept for the directory (default 3) |
-| `status_page` | `on` checks status.claude.com during background refresh, about once a minute, ignoring `.curlrc`. `off` disables requests and the status indicator |
+| `status_page` | Defaults to `off` on both upgrades and new installs since 1.5.0. `on` checks status.claude.com during background refresh, about once a minute, ignoring `.curlrc`. `off` disables requests and the status indicator |
 | `cost_source` | Relay pricing defaults to `local`. Set `ccswitch` for the legacy read-only ledger |
 | `daily_budget_usd` | Optional positive daily budget in USD, up to six integer and two fractional digits |
 | `model_price` | Repeatable model ID and five nonnegative prices, each up to six integer and nine fractional digits |

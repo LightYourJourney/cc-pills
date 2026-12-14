@@ -200,7 +200,7 @@ CTX_BAD=90               # ctx 已用 ≥ 此值 → 红
 CRIT_AT=95               # 额度已用 ≥ 此值 → 强红；ctx 还要同时 ≥ CTX_BAD（T_CRIT；只有 tokyo-glass 与红色有别）
 PILL_STYLE=tint          # 胶囊风格：tint cool jewel glass mono pastel tokyo-glass（见 statusline-theme.py STYLES）
 PILL_CHROMA=12           # tint 风格的淡染彩度（0 = 所有胶囊同一底色）
-STATUS_PAGE=on           # on | off：是否定时请求 status.claude.com（off 时零网络请求、不显示服务状态）
+STATUS_PAGE=off           # on | off：是否定时请求 status.claude.com（off 时零网络请求、不显示服务状态）
 STATUS_TTL=60            # claude 状态页拉取间隔（秒）
 STATUS_STALE=600         # 状态缓存超过此秒数未更新 → 整项隐藏（宁缺勿假）
 STATUS_URL=https://status.claude.com/api/v2/status.json
@@ -215,7 +215,7 @@ PALETTE_V=5              # 色板缓存格式版本：theme.py 新增 / 改名�
                          # v5：新增 X_*（256 色复核后的备用色号）
 JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
-TOK_V=6                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
+TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
 TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
@@ -320,6 +320,23 @@ fnv64() {
   done
   printf -v PK '%016x' "$h"
 }
+
+# 默认目录兼容已有路径。自定义 Claude 根在 cd 前钉住，刷新和渲染使用同一命名空间。
+case ${CLAUDE_CONFIG_DIR:-} in ''|/*) ;; *) CLAUDE_CONFIG_DIR=${PWD%/}/$CLAUDE_CONFIG_DIR ;; esac
+scope=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+while [ "${scope%/}" != "$scope" ] && [ "$scope" != "/" ]; do scope=${scope%/}; done
+scoped=0
+if [ "$scope" != "$HOME/.claude" ]; then
+  fnv64 "$scope"
+  scoped=1
+  if [ -n "${CLAUDE_SL_TMP:-}" ]; then
+    if [ "$SLT_OK" = 1 ]; then SLT="$SLT/profile-$PK"; else SLT=""; fi
+  else
+    SLT="$SLT-profile-$PK"
+  fi
+  SLT_OK=0
+  root_ok "$SLT" && SLT_OK=1
+fi
 
 # 常规 ID 保留原名。特殊 ID 只用小写 ASCII，避免路径分隔、大小写与 Unicode 归一化混用。
 session_key() {
@@ -566,7 +583,7 @@ if [ "${1:-}" = "--refresh" ]; then
   session_key "$sid"
   # 私有缓存目录：默认位置不存在则创建（0700）；已存在但不是我们的就整轮放弃写缓存。
   # 显式 CLAUDE_SL_TMP 也要求目录存在且属于本人（预览 / 测试会自己建好）。
-  if [ -z "${CLAUDE_SL_TMP:-}" ] && [ "$SLT_OK" != 1 ]; then
+  if [ -n "$SLT" ] && [ "$SLT_OK" != 1 ] && { [ "$scoped" = 1 ] || [ -z "${CLAUDE_SL_TMP:-}" ]; }; then
     mkdir -m 700 "$SLT" 2>/dev/null
     root_ok "$SLT" && SLT_OK=1
   fi
@@ -601,7 +618,7 @@ if [ "${1:-}" = "--refresh" ]; then
   # 避免跨文件系统并发拷贝与整段重扫。只搬自己的普通文件（非符号链接），目标已存在则不覆盖。
   tokf0="${SLT}/claude-sl-tok-${skey}.cache"
   if [ -n "$sid" ] && [ "$sid" != "-" ]; then
-    if [ -z "${CLAUDE_SL_TMP:-}" ] && [ "$SLT" != "/tmp" ] && [ -d /tmp ] && [ "$skey" = "$sid" ]; then
+    if [ -z "${CLAUDE_SL_TMP:-}" ] && [ "$scoped" = 0 ] && [ "$SLT" != "/tmp" ] && [ -d /tmp ] && [ "$skey" = "$sid" ]; then
       for f in "claude-sl-tok-${skey}.cache" "claude-sl-tok-${skey}.cache.ts" \
                "claude-sl-skip-${skey}" "claude-statusline-${skey}.json"; do
         src="/tmp/$f"; dst="$SLT/$f"

@@ -15,7 +15,7 @@
 #                         #   tokyo-glass  B/C/D 融合：Tokyo Night 冷色 + 近背景玻璃胶囊 + 三级层级
 #                         # 并排预览（在 iTerm 里直接运行）：bash tools/preview.sh [风格 ...]
 # pill_chroma = 12        # 仅 tint：淡染彩度，取值 0–40，0 = 所有胶囊同一底色；越大越有色（建议 ≤ 20）
-# status_page = on        # on | off：是否每分钟请求 status.claude.com；off = 零网络请求、不显示服务状态
+# status_page = off        # on | off：是否每分钟请求 status.claude.com；off = 零网络请求、不显示服务状态
 
 # ── 中转站费用（订阅模式继续使用 Claude Code 的等价费用）────────────────
 # cost_source = local     # 默认本地计算。显式改成 ccswitch 才使用旧账本

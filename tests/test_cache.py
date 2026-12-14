@@ -1723,3 +1723,20 @@ class X256SemanticColors(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class ProfileIsolation(unittest.TestCase):
+    def test_unset_status_page_is_off_and_profiles_do_not_share_state(self):
+        with Sandbox() as sb:
+            os.remove(os.path.join(sb.cfg, 'claude-statusline.conf'))
+            roots = []
+            for name in ('one', 'two'):
+                env = dict(sb.env, CLAUDE_CONFIG_DIR=os.path.join(sb.home, name))
+                args = ['bash', SCRIPT]
+                facts = dict(line.split('=', 1) for line in subprocess.check_output(
+                    args + ['--facts'], env=env, text=True).splitlines() if '=' in line)
+                self.assertEqual(facts['status_page'], 'off')
+                roots.append(facts['slt'])
+                subprocess.run(args + ['--refresh', sb.repo, '-', 'same'], env=env, check=True, timeout=15)
+                self.assertTrue(os.path.isdir(roots[-1]))
+                self.assertFalse(os.path.exists(os.path.join(roots[-1], 'claude-sl-status.try')))
+            self.assertNotEqual(roots[0], roots[1])

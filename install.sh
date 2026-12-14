@@ -78,7 +78,7 @@ check_deps() {
   fi
   # curl 只在 status_page = on 时用到（见 README），缺了只提示，不拦安装
   command -v curl >/dev/null 2>&1 || \
-    echo "提示：未找到 curl；status_page = on（默认）时状态页不可用，可设 status_page = off" >&2
+    echo "提示：未找到 curl；status_page = on时状态页不可用，可设 status_page = off" >&2
   local major=${BASH_VERSINFO[0]} minor=${BASH_VERSINFO[1]}
   if [ $((major * 100 + minor)) -lt $(( ${bash_min%%.*} * 100 + ${bash_min#*.} )) ]; then
     # 判的是运行本安装器的 bash：PATH 前面是自带 3.2 时，装了 Homebrew bash 也要显式用它跑

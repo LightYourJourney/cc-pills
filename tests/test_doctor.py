@@ -251,6 +251,10 @@ class DoctorSandbox:
         with open(os.path.join(self.cfg, 'claude-statusline.conf'), 'a') as f:
             f.write('\ncost_source = ccswitch\n')
 
+    def enable_status_page(self):
+        with open(os.path.join(self.cfg, 'claude-statusline.conf'), 'a') as f:
+            f.write('status_page = on\n')
+
     def healthy(self, relay=False, tok_age=0):
         """健康态：装好副本、settings 两个键、私有缓存目录、新鲜色板与 token 缓存。"""
         self.install()
@@ -1047,6 +1051,7 @@ class Doctor(unittest.TestCase):
         """19 位以上的数字进 $((10#…)) 会溢出回绕（2**64+now 回绕成 now，被当成刚写的合法时间戳），
         进 [ -gt ] 则报 integer expression expected。四处时间戳都要在算术之前按损坏判掉。"""
         self.sb.healthy()
+        self.sb.enable_status_page()
         now = int(time.time())
         wrap = 2**64 + now                                   # 回绕后恰好是「现在」
         with open(os.path.join(self.sb.cache, 'claude-sl-tok-doctor.cache.ts'), 'w') as f:
@@ -1122,6 +1127,7 @@ class Doctor(unittest.TestCase):
 
     def test_fresh_status_cache_passes(self):
         self.sb.healthy()
+        self.sb.enable_status_page()
         p = os.path.join(self.sb.cache, 'claude-sl-status.cache')
         with open(p, 'w') as f:
             f.write(f'{int(time.time())}\tminor\n')
@@ -1131,6 +1137,7 @@ class Doctor(unittest.TestCase):
 
     def test_stale_status_cache_warns(self):
         self.sb.healthy()
+        self.sb.enable_status_page()
         p = os.path.join(self.sb.cache, 'claude-sl-status.cache')
         with open(p, 'w') as f:
             f.write(f'{int(time.time()) - STATUS_STALE - 60}\tminor\n')
@@ -1141,6 +1148,7 @@ class Doctor(unittest.TestCase):
 
     def test_corrupt_status_cache_warns(self):
         self.sb.healthy()
+        self.sb.enable_status_page()
         p = os.path.join(self.sb.cache, 'claude-sl-status.cache')
         with open(p, 'w') as f:
             f.write('garbage\n')
@@ -1151,6 +1159,7 @@ class Doctor(unittest.TestCase):
 
     def test_unknown_status_indicator_warns_even_when_fresh(self):
         self.sb.healthy()
+        self.sb.enable_status_page()
         with open(os.path.join(self.sb.cache, 'claude-sl-status.cache'), 'w') as f:
             f.write(f'{int(time.time())}\tunexpected\n')
         self.assertEqual(self.sb.status(self.sb.run(), '缓存/状态页'), 'WARN')
@@ -1168,6 +1177,7 @@ class Doctor(unittest.TestCase):
 
     def test_status_cache_directory_warns(self):
         self.sb.healthy()
+        self.sb.enable_status_page()
         os.makedirs(os.path.join(self.sb.cache, 'claude-sl-status.cache'))
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/状态页'), 'WARN')
@@ -1175,6 +1185,7 @@ class Doctor(unittest.TestCase):
 
     def test_status_cache_without_indicator_warns(self):
         self.sb.healthy()
+        self.sb.enable_status_page()
         p = os.path.join(self.sb.cache, 'claude-sl-status.cache')
         with open(p, 'w') as f:
             f.write(f'{int(time.time())}\t\n')
@@ -2730,6 +2741,7 @@ class Doctor(unittest.TestCase):
         """时钟回拨产生的未来时间戳：渲染侧 not_future 按 0（陈旧）处理并隐藏派生项与服务状态，
         doctor 也必须报 WARN，不能报 PASS 或打印负秒数。"""
         env = self.sb.healthy()
+        self.sb.enable_status_page()
         future = int(time.time()) + 3600
         with open(os.path.join(self.sb.cache, 'claude-sl-tok-doctor.cache.ts'), 'w') as f:
             f.write(f'{future}\n')
@@ -2747,6 +2759,7 @@ class Doctor(unittest.TestCase):
     def test_unreadable_caches_report_cleanly_without_stderr(self):
         """不可读的色板 / token / 状态页缓存不泄漏 stderr 报错，且报可读 WARN。"""
         self.sb.healthy()
+        self.sb.enable_status_page()
         tc = os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache')
         tok = os.path.join(self.sb.cache, 'claude-sl-tok-doctor.cache')
         stf = os.path.join(self.sb.cache, 'claude-sl-status.cache')
@@ -2859,6 +2872,7 @@ class Doctor(unittest.TestCase):
         """curl 只有状态页用：没有 curl 而 status_page = on 是 WARN；配了 off 就不需要它（SKIP）；
         有 curl 是 PASS。"""
         self.sb.healthy()
+        self.sb.enable_status_page()
         nocurl = self.sb.minimal_path()
         self.assertFalse(os.path.exists(os.path.join(nocurl, 'curl')), '前提：临时 bin 里没有 curl')
         r = self.sb.run(env={'PATH': nocurl})

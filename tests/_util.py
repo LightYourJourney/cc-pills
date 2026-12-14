@@ -144,7 +144,7 @@ class Sandbox:
         conf = '\n'.join(l for l in conf.split('\n')
                          if not re.match(r'\s*(pill_style|theme|status_page)\s*=', l))
         with open(os.path.join(self.cfg, 'claude-statusline.conf'), 'w') as f:
-            f.write(conf + f'\ntheme = dracula\npill_style = {self.style}\n{self.conf_extra}\n')
+            f.write(conf + f'\nstatus_page = on\ntheme = dracula\npill_style = {self.style}\n{self.conf_extra}\n')
         self.now = int(time.time())
         self.set_status(self.status)
         self.env = {k: v for k, v in sandbox_git_env(os.environ).items()

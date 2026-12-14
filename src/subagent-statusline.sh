@@ -75,6 +75,15 @@
 umask 077                                    # 状态文件只给本人读写
 # 显式 CLAUDE_SUBAGENT_SL_STATE 最高优先；否则与主栏共用私有根，让
 # CLAUDE_SL_TMP（预览 / 测试）只设一处就能同时隔离两套缓存。
+fnv64() {
+  local LC_ALL=C k=$1 h=-3750763034362895579 i c
+  for (( i = 0; i < ${#k}; i++ )); do
+    printf -v c '%d' "'${k:i:1}"
+    h=$(( (h ^ (c & 255)) * 1099511628211 ))
+  done
+  printf -v PK '%016x' "$h"
+}
+
 state_ok=0; make_root=0
 if [ -n "${CLAUDE_SUBAGENT_SL_STATE:-}" ]; then
   STATE=$CLAUDE_SUBAGENT_SL_STATE; state_ok=1   # 显式文件：父目录由调用方负责
@@ -85,6 +94,19 @@ else
   else
     t=${TMPDIR:-/tmp}; t=${t%/}
     sroot="$t/claude-sl-${UID:-0}"; make_root=1
+  fi
+  scope=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+  case $scope in /*) ;; *) scope=${PWD%/}/$scope ;; esac
+  while [ "${scope%/}" != "$scope" ] && [ "$scope" != "/" ]; do scope=${scope%/}; done
+  if [ "$scope" != "$HOME/.claude" ]; then
+    fnv64 "$scope"
+    if [ "$make_root" = 1 ]; then
+      sroot="$sroot-profile-$PK"
+    elif [ -d "$sroot" ] && [ ! -L "$sroot" ] && [ -O "$sroot" ]; then
+      sroot="$sroot/profile-$PK"; make_root=1
+    else
+      sroot=""
+    fi
   fi
   STATE="$sroot/claude-subagent-sl-${UID:-0}.json"
   [ "$make_root" = 1 ] && [ "${1:-}" != --facts ] && [ ! -d "$sroot" ] && mkdir -m 700 "$sroot" 2>/dev/null

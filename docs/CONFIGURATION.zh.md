@@ -13,7 +13,7 @@
 | `warn_at`、`bad_at`、`ctx_warn`、`ctx_bad`、`crit_at` | 已用百分比阈值 |
 | `safe_margin` | 预留给 Claude Code 自身边距的列数（默认 4） |
 | `truncate_length` | 目录保留的末尾段数（默认 3） |
-| `status_page` | `on` 在后台刷新时请求 status.claude.com，间隔约一分钟，忽略 `.curlrc`。`off` 关闭请求及显示 |
+| `status_page` | 从 1.5.0 起，升级和新装均默认 `off`。`on` 在后台刷新时请求 status.claude.com，间隔约一分钟，忽略 `.curlrc`。`off` 关闭请求及显示 |
 | `cost_source` | 中转站默认 `local`，设为 `ccswitch` 手动切回旧版只读账本 |
 | `daily_budget_usd` | 本地每日预算，正数，最多六位整数和两位小数。默认不设置 |
 | `model_price` | 模型 ID 及五个非负单价，每项最多六位整数和九位小数。可重复配置 |
