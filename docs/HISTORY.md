@@ -915,3 +915,32 @@ DECISIONS.md 为准。
 - 按初次用量事件的时间计价，支持带生效时间的调价、预算时区、查看与清除历史。已统计的日志删除后保留当日摘要，支持补价与恢复去重。
 - 标注本地估算、含估算的账本金额和全库范围。存疑超额与明确达到预算分别提示。近期速率与窗口均速冲突时先提示「偏快」。
 - 增加统一管理入口、显式设置合并与主栏快照恢复。AgentRow 仍为 0.1.11，新增 2.1.346 隔离市场的升级和回退测试。
+
+## 2026-12-15 v1.3.0 以来两轴审查修复
+
+范围 `v1.3.0..ed7b9a6`，857 项测试全过。规范轴对照 `.github/workflows/tests.yml`、`run_tests.sh`、
+README 与 DECISIONS，另加 Fowler 坏味道基线；规格轴对照 DECISIONS（1.4.0–1.5.0 各条）、HISTORY
+发布记录与 ACCOUNTING / CONFIGURATION 文档；同时并入了同范围独立 `/code-review` 的发现。
+
+### 发现与处理
+
+| 轴 / 区域 | 发现 | 处理 |
+|---|---|---|
+| 规范 + 规格 | `--facts` 新增 `cost_source` 但首行仍是 3、doctor `FACTS_V=3`，旧副本会被误认为有效自述；`cost_source` 不在必填键里 | 自述升到 4（两个脚本 + doctor），加入必填键，补缺键回落用例 |
+| 规范 | `test_cache` 子进程调用无超时；`runpy` 加载 history 模块重复两处；`fnv64` 重复未记入清单；安装文件名单三处 / `VERIFIED` 与 CI 版本两处各抄一份；tokens 字段注释缺新键；README 目录缺 `tools/manage.py`；`install.sh` curl 提示丢空格 | 加超时；抽 `history_module()`；fnv64 记入 DECISIONS 重复清单；补一致性测试；补注释与两版 README；恢复空格 |
+| 规格 | `manage.py` 安装 / 更新 / 回滚插件前不检查旧面板（违反「旧面板与插件仍须二选一」） | 检查 `subagent-statusline.sh` 与 `subagentStatusLine`，存在则拒绝并给出停用方式；补用例 |
+| 规格 | `statusline-history.py` 有晚于消息时刻的自定义价事件时直接返回该未来价并标 `?`，不查内置历史价 | 未来事件只作兜底，先查内置目录；补用例 |
+| 规格 | 无权限或扫描中消失的日志让整日合计变 `计价异常`（应只计可读日志） | 按文件跳过 `OSError`，不再拖垮整日；补用例 |
+| code-review | 自定义配置目录 + 显式 `CLAUDE_SL_TMP` 下 profile 子目录未建时 `--history` 静默退出 1 | `--history` 在父根安全时创建 profile 子目录；补用例 |
+| code-review | ccswitch 库缺失 / 不可读时缓存无 `rcost`，界面永久显示「计算中」 | 「计算中」只在本版缓存尚未写出时显示；补用例 |
+| code-review | 损坏的 `today.json` 让 `expire` / History 抛 `KeyError`；`expire` 报错信息未列 `expire`；未传 `data=` 时不清理过期日文件 | 校验日文件字段并删除坏文件；报错列全子命令；过期清理按 `data=` 省略时的默认根；补用例 |
+| code-review | 刷新无 transcript 时 `tp=-` 哨兵被工作目录里的 `-` 文件干扰；跨日清理漏掉 `r_state` / `r_alert` | 显式识别 `-`；跨日一并清除；补用例 |
+
+### 阶段
+
+| 阶段 | 提交 | 测试（累计） | 备注 |
+|---|---|---|---|
+| Python 计价与历史 | 7cd60be | 850（新增 4） | 费率回退、坏日文件、不可读日志、过期清理 |
+| 主栏与 doctor | e72f931 | 855（新增 5） | 自述版本 4、`--history` 守卫、`tp=-`、跨日状态、「计算中」、提示文案、超时 |
+| 插件管理与清单一致 | ed7b9a6 | 857（新增 2） | 二选一检查、安装清单与 CI 版本一致性测试、重复清单与 README 目录 |
+| 记录 | 见本提交 | — | 本条目与 DECISIONS 两处补充 |
