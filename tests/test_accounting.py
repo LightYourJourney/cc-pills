@@ -348,6 +348,15 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(result.get('rtoday'), '0.0000')
         self.assertNotIn('dout', result)
 
+    def test_conflict_still_disables_budget_when_selected_copy_is_zero(self):
+        self.write('cfg/projects/a/main.jsonl', [self.row('m'), self.row('reliable', count=500000)])
+        self.write('cfg/projects/b/other.jsonl', [self.row('m', model='zero-alias', count=0)])
+        result = self.local('budget=3')
+        self.assertEqual(result.get('rtoday'), '2.0000')
+        self.assertEqual(result.get('rpartial'), 'day')
+        self.assertNotIn('rlimit', result)
+        self.assertNotIn('dout', result)
+
     def test_zero_start_in_another_file_keeps_original_day_and_model(self):
         self.write('cfg/projects/a/main.jsonl',
                    [fixtures.line('m', 0, 0, None, iso_utc(self.start - 1))])

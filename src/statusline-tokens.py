@@ -883,7 +883,7 @@ def local_today(st, day, prices, scan_budget):
         winner = copies[-1][3]                     # fork_usage 已按优先级排序，最后一个提供读数
         stamps = [copy[2][U_TS] for copy in copies if copy[2][U_TS] >= 0]
         if not stamps:
-            partial |= any(row[U_IN:U_CW+1])
+            partial |= conflict or any(row[U_IN:U_CW+1])
             continue
         first = min(stamps)
         if day[0] <= first < day[1]:
@@ -895,6 +895,7 @@ def local_today(st, day, prices, scan_budget):
     priced = False
     for _, row, conflict in prices.retain(retained, sources, quality):
         if not any(row[U_IN:U_CW+1]):
+            partial |= conflict
             continue
         amount, estimated_price = local_quote(row, prices)
         unsure = estimated_price or conflict or bool(row[U_INCOMPLETE])
