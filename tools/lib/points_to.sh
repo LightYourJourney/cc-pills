@@ -6,6 +6,9 @@ settings_object() {
 }
 
 # 只校验本工具关心的已知字段，不用 settings 里的命令或 shell 解释 JSON。
+# Keep these string literals lexically ASCII: macOS Bash 3.2 sources this file before
+# points_to can switch LC_ALL to C. In EUC-JP/GB2312 a raw UTF-8 message can consume
+# its closing quote. Octal literals preserve the emitted UTF-8 diagnostics.
 # Claude Code: https://code.claude.com/docs/en/settings-reference#statusline
 read_settings_command() {  # <settings.json> <键> [jq 路径] → SL_CMD / SL_ERR
   local result
@@ -24,18 +27,18 @@ read_settings_command() {  # <settings.json> <键> [jq 路径] → SL_CMD / SL_E
       elif $k == "statusLine" and has("hideVimModeIndicator") and
            (.hideVimModeIndicator | type) != "boolean" then "vim"
       else "ok\n" + .command end
-    end' "$1" 2>/dev/null) || { SL_ERR="无法读取配置键"; return 2; }
+    end' "$1" 2>/dev/null) || { SL_ERR=$'\346\227\240\346\263\225\350\257\273\345\217\226\351\205\215\347\275\256\351\224\256'; return 2; }
   case $result in
     missing) return 1 ;;
     ok$'\n'*) SL_CMD=${result#*$'\n'}; return 0 ;;
-    object) SL_ERR="需要 JSON 对象" ;;
-    type) SL_ERR='type 必须为 "command"' ;;
-    command) SL_ERR="command 不是字符串" ;;
-    empty) SL_ERR="command 不能为空或包含 NUL" ;;
-    padding) SL_ERR="padding 必须是数字" ;;
-    refresh) SL_ERR="refreshInterval 必须是不小于 1 的数字" ;;
-    vim) SL_ERR="hideVimModeIndicator 必须是布尔值" ;;
-    *) SL_ERR="无法读取配置键" ;;
+    object) SL_ERR=$'\351\234\200\350\246\201 JSON \345\257\271\350\261\241' ;;
+    type) SL_ERR=$'type \345\277\205\351\241\273\344\270\272 "command"' ;;
+    command) SL_ERR=$'command \344\270\215\346\230\257\345\255\227\347\254\246\344\270\262' ;;
+    empty) SL_ERR=$'command \344\270\215\350\203\275\344\270\272\347\251\272\346\210\226\345\214\205\345\220\253 NUL' ;;
+    padding) SL_ERR=$'padding \345\277\205\351\241\273\346\230\257\346\225\260\345\255\227' ;;
+    refresh) SL_ERR=$'refreshInterval \345\277\205\351\241\273\346\230\257\344\270\215\345\260\217\344\272\216 1 \347\232\204\346\225\260\345\255\227' ;;
+    vim) SL_ERR=$'hideVimModeIndicator \345\277\205\351\241\273\346\230\257\345\270\203\345\260\224\345\200\274' ;;
+    *) SL_ERR=$'\346\227\240\346\263\225\350\257\273\345\217\226\351\205\215\347\275\256\351\224\256' ;;
   esac
   return 2
 }
@@ -46,9 +49,9 @@ script_access() {  # <安装副本> → SCRIPT_ACCESS / SCRIPT_MODE
   SCRIPT_ACCESS=""; SCRIPT_MODE=""
   [ -f "$1" ] || return 0
   if [ ! -r "$1" ]; then
-    SCRIPT_ACCESS="脚本存在但不可读（权限）"; SCRIPT_MODE=u+r
+    SCRIPT_ACCESS=$'\350\204\232\346\234\254\345\255\230\345\234\250\344\275\206\344\270\215\345\217\257\350\257\273\357\274\210\346\235\203\351\231\220\357\274\211'; SCRIPT_MODE=u+r
   elif [ "${PT_DIRECT:-0}" = 1 ] && [ ! -x "$1" ]; then
-    SCRIPT_ACCESS="直接调用但脚本不可执行（权限）"; SCRIPT_MODE=u+x
+    SCRIPT_ACCESS=$'\347\233\264\346\216\245\350\260\203\347\224\250\344\275\206\350\204\232\346\234\254\344\270\215\345\217\257\346\211\247\350\241\214\357\274\210\346\235\203\351\231\220\357\274\211'; SCRIPT_MODE=u+x
   fi
 }
 
