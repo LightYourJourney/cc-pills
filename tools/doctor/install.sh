@@ -128,11 +128,11 @@ elif [ ! -f "$CONF" ]; then
 elif [ "$CFG_READABLE" = 0 ]; then
   res WARN 安装/配置文件 "$CONF 存在但不可读；渲染会静默改用内置默认，状态栏照常工作" "chmod 600 \"$CONF\""
 elif [ -n "$CFG_UNKNOWN" ] && [ -n "$CFG_BAD" ]; then
-  res WARN 安装/配置文件 "存在未知键（${CFG_UNKNOWN# }）与非法值（${CFG_BAD# }），均会被静默忽略" "核对 config/claude-statusline.conf.example"
+  res WARN 安装/配置文件 "存在未知键（${CFG_UNKNOWN# }）与非法值（${CFG_BAD# }），均不会生效" "核对 config/claude-statusline.conf.example"
 elif [ -n "$CFG_UNKNOWN" ]; then
   res WARN 安装/配置文件 "这些键不认识、会被静默忽略：$CFG_UNKNOWN" "删掉它们，或核对 config/claude-statusline.conf.example"
 elif [ -n "$CFG_BAD" ]; then
-  res WARN 安装/配置文件 "这些键的值不合法、会被静默忽略：$CFG_BAD" "核对 config/claude-statusline.conf.example 里的可选值"
+  res WARN 安装/配置文件 "这些键的值不合法，不会生效：$CFG_BAD" "核对 config/claude-statusline.conf.example 里的可选值"
 else
   res PASS 安装/配置文件 "可解析：theme=$C_THEME pill_style=$C_STYLE status_page=$C_PAGE"
 fi

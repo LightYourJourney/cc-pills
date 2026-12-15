@@ -7,6 +7,7 @@ import os
 import stat
 from pathlib import Path
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -88,6 +89,8 @@ def private_json(path):
 
 def settings_entry(dest, stage):
     path = dest / 'settings.json'
+    if path.is_symlink():
+        raise ValueError('settings.json 是符号链接，--configure 不改写它，请手动加入 statusLine')
     before = identity(path)
     obj = private_json(path) if before else {}
     if not isinstance(obj, dict):
@@ -100,7 +103,7 @@ def settings_entry(dest, stage):
     obj['statusLine'] = {'type': 'command', 'command': COMMAND}
     new = stage / 'settings.json'
     new.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    new.chmod(0o600)
+    new.chmod(stat.S_IMODE(before[4]) if before else 0o600)   # 已有文件保留权限位，新建才用 0600
     old = stage / 'settings.json.old'
     if before:
         os.link(path, old)
@@ -149,6 +152,11 @@ def restore(dest):
     for group in (previous, current):
         if not isinstance(group, dict) or not set(CORE) <= group.keys() <= set(SCRIPTS):
             raise ValueError('快照不完整')
+    # 面板脚本已被用户删掉（停用旧面板）：视为已停用，不装回来也不拒绝；悬空链接另算（lexists）
+    panel = 'subagent-statusline.sh'
+    if panel in current and not os.path.lexists(dest / panel):
+        previous.pop(panel, None)
+        current.pop(panel)
     for name in previous.keys() | current.keys():
         dst = dest / name
         if dst.is_symlink() or (name in current and (not dst.is_file() or sha(dst) != current[name])) or (
@@ -193,29 +201,38 @@ def install(repo, dest, cfg, names, configure=False, remove=None):
                 dst.unlink()
         snapshot(dest, stage, names, remove)
     except BaseException:
-        for dst, old, before, after in reversed(applied):
-            try:
-                current = identity(dst)
-                if current == before:
-                    continue
-                if current != after:
-                    raise OSError('目标在安装期间被修改，保留现场')
-                if before is None:
-                    dst.unlink()
-                else:
-                    os.replace(old, dst)
-            except OSError as error:
-                keep = True
-                report(f'回滚失败：{dst}，{error}，恢复目录 {stage}', sys.stderr)
-        if created:
-            before, template = created
-            try:
-                if identity(cfg) == before and cfg.read_bytes() == template and identity(cfg) == before:
-                    cfg.unlink()
-                elif os.path.lexists(cfg):
-                    report(f'配置已变化，保留：{cfg}', sys.stderr)
-            except OSError as error:
-                report(f'未能回滚示例配置：{error}', sys.stderr)
+        # 回滚途中再来一次 Ctrl-C 会留下混合版本：先忽略 SIGINT，回滚完恢复（非主线程里 signal 会抛 ValueError）
+        try:
+            previous_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except ValueError:
+            previous_handler = None
+        try:
+            for dst, old, before, after in reversed(applied):
+                try:
+                    current = identity(dst)
+                    if current == before:
+                        continue
+                    if current != after:
+                        raise OSError('目标在安装期间被修改，保留现场')
+                    if before is None:
+                        dst.unlink()
+                    else:
+                        os.replace(old, dst)
+                except OSError as error:
+                    keep = True
+                    report(f'回滚失败：{dst}，{error}，恢复目录 {stage}', sys.stderr)
+            if created:
+                before, template = created
+                try:
+                    if identity(cfg) == before and cfg.read_bytes() == template and identity(cfg) == before:
+                        cfg.unlink()
+                    elif os.path.lexists(cfg):
+                        report(f'配置已变化，保留：{cfg}', sys.stderr)
+                except OSError as error:
+                    report(f'未能回滚示例配置：{error}', sys.stderr)
+        finally:
+            if previous_handler is not None:
+                signal.signal(signal.SIGINT, previous_handler)
         raise
     finally:
         if not keep:

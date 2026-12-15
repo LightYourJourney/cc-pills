@@ -839,6 +839,160 @@ class Install(unittest.TestCase):
                     else:
                         self.assertEqual(got, 0 if self.run_real(cmd, env) else 2, cmd)
 
+    def bash_only_script_env(self):
+        """已安装的脚本换成只有 bash / zsh 能跑的版本（数组赋值在 dash 里是语法错误），返回 (home_dest, env)。"""
+        home_dest = os.path.join(self.d, '.claude')
+        os.makedirs(home_dest, exist_ok=True)
+        env = dict(self.env, HOME=self.d, CLAUDE_CONFIG_DIR=home_dest)
+        self.assertEqual(self.run_sh(env=env).returncode, 0)
+        fake = os.path.join(home_dest, 'statusline-command.sh')
+        with open(fake, 'w') as f:
+            # x=(…)：dash 语法错误；$((1 + 1))：zsh forcefloat 下不等于 2；跨行双引号：zsh cshjunkiequotes 报错；
+            # echo k=1：bash -k 下 k=1 进了环境、echo 什么也不打；-t / onecmd / stdin 类选项下脚本后半段不执行
+            f.write('#!/bin/bash\nx=(RAN)\ny=$((1 + 1)); [ "$y" = 2 ] || exit 1\nz="a\nb"\n'
+                    '[ -n "$(echo k=1)" ] || exit 1\necho "${x[*]}"\n')
+        os.chmod(fake, 0o755)
+        return home_dest, env
+
+    def real_run(self, cmd, env, shell='/bin/sh'):
+        r = subprocess.run([shell, '-c', cmd], capture_output=True, text=True, env=env, cwd=self.d, timeout=20,
+                           stdin=subprocess.DEVNULL)
+        return r.stdout.split() == ['RAN']
+
+    def test_points_to_direct_script_needs_an_interpreter_that_can_run_bash(self):
+        """解释器直接跑脚本路径：bash、zsh 能跑；dash 语法错误；认不出是谁的 sh 不猜。
+        sh 按它实际链接到谁判。sh -c 'bash 路径' / dash -c 'bash 路径' / dash -c '路径' 不受影响。"""
+        home_dest, env = self.bash_only_script_env()
+        P = '~/.claude/statusline-command.sh'
+        for a in (P, '"$HOME/.claude/statusline-command.sh"'):
+            yes = [f'bash {a}', f'/bin/bash {a}', f'bash -e {a}']
+            no = [f'dash {a}', f'/bin/dash {a}']
+            if self.real_shells('zsh'):
+                yes.append(f'zsh {a}')
+            for cmd in yes:
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(self.points_to(cmd, home_dest, env=env), 0, cmd)
+                    self.assertTrue(self.real_run(cmd, env), cmd)
+            for cmd in no:
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(self.points_to(cmd, home_dest, env=env), 2, cmd)
+                    if shutil.which('dash') and cmd.startswith('dash'):
+                        self.assertFalse(self.real_run(cmd, env), cmd)
+        for cmd in (f"sh -c 'bash {P}'", f"dash -c 'bash {P}'", f"dash -c '{P}'", f"sh -c '{P}'"):
+            with self.subTest(cmd=cmd):
+                if cmd.startswith('dash') and not shutil.which('dash'):
+                    continue
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 0, cmd)
+                self.assertTrue(self.real_run(cmd, env), cmd)
+        # sh 链接到谁就按谁判：bash 放行，dash 与认不出的（mksh）判不明
+        for name, target, want in (('b', '/bin/bash', 0), ('d', shutil.which('dash'), 2),
+                                   ('u', os.path.join(self.d, 'nope', 'mksh'), 2)):
+            if target is None or (name != 'u' and not os.path.exists(target)):
+                continue
+            os.makedirs(os.path.join(self.d, name))
+            sh = os.path.join(self.d, name, 'sh')
+            os.symlink(target, sh)
+            cmd = f'{sh} {P}'
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), want, cmd)
+                if name != 'u':
+                    self.assertEqual(self.real_run(cmd, env), want == 0, cmd)
+        # 本机的 sh：判 0 就必须跑得到
+        got = self.points_to(f'sh {P}', home_dest, env=env)
+        self.assertTrue(got == 2 or self.real_run(f'sh {P}', env), 'sh 路径 判成指向，实跑却跑不到')
+
+    def test_points_to_script_path_breaks_on_options_that_dash_c_tolerates(self):
+        """bash 的 -t / -k / -o onecmd / -o keyword，zsh 的 -t 与 -o cshjunkiequotes / shinstdin / stdin /
+        onecmd / singlecommand / forcefloat（大小写、下划线、+o no… 取反都算）：-c 时不坏，
+        跑脚本路径时坏。逐条用真实 shell 对照；+ 号形式、-c 形式判定不变。"""
+        home_dest, env = self.bash_only_script_env()
+        P = '~/.claude/statusline-command.sh'
+        bad = ['bash -t', 'bash -k', 'bash -ek', 'bash -o onecmd', 'bash -o keyword', 'bash -eo keyword']
+        good = ['bash +t', 'bash +k', 'bash +o onecmd', 'bash +o keyword', 'bash -o posix']
+        if self.real_shells('zsh'):
+            bad += ['zsh -t', 'zsh -o cshjunkiequotes', 'zsh -o shinstdin', 'zsh -o stdin', 'zsh -o onecmd',
+                    'zsh -o singlecommand', 'zsh -o forcefloat', 'zsh -o FORCE_FLOAT', 'zsh -o csh_junkie_quotes',
+                    'zsh +o noforcefloat', 'zsh +o no_onecmd']
+            good += ['zsh +t', 'zsh +o forcefloat', 'zsh -o noforcefloat', 'zsh -o nostdin', 'zsh -o autocd',
+                     'zsh -o pipefail']
+        for opts in bad:
+            for a in (P, f'"{P}"'):
+                cmd = f'{opts} {a}'
+                with self.subTest(cmd=cmd):
+                    self.assertEqual(self.points_to(cmd, home_dest, env=env), 2, cmd)
+                    self.assertFalse(self.real_run(cmd, env), f'shell 居然跑到了：{cmd}')
+            # -c 的判定不变
+            cmd = f"{opts} -c '{P}'"
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 0, cmd)
+                self.assertTrue(self.real_run(cmd, env), cmd)
+        for opts in good:
+            cmd = f'{opts} {P}'
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 0, cmd)
+                self.assertTrue(self.real_run(cmd, env), cmd)
+        if os.path.exists('/bin/bash'):
+            for cmd in [f'{o} {P}' for o in bad]:
+                if cmd.startswith('bash'):
+                    with self.subTest(cmd=cmd, shell='/bin/bash'):
+                        self.assertEqual(self.points_to(cmd, home_dest, env=env, shell='/bin/bash'), 2, cmd)
+        # 本机的 sh：判 0 就必须跑得到
+        for opts in ('-t', '-k', '-o onecmd', '-o keyword', '+t'):
+            cmd = f'sh {opts} {P}'
+            with self.subTest(cmd=cmd):
+                if self.points_to(cmd, home_dest, env=env) == 0:
+                    self.assertTrue(self.real_run(cmd, env), cmd)
+
+    def test_points_to_prefix_assignment_changes_what_c_inner_expands(self):
+        """前缀赋值（含 env 后的）改了 CLAUDE_CONFIG_DIR / HOME，-c 的内层命令含 $ / ~：内层用新值展开，
+        判不明。内层是绝对路径、不带 -c 的写法（外层先展开）不受影响。"""
+        home_dest, env = self.bash_only_script_env()
+        other = os.path.join(self.d, 'elsewhere')
+        inner = '${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh'
+        unknown = [f'CLAUDE_CONFIG_DIR={other} sh -c \'bash "{inner}"\'',
+                   f'CLAUDE_CONFIG_DIR={other} bash -c \'"{inner}"\'',
+                   f'env CLAUDE_CONFIG_DIR={other} sh -c \'bash "{inner}"\'',
+                   f'HOME={other} sh -c \'bash "$HOME/.claude/statusline-command.sh"\'',
+                   f'HOME={other} sh -c \'bash ~/.claude/statusline-command.sh\'',
+                   f'env X=1 HOME={other} bash -c \'$HOME/.claude/statusline-command.sh\'']
+        for cmd in unknown:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 2, cmd)
+                self.assertFalse(self.real_run(cmd, env), f'shell 居然跑到了：{cmd}')
+        fine = [f"CLAUDE_CONFIG_DIR={other} sh -c 'bash {home_dest}/statusline-command.sh'",
+                f"HOME={other} sh -c 'bash {home_dest}/statusline-command.sh'",
+                f'CLAUDE_CONFIG_DIR={other} bash "{inner}"',         # 不带 -c：外层先展开
+                f'HOME={other} bash "{inner}"',
+                f"sh -c 'CLAUDE_CONFIG_DIR={other} bash \"{inner}\"'",   # 赋值在内层：内层的 $ 先展开
+                f"FOO=1 sh -c 'bash \"{inner}\"'"]
+        for cmd in fine:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 0, cmd)
+                self.assertTrue(self.real_run(cmd, env), cmd)
+        # 双引号的 -c "…$HOME…" 由外层展开，前缀赋值其实不影响；这里保守判不明，只要求不误报指向
+        cmd = f'HOME={other} sh -c "bash \\"$HOME/.claude/statusline-command.sh\\""'
+        self.assertIn(self.points_to(cmd, home_dest, env=env), (0, 2))
+        if self.points_to(cmd, home_dest, env=env) == 0:
+            self.assertTrue(self.real_run(cmd, env), cmd)
+
+    def test_points_to_assignment_word_with_split_command_substitution(self):
+        """X=$(echo bash 路径 )：命令替换被空白切开，X=$(echo 不是完整赋值，后面的 bash 路径只是 echo 的
+        参数，实际没执行。圆括号不配对或反引号为奇数个判不明；X=$(date) bash 路径、X="a b" bash 路径照常。"""
+        home_dest, env = self.bash_only_script_env()
+        P = '~/.claude/statusline-command.sh'
+        for cmd in (f'X=$(echo bash {P} )', f'X=`echo bash {P} `', f'env X=$(echo bash {P} )',
+                    f'env X=$(date) bash {P}',
+                    f'env X=`date` bash {P}', f'X=$(echo; bash {P} )', f'X=$((1 + 2)) bash {P}'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 2, cmd)
+                # env X=$(echo bash 路径 ) 按空白切开后，env 恰好拿到路径当命令、真能跑到：判不明是保守
+                if not cmd.startswith('env X=$(echo bash') and '; bash' not in cmd and '1 + 2' not in cmd:
+                    self.assertFalse(self.real_run(cmd, env), cmd)
+        for cmd in (f'X=$(date) bash {P}', f'X="a b" bash {P}', f'X=`date` bash {P}', f'X=1 Y=2 bash {P}'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.points_to(cmd, home_dest, env=env), 0, cmd)
+                self.assertTrue(self.real_run(cmd, env), cmd)
+
     def test_points_to_double_quote_backslash_does_not_resync_the_word_scanner(self):
         """双引号里的 \\" 不结束引号（13 条终审发现的第 5 条）：按下一个 " 截断会让后面的内容被当成
         另一条命令的词，捡到 `bash -c "…"`。两条的真实执行结果都不是跑安装副本。"""
@@ -1186,6 +1340,136 @@ class Install(unittest.TestCase):
                     self.assertEqual(cfg.read_text(), 'user config')
                 if cfg.exists():
                     cfg.unlink()
+
+    def test_rollback_main_after_user_removed_the_old_panel(self):
+        """装有面板时 update main，按 README 删掉面板脚本后回滚：视为已停用，不装回来也不拒绝；
+        面板内容变了、核心脚本缺失或改动、面板是断链仍拒绝。"""
+        dest = Path(self.dest)
+        core = ('statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py')
+        panel = dest / 'subagent-statusline.sh'
+
+        def prepare():
+            for f in dest.iterdir():
+                f.unlink() if f.is_file() or f.is_symlink() else shutil.rmtree(f)
+            for name in core + ('subagent-statusline.sh',):
+                (dest / name).write_text('# previous ' + name)
+            r = self.run_sh('--manage', 'update', 'main')
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(panel.exists())
+
+        prepare()
+        panel.unlink()
+        r = self.run_sh('--manage', 'rollback', 'main')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.lexists(panel), '回滚把已停用的面板装回来了')
+        for name in core:
+            self.assertEqual((dest / name).read_text(), '# previous ' + name)
+        for label, mutate in (('面板内容变了', lambda: panel.write_text('edited')),
+                              ('面板是断链', lambda: (panel.unlink(), panel.symlink_to('gone'))),
+                              ('核心脚本缺失', lambda: (panel.unlink(), (dest / core[1]).unlink())),
+                              ('核心脚本改动', lambda: (panel.unlink(), (dest / core[1]).write_text('x')))):
+            with self.subTest(label):
+                prepare()
+                mutate()
+                r = self.run_sh('--manage', 'rollback', 'main')
+                self.assertNotEqual(r.returncode, 0, label)
+                self.assertIn('已变化，拒绝覆盖', r.stderr)
+
+    def test_second_sigint_during_install_rollback_cannot_leave_mixed_versions(self):
+        """安装失败后回滚途中再收到 SIGINT：回滚要走完（忽略 SIGINT），结束后恢复原处理器；
+        非主线程里 signal 抛 ValueError 也不能影响回滚。"""
+        import runpy
+        import signal
+        import threading
+        from unittest.mock import patch
+
+        install = runpy.run_path(os.path.join(REPO, 'tools/lib/install_files.py'))['install']
+        names = ['statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py']
+        dest = Path(self.dest)
+        replace = os.replace
+        for name in names:
+            (dest / name).write_text('old ' + name)
+
+        def run(fault, in_thread=False):
+            def fake(src, dst):
+                if dst == dest / names[-1] and not str(src).endswith('.old'):
+                    raise KeyboardInterrupt()          # 第一次 Ctrl-C：安装中断
+                if str(src).endswith('.old'):
+                    fault()                            # 回滚途中的第二次
+                replace(src, dst)
+
+            def go():
+                with patch.dict(install.__globals__, report=lambda *args: None), patch('os.replace', fake):
+                    try:
+                        install(Path(REPO), dest, None, names)
+                    except KeyboardInterrupt:
+                        pass
+            if in_thread:
+                t = threading.Thread(target=go)
+                t.start()
+                t.join(30)
+            else:
+                go()
+            for name in names:
+                self.assertEqual((dest / name).read_text(), 'old ' + name, name)
+            self.assertFalse(list(dest.glob('.cc-pills-*')))
+
+        before = signal.getsignal(signal.SIGINT)
+        run(lambda: os.kill(os.getpid(), signal.SIGINT))
+        self.assertIs(signal.getsignal(signal.SIGINT), before, '回滚后没有恢复原 SIGINT 处理器')
+        run(lambda: None, in_thread=True)
+
+    def test_configure_refuses_symlinked_settings_with_clear_message(self):
+        real = os.path.join(self.d, 'real-settings.json')
+        with open(real, 'w') as f:
+            f.write('{}')
+        os.symlink(real, os.path.join(self.dest, 'settings.json'))
+        r = self.run_sh('--configure')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('符号链接', r.stderr)
+        self.assertIn('手动', r.stderr)
+        self.assertNotIn('Errno', r.stderr)
+        with open(real) as f:
+            self.assertEqual(f.read(), '{}')
+
+    def test_configure_keeps_settings_mode_and_creates_new_private(self):
+        settings = Path(self.dest) / 'settings.json'
+        for mode in (0o644, 0o640):
+            with self.subTest(mode=oct(mode)):
+                for f in Path(self.dest).glob('settings.json*'):
+                    f.unlink()
+                settings.write_text('{}')
+                settings.chmod(mode)
+                r = self.run_sh('--configure')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(settings.stat().st_mode & 0o777, mode)
+                backup, = Path(self.dest).glob('settings.json.bak.*')
+                self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        settings.unlink()
+        r = self.run_sh('--configure')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+
+    def test_manage_survives_non_utf8_stdout_and_still_runs_plugin_step(self):
+        """stdout / stderr 是 latin-1 时，主栏装完后 print 中文不能抛 UnicodeEncodeError、
+        插件步骤要照常执行（用假 claude 记录调用）。manage.py 正式是 python3 -I 调用，
+        这里不带 -I 才能让 PYTHONIOENCODING 生效，等价于非 UTF-8 locale。"""
+        bindir = os.path.join(self.d, 'fakebin')
+        os.makedirs(bindir)
+        log = os.path.join(self.d, 'claude.log')
+        fake = os.path.join(bindir, 'claude')
+        with open(fake, 'w') as f:
+            f.write('#!/bin/sh\necho "$*" >> "$FAKE_CLAUDE_LOG"\n'
+                    'case "$1" in --version) echo "2.1.346 (Claude Code)";; *) echo "[]";; esac\n')
+        os.chmod(fake, 0o755)
+        env = dict(self.env, PYTHONIOENCODING='latin-1', FAKE_CLAUDE_LOG=log,
+                   PATH=bindir + os.pathsep + os.environ['PATH'])
+        r = subprocess.run(['python3', os.path.join(REPO, 'tools', 'manage.py'), 'bash', 'update', 'both'],
+                           capture_output=True, env=env, timeout=120)
+        self.assertNotIn(b'UnicodeEncodeError', r.stderr)
+        self.assertIn('主栏成功'.encode('utf-8'), r.stdout)
+        with open(log) as f:
+            self.assertIn('--version', f.read(), '插件步骤没有执行')
 
     def test_reinstall_replaces_dangling_panel_symlink(self):
         """面板脚本在 DEST 里是断链时，普通重装也要把它换成新副本（-L 判断）；

@@ -144,6 +144,9 @@ def plugin(action):
 
 
 def main():
+    # 非 UTF-8 的 locale 下 print 中文会抛 UnicodeEncodeError，主栏装完后插件步骤就不执行了
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     parser = argparse.ArgumentParser()
     parser.add_argument('bash')
     parser.add_argument('action', choices=['install', 'update', 'rollback'])

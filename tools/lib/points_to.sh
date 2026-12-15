@@ -200,7 +200,7 @@ norm_path_cmd() {  # norm_path_cmd <command> → 全局 NORM
 dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
   local s=$1 word="" sqinner="" single=0 ncm=0 in_unq=0 shell=0 dashc=0 ch pre rest=""
   local inq="" qfirst=0 qesc=0 esc=0 i=0 n envok=0 skip=0 skipo=0 optend=0 longok=0 kind="" body hasc ok
-  local qb="" allow flav osign=- dbin="" offset=0 start=0 end=0 prefix=1 read_stdin=0
+  local qb="" allow flav osign=- dbin="" offset=0 start=0 end=0 prefix=1 read_stdin=0 path_bad=0 envchg=0
   # 给出脚本名时同时识别直接调用。追加空格让最后一个词也经过相同的判断。
   if [ -n "${2:-}" ]; then s="$s "; PT_PATH=""; fi
   n=${#s}
@@ -264,6 +264,9 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
         rest=${rest#?}
         if [ -n "$rest" ]; then word=$word${rest:0:1}; rest=${rest#?}; else esc=1; rest=""; fi ;;
       [[:space:]])                                    # 词边界：结算上一个词
+        if [ "$prefix" = 1 ] && [ "$shell" = 0 ] && [ "$ncm" -gt 0 ]; then
+          case $word in CLAUDE_CONFIG_DIR=*|CLAUDE_CONFIG_DIR+=*|HOME=*|HOME+=*) envchg=1 ;; esac
+        fi
         if [ -n "${2:-}" ]; then
           end=$((offset - ${#rest}))
           if [ "$ncm" -gt 0 ] && [ "$skip" = 0 ] && [ "$dashc" = 0 ]; then
@@ -272,13 +275,20 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
             case $word in
               /*/"$2"|'$'*/"$2"|'~'/"$2"|'~'/*/"$2")
                 [ "$read_stdin" = 0 ] || return 1  # bash -s 从 stdin 读命令，路径只是参数
+                [ "$path_bad" = 0 ] || return 1    # bash -t / -k 等：-c 照常、跑脚本路径时会坏
+                # 解释器直接跑脚本路径：脚本是 bash 写的，只有 bash / zsh 跑得了（dash 语法错误；认不出的 sh 不猜）
+                [ "$prefix" = 1 ] || [ "$flav" = bash ] || [ "$flav" = zsh ] || return 1
                 PT_PATH=${s:start:end-start}
                 return 0 ;;
               env|*/env|exec|command) [ "$prefix" = 1 ] || return 1 ;;
               sh|bash|zsh|dash|*/sh|*/bash|*/zsh|*/dash) [ "$prefix" = 1 ] || return 1; prefix=0 ;;
               --|-) [ "$shell" = 1 ] && [ "$optend" = 0 ] || return 1 ;;
               [-+]*) [ "$shell" = 1 ] && [ "$optend" = 0 ] || return 1 ;;
-              *) [ "$prefix" = 1 ] && [[ $word =~ ^[a-zA-Z_][a-zA-Z_0-9]*= ]] || return 1 ;;
+              *) [ "$prefix" = 1 ] && [[ $word =~ ^[a-zA-Z_][a-zA-Z_0-9]*= ]] || return 1
+                 # X=$(echo bash 路径 )：命令替换被空白切开，X=$(echo 不是完整赋值
+                 pt_unbalanced "$word" && return 1
+                 # env X=$(date) bash 路径：这里是普通参数词，没加引号的命令替换会按空白切开。引号此时已剥掉，一并判不明
+                 if [ "$envok" = 1 ]; then case $word in *'$('*|*'`'*) return 1 ;; esac; fi ;;
             esac
           fi
           start=$((end + 1))
@@ -287,7 +297,9 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
           if [ "$skip" = 1 ]; then
             skip=0                                # -o / -O / --rcfile 后面的参数词：跳过
             if [ "$skipo" = 1 ]; then             # -o / +o 的选项名按实测放行（见上面 12-11 一节）
-              pt_optname_ok "$flav" "$osign" "$word" "$dbin" || { shell=0; dashc=0; }
+              if pt_optname_ok "$flav" "$osign" "$word" "$dbin"; then
+                pt_optname_breaks_path "$flav" "$osign" "$word" && path_bad=1
+              else shell=0; dashc=0; fi
             elif [ "$skipo" = 2 ]; then           # bash 的 -O / +O：shopt 名
               case $word in
                 cdable_vars|cdspell|checkhash|checkwinsize|cmdhist|compat31|dotglob|execfail|expand_aliases|\
@@ -299,6 +311,7 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
             fi
             skipo=0
           elif [ "$shell" = 1 ] && [ "$dashc" = 1 ] && dash_c_arg "$single" "$sqinner"; then
+            pt_env_changed "$envchg" "$sqinner" && return 1
             CCMD=$sqinner; return 0
           elif [ "$shell" = 1 ] && [ "$dashc" = 1 ] && [ "$optend" = 0 ] && [ "$single" = 0 ] && [ "$word" = -- ]; then
             optend=1                              # -c -- '…'：命令串是下一个词
@@ -327,6 +340,12 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
                   # 12-11 一节）；o / O 只能在末尾并带走下一个词，O 只有 bash 带参数
                   body=${word#?}; ok=1; skip=0; skipo=0; osign=${word%"$body"}
                   case $word in -*s*) read_stdin=1 ;; esac
+                  if [ "$osign" = - ]; then            # 跑脚本路径时会坏、-c 照常的短选项（+ 号形式都正常）
+                    case $flav in
+                      bash) case $word in *[tk]*) path_bad=1 ;; esac ;;
+                      zsh) case $word in *t*) path_bad=1 ;; esac ;;
+                    esac
+                  fi
                   case $flav in
                     bash) allow=abefhiklmpstuvxBCEHPTc ;;
                     zsh) allow=adefghiklmpstuvwxyBCDEFGHIJKLMNOPQRSTUVWXYZ0123456789c ;;
@@ -346,7 +365,7 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
                 fi ;;
               *=*) [ "$envok" = 1 ] || { shell=0; dashc=0; } ;;
               sh|bash|zsh|dash|*/sh|*/bash|*/zsh|*/dash)
-                shell=1; dashc=0; envok=0; longok=0; optend=0   # 裸名或 /bin/bash 这类路径
+                shell=1; dashc=0; envok=0; longok=0; optend=0; path_bad=0   # 裸名或 /bin/bash 这类路径
                 case $word in
                   bash|*/bash) kind=bash; longok=1 ;;
                   zsh|*/zsh) kind=zsh; longok=1 ;;
@@ -368,7 +387,7 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
   done
   # 引号参数要求引号已闭合：没闭合的命令本身是语法错误（12-11 用户裁定，单引号也一样）
   [ "$ncm" -gt 0 ] && [ "$skip" = 0 ] && [ "$shell" = 1 ] && [ "$dashc" = 1 ] && \
-    dash_c_arg "$single" "$sqinner" && [ -z "$inq" ] && \
+    dash_c_arg "$single" "$sqinner" && [ -z "$inq" ] && ! pt_env_changed "$envchg" "$sqinner" && \
     { CCMD=$sqinner; return 0; }
   return 1
 }
@@ -474,6 +493,44 @@ pt_optname_ok() {  # pt_optname_ok <bash|zsh|dash|空> <-|+> <名字> [dash 路�
           esac ;;
   esac
   [ "$3" = noexec ] && [ "$2" = + ] && [ "$1" != "" ]       # +o noexec 只是保持执行
+}
+
+# 命令前缀赋值（含 env 后的）改了 CLAUDE_CONFIG_DIR / HOME 时，-c 内层命令里的 $ / ~ 由内层 shell
+# 用新值展开，不能按当前环境判（绝对路径不受影响）。双引号的 -c "…" 其实由外层先展开，这里也一并保守判不明。
+pt_env_changed() {  # pt_env_changed <envchg> <内层命令> → 0 判不明
+  [ "$1" = 1 ] || return 1
+  case $2 in *'$'*|*'~'*) return 0 ;; esac
+  return 1
+}
+
+# 赋值词里圆括号不配对或反引号为奇数个：是被空白切开的命令替换，不是完整赋值。
+# 按 512 字符的小窗数，避免 bash 3.2 在长词上的平方级替换。
+pt_unbalanced() {  # pt_unbalanced <词> → 0 不配对
+  case $1 in *'('*|*')'*|*'`'*) ;; *) return 1 ;; esac
+  local w=$1 i=0 n=${#1} o=0 c=0 b=0 s t
+  while [ "$i" -lt "$n" ]; do
+    s=${w:i:512}; i=$((i + 512))
+    t=${s//[!(]/}; o=$((o + ${#t}))
+    t=${s//[!)]/}; c=$((c + ${#t}))
+    t=${s//[!\`]/}; b=$((b + ${#t}))
+  done
+  [ "$o" -ne "$c" ] || [ $((b % 2)) -eq 1 ]
+}
+
+# -o / +o 的选项名里，跑脚本路径时会坏而 -c 照常的（实跑确认）：bash 的 -o onecmd / keyword，
+# zsh 的 cshjunkiequotes / shinstdin / stdin / onecmd / singlecommand / forcefloat（取反后等于打开的也算）。
+pt_optname_breaks_path() {  # pt_optname_breaks_path <bash|zsh|…> <-|+> <名字> → 0 会坏
+  local n on=1
+  case $1 in
+    bash) [ "$2" = - ] && case $3 in onecmd|keyword) return 0 ;; esac ;;
+    zsh)  n=$(printf '%s' "$3" | tr 'A-Z' 'a-z'); n=${n//_/}
+          [ "$2" = + ] && on=0
+          case $PT_ZSH_OPTS in *[[:space:]]"$n"[[:space:]]*) ;; *) n=${n#no}; on=$((1 - on)) ;; esac
+          [ "$on" = 1 ] && case $n in
+            cshjunkiequotes|shinstdin|stdin|onecmd|singlecommand|forcefloat) return 0 ;;
+          esac ;;
+  esac
+  return 1
 }
 
 # -c 的参数词能不能当内层命令再判。单引号段（single=1）原样就是。双引号段（single=2）先过

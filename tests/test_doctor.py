@@ -1407,6 +1407,26 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '安装/配置文件'), 'WARN')
         self.assertIn('no_such_key', self.sb.detail(r, '安装/配置文件'))
 
+    def test_nonexistent_price_date_and_timezone_are_flagged(self):
+        """外形对、日期 / 时区不存在的配置值，计价助手会因它报错：配置检查不能报 PASS。"""
+        self.sb.install()
+        conf = os.path.join(self.sb.cfg, 'claude-statusline.conf')
+        for line, word in (('model_price_at = 2026-02-30T00:00:00Z,m1,1,2,3,4,5', 'model_price_at'),
+                           ('budget_timezone = Asia/Nowhere', 'budget_timezone')):
+            if word == 'budget_timezone':
+                z = subprocess.run(['python3', '-I', '-c', 'import zoneinfo; zoneinfo.ZoneInfo("Asia/Taipei")'],
+                                   capture_output=True, timeout=30)
+                if z.returncode != 0:
+                    continue
+            with open(conf, 'w') as f:
+                f.write(line + '\n')
+            r = self.sb.run()
+            self.assertEqual(self.sb.status(r, '安装/配置文件'), 'WARN', line)
+            self.assertIn(word, self.sb.detail(r, '安装/配置文件'))
+        with open(conf, 'w') as f:
+            f.write('model_price_at = 2028-02-29T00:00:00Z,m1,1,2,3,4,5\n')
+        self.assertEqual(self.sb.status(self.sb.run(), '安装/配置文件'), 'PASS')
+
     def test_invalid_p_ctx_is_not_colourable(self):
         """渲染侧只接受 [0-9;] 的 P_CTX，非法值等于没有：此时整行无色，不能报 PASS。"""
         self.sb.install()
@@ -2193,6 +2213,53 @@ class Doctor(unittest.TestCase):
                       'mysql -p mydb', 'mysql -p'):
             with self.subTest(plain=plain):
                 self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_shell_single_quote_backslash_is_literal(self):
+        """shell 单引号里反斜杠是字面量：KEY='x\\' 到第二个引号就结束，后面的 TOKEN 要照常抹。
+        JSON / Python / YAML 的 \\' 转义规则不受影响（上面的用例）。"""
+        self.assert_scrub("KEY='x\\' TOKEN='my secret' bash x",
+                          present=('KEY=***', 'TOKEN=***', 'bash x'), absent=('secret', 'my', "'"))
+        self.assert_scrub("run --token 'a\\' --password 'b c' go",
+                          present=('--token ***', '--password ***', 'go'), absent=('b c', ' c'))
+        self.assert_scrub("sshpass -p 'a\\' ssh -o 'x y' host",
+                          present=('-p ***', 'ssh -o'), absent=("'a",))
+        # 连写的 '' 仍是同一个值
+        self.assert_scrub("KEY='it''s' rest", present=('KEY=*** rest',), absent=('it', 's\''))
+
+    def test_scrub_mysql_sshpass_password_after_quoted_arguments(self):
+        """-p 之前有带引号的参数（"db.local" / 'a b' / --defaults-file="a b"）时密码照样抹；
+        mysql -p db（交互提示）的 db 保留；; 后面别的命令不被牵连；sshpass 的命令词之后的 -p 是端口。"""
+        for cmd, kept in (
+            ('mysql -h "db.local" -psecret db', 'mysql -h "db.local" -p*** db'),
+            ("mysql -h 'db local' -psecret db", "mysql -h 'db local' -p*** db"),
+            ('mysql --defaults-file="a b" -e "select 1" -psecret db',
+             'mysql --defaults-file="a b" -e "select 1" -p*** db'),
+            ('mysqldump -h "x" -u root -p"two words" db', 'mysqldump -h "x" -u root -p*** db'),
+            ('mysql -h a 2>&1 -psecret db', 'mysql -h a 2>&1 -p*** db'),
+            ('sshpass -P "x" -p hunter2 ssh h', 'sshpass -P "x" -p *** ssh h'),
+            ('sshpass -f "a b" -p hunter2 ssh h', 'sshpass -f "a b" -p *** ssh h'),
+            ("sshpass -P 'x y' -phunter2 ssh h", "sshpass -P 'x y' -p*** ssh h"),
+        ):
+            with self.subTest(cmd=cmd):
+                got = self.assert_scrub(cmd, absent=('secret', 'hunter2', 'two words'))
+                self.assertEqual(got, kept)
+        for plain in ('mysql -p db', 'mysql -h "db.local" -p db',
+                      'mysql -h a; foo -pXX',
+                      'sshpass -e ssh h -p 2222', 'sshpass -P "x" ssh -p 2222 h'):
+            with self.subTest(plain=plain):
+                self.assertEqual(self.assert_scrub(plain), plain)
+
+    def test_scrub_mysql_sshpass_long_commands_stay_fast(self):
+        """20 KB 的命令：中间参数按完整 shell 词匹配，BSD / GNU sed 的回溯都不能出现指数或明显平方级耗时。"""
+        for head, tail in (('mysql ', '-h "d b" x '), ('mysql ', "'a b' "), ('mysql ', 'a '),
+                           ('sshpass ', '-f "a b" -x '), ('sshpass ', '-e ')):
+            text = head + tail * (20000 // len(tail)) + ' -pleakedpw db'
+            for name, bash, sed in self.scrub_variants():
+                with self.subTest(head=head, tail=tail, variant=name):
+                    t = time.time()
+                    out = run_scrub(text, bash=bash, sed=sed)
+                    self.assertLess(time.time() - t, 10, '耗时异常')
+                    self.assertNotIn('leakedpw', out)
 
     def test_scrub_expanded_token_prefixes(self):
         """Slack / GitLab / npm / Stripe / AWS 令牌前缀（都带左边界）。"""

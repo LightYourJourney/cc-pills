@@ -36,9 +36,11 @@
 #
 # 名单的取舍见 docs/DECISIONS.md「凭据过滤在显示层」。
 scrub() {
-  local nl=$'\001' dq sq cs jv jvq evc v1 v2 uusr k kw yscheme exprs exprs2 pwdeq ck ckv arr
+  local nl=$'\001' dq sq shq sw sw0 cs jv jvq evc v1 v2 uusr k kw yscheme exprs exprs2 pwdeq ck ckv arr
   dq='"([^"\\]|\\.)*("|$)'
   sq="'([^'\\\\]|\\\\.|'')*('|\$)"
+  # shell 单引号里反斜杠是字面量，没有转义：'x\' 到第二个引号就结束（JSON / Python / YAML 用上面的 sq）
+  shq="'[^']*('|\$)"
   cs='\$\([^)]*\)|`[^`]*`'
   # curl -u 的用户名：普通字符，或 $NAME / 完整的 ${NAME}；未闭合的 ${NAME:-… 不算（见第二段注释）
   uusr='([^:[:space:]"'\''/${]|[$][A-Za-z_][A-Za-z0-9_]*|[$][{][A-Za-z_][A-Za-z0-9_]*[}])+'
@@ -48,8 +50,8 @@ scrub() {
   jvq='\\?"'                       # 一个引号，前面可带一个反斜杠（shell 双引号里的 \"）
   evc='([^"\\]|\\[^"])*'           # 转义 JSON 的值内容：不吞掉作为结束符的 \"（否则会吃掉后面的结构）
   # 值到空白为止：制表符与空格一样是分隔符（12-10：此前只认空格，A_KEY=v<TAB>bash x 的命令名被并进值里）
-  v1="(${dq}|${sq}|${cs}|[^[:space:]${nl};\"&'\\\\]|\\\\.)+"    # 变量：& 也结束这个词
-  v2="(${dq}|${sq}|${cs}|[^[:space:]${nl};\"'\\\\]|\\\\.)+"      # --flag：与旧规则一致，& 不终止
+  v1="(${dq}|${shq}|${cs}|[^[:space:]${nl};\"&'\\\\]|\\\\.)+"    # 变量：& 也结束这个词
+  v2="(${dq}|${shq}|${cs}|[^[:space:]${nl};\"'\\\\]|\\\\.)+"      # --flag：与旧规则一致，& 不终止
   exprs=()
 
   # shell 的工作目录变量 PWD / OLDPWD（整名）的值是路径不是密钥：先把等号换成占位符，让下面
@@ -60,9 +62,14 @@ scrub() {
   exprs=(-e "s/(^|[[:space:];|&(\"'${nl}])(OLDPWD|PWD)([[:space:]]*[+]?)=/\\1\\2\\3${pwdeq}/g")
 
   # sshpass 的 -p 可留空格，mysql 系的 -p 必须紧接密码。沿用完整的 shell 值匹配，
-  # 防止引号内的空格、换行或转义字符把密码截成两段。
-  exprs+=(-e "s/((^|[[:space:]${nl};|&(/])sshpass([[:space:]]+-[A-Za-z][^[:space:]${nl};\"]*)*[[:space:]]+-p[[:space:]]*)${v1}/\\1***/g")
-  exprs+=(-e "s/((^|[[:space:]${nl};|&(/])(mysql|mariadb|mysqldump|mysqladmin)([[:space:]]+[^[:space:]${nl};\"]*)*[[:space:]]+-p)${v1}/\\1***/g")
+  # 防止引号内的空格、换行或转义字符把密码截成两段。-p 之前的参数按完整 shell 词匹配（双引号段 /
+  # 单引号段 / 普通字符 / 转义的拼接），"db.local" 这类带引号的参数不能挡住后面的 -p；词里可以有
+  # | 与 &（2>&1 之后的 -p 也要抹），后面别的命令里的 -p 因此可能多抹，方向保守。sshpass 只认选项（-f / -d / -P 带一个参数词），不是选项的词是要
+  # 执行的命令，它后面的 -p（ssh 的端口）不抹。
+  sw="(${dq}|${shq}|[^[:space:]${nl};\"'\\\\]|\\\\.)"
+  sw0="${sw}*"; sw="${sw}+"
+  exprs+=(-e "s/((^|[[:space:]${nl};|&(/])sshpass(([[:space:]]+-[fdP][[:space:]]+${sw})|([[:space:]]+-[A-Za-z]${sw0}))*[[:space:]]+-p[[:space:]]*)${v1}/\\1***/g")
+  exprs+=(-e "s/((^|[[:space:]${nl};|&(/])(mysql|mariadb|mysqldump|mysqladmin)([[:space:]]+${sw})*[[:space:]]+-p)${v1}/\\1***/g")
 
   # 变量名：等号两边可以有空格（aws_secret_access_key = abc），+= 与 = 同样处理。等号后面紧跟
   # 空白而前面没有时值为空，不吞下一个词（12-10 用户裁定：ANTHROPIC_API_KEY= bash x 里 bash 是
