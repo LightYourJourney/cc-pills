@@ -191,6 +191,13 @@ rendered=$(printf '%s\n' "$prev" "$input" | jq -sc "$JQ_FIELDS"'
           | .s) as $pre
          | if $pre == "" then "" else ($pre + "…") end
     end;
+  def just_parts: map(select(. != "")) | join(" · ");
+  def fit_tail($budget; $tok):
+    (just_parts) as $full
+    | if ($full | dw) <= $budget then $full
+      # 与 AgentRow 同序：先去速率、effort、模型、时长、token，最后才弃 ctx 警告。
+      else first(foreach [[2, $tok], [1, ""], [0, ""], [4, ""], [2, ""], [3, ""]][] as $step
+                 (.; .[$step[0]] = $step[1]; just_parts | select(dw <= $budget))) // "" end;
   # 共享状态通过 stdin 传入，避免多会话的大文件超过单个命令行参数上限。
   # 先验完整批次，再输出时刻与各行；无效输入不会启动写回或更新诊断标记。
   select(length == 2 and (.[1] | type == "object" and (.tasks | type == "array")))
@@ -255,15 +262,16 @@ rendered=$(printf '%s\n' "$prev" "$input" | jq -sc "$JQ_FIELDS"'
   # name 通常是无信息量的 "agent"，只有携带真实名字时才显示
   | (if $rawname != "" and $rawname != "agent" and ($desc | contains($rawname) | not)
      then $rawname else "" end) as $name
-  | (if $tok == "" then "" else ("tok \($tok)" + (if $rateS then " \($rateS)" else "" end)) end) as $tokS
+  | (if $tok == "" then "" else "tok \($tok)" end) as $tokBase
+  | ($tokBase + (if $tokBase != "" and $rateS != null then " \($rateS)" else "" end)) as $tokS
 
-  | ([ (if $model != "" then $model else empty end),
-       (if $eff   != "" then $eff   else empty end),
-       (if $tokS  != "" then $tokS  else empty end),
-       (if $ctxS != null then $ctxS else empty end),
-       (if $durS != null then $durS else empty end)
-     ] | join(" · ")) as $tail
-  | (if $st != "" and $st != "running" then " [\($st)]" else "" end) as $stTag
+  | (if $st == "" or $st == "running" then ""
+     elif ("[\($st)]" | dw) <= $cols then " [\($st)]"
+     elif $cols >= 4 then " [\($st | cut($cols - 2) | if . == "" then "…" else . end)]"
+     elif $cols >= 1 then " \($st | cut($cols) | if . == "" then "…" else . end)"
+     else "" end) as $stTag
+  | ([$model, $eff, $tokS, ($ctxS // ""), ($durS // "")]
+     | fit_tail($cols - ($stTag | dw); $tokBase)) as $tail
   | (if $tail != "" then "  — " + $tail else "" end) as $sepTail
   # 名字也按显示宽度截断：名字优先级低于尾段，超宽时先裁名字，否则长名字会顶着整行超出 columns。
   # 与描述同一个 4 列门槛：预留分隔空格后剩不到 4 列时只能挤出「r…」这样的 1 字符残片，宁可不放。

@@ -7,7 +7,7 @@
 | 输入 | 覆盖版本 | 验证方式 |
 |---|---|---|
 | Claude Code 主栏与 Transcript | 2.1.90、2.1.251、2.1.346 三组格式 | 合成 JSON 和 JSONL，运行主栏与计数助手，检查剩余百分比回退、限额、缓存计数和消息去重 |
-| AgentRow 插件 | 2.1.330、2.1.341、2.1.346 | 分别安装真实 CLI，以空配置运行插件测试，校验版本和通过数。2.1.346 额外验证隔离本地市场的安装、升级和回退 |
+| AgentRow 插件 | 2.1.330、2.1.341、2.1.346 | 分别安装真实 CLI，以空配置运行插件测试，校验版本和通过数。2.1.346 额外用 v1.5.0 发布版插件验证隔离本地市场的安装、升级和回退 |
 | CC Switch [3.10.0](https://github.com/farion1231/cc-switch/blob/v3.10.0/src-tauri/src/database/schema.rs) | schema 4 | 临时 SQLite 库，仅代理明细，无来源列、无日汇总表 |
 | CC Switch [3.12.0](https://github.com/farion1231/cc-switch/blob/v3.12.0/src-tauri/src/database/schema.rs) | schema 6 | 临时 SQLite 库，无来源列，有当日汇总 |
 | CC Switch [4.0.21](https://github.com/farion1231/cc-switch/blob/v4.0.21/src-tauri/src/database/schema.rs) | schema 23 | 临时 SQLite 库，区分代理和会话日志，验证当日总额与供应商限额分子 |
@@ -15,6 +15,8 @@
 [主栏输入样本](../tests/contracts/claude-code.json)参考 [Claude Code 状态栏文档](https://code.claude.com/docs/en/statusline)。版本号标识代表性的字段组合。样本还刻意省略字段、引入未知字段和不一致的百分比，不能据此推断某版本必定发送某个字段。Transcript 与 AgentInfo 使用合成事件，无需真实对话或账号。
 
 [数据库样本](../tests/contracts/cc-switch.json)保留各标签建表源码中与查询有关的列、类型和迁移增加的日限额列。测试在真实 SQLite 引擎上执行，不启动 CC Switch 桌面程序，不覆盖完整迁移、索引或上游写入。版本号用于描述样本，运行时按实际列判断。缺定价表时保留已入账金额，未定价的尾部标 `+`。缺少对账所需的关键列时沿用账本不可用的回退。费用说明见[计费口径](ACCOUNTING.zh.md)。
+
+插件升级检查还核对 CLI 实际安装的 hook 内容，不只比较版本号。CI 根据本地 Git 的第一父链找到上一发布标签；AgentRow 运行文件有变化时，插件清单版本必须递增。
 
 ## 扩展适配层
 
@@ -24,7 +26,7 @@
 
 ## English
 
-The 2.1.346 job also installs, upgrades and downgrades AgentRow through an isolated local marketplace. This check covers user scope and a synthetic older manifest. Other CLI versions and external marketplaces have no automatic rollback guarantee.
+The 2.1.346 job also installs, upgrades and downgrades AgentRow through an isolated local marketplace. It installs the actual v1.5.0 plugin at user scope and verifies the cached hook after upgrading and rolling back. The gate also compares the runtime against the previous first-parent release and requires a manifest version bump if runtime files have changed. Other CLI versions and external marketplaces have no automatic rollback guarantee.
 
 [Back to README](../README.md)
 

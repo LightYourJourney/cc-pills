@@ -105,6 +105,8 @@ row per subagent, same content (description · model · effort · tokens with a 
 context left · duration), fed straight from the engine's `AgentInfo` — no transcript parsing, no
 shared state, no lock. Needs Claude Code ≥ 2.1.330 (earlier builds were not checked for `AgentRow`).
 
+Both panels shorten the description on narrow terminals, then drop less important metrics if the remaining text still does not fit. Context warnings and task status stay visible whenever there is room.
+
 At the Claude Code prompt:
 
 ```

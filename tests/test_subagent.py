@@ -1018,6 +1018,29 @@ class SubagentState(unittest.TestCase):
             self.assertLessEqual(w(row), cols, f'{cols} 列时超宽：{row!r}')
             self.assertIn('ctx 剩75%', row, '行尾的 ctx 段不见了')
 
+    def test_tail_degrades_to_keep_waiting_state_and_context_in_bounds(self):
+        task = dict(id='narrow', name='长名字' * 12, description='审查并发写' * 7,
+                    status='waiting', model='claude-opus-5-5[1m]', effort='xhigh',
+                    tokenCount=905000, contextWindowSize=1000000, startTime=(self.NOW - 900) * 1000)
+        prev = {'narrow': {'t': self.NOW - 5, 'k': 900000}}
+        for cols in (24, 30, 35, 40, 50, 60, 65, 70, 80):
+            with self.subTest(cols=cols):
+                rows, _ = self.pinned(prev, [task], cols)
+                row = rows['narrow']
+                self.assertLessEqual(w(row), cols, row)
+                self.assertIn('ctx 剩9%⚠', row)
+                self.assertTrue(row.endswith('[waiting]'), row)
+                self.assertFalse(row.startswith((' ', '·', '—')), row)
+                if cols == 80:
+                    for text in ('opus-5-5', 'xhigh', 'tok 905k ↑1.0k/s', '15m00s'):
+                        self.assertIn(text, row)
+
+    def test_even_an_unknown_long_status_fits_when_it_is_the_only_field(self):
+        status = '上游自定义状态' * 3
+        task = dict(id='narrow', status=status)
+        rows, _ = self.pinned({}, [task], 8)
+        self.assertEqual(rows['narrow'], '[上游…]')
+
     def test_long_agent_name_is_truncated_to_the_row_width(self):
         """agent 名字也按显示宽度截断：24 个汉字的名字占 48 列，columns=60 时只截描述不够，
         整行仍会超出 columns（名字优先级低于尾段，先裁名字）。"""
