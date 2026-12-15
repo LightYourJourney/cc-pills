@@ -88,6 +88,7 @@
 #     token 数。warm=false 而未到期不显示（它也包含「最近一次响应没报告缓存 token」）。
 #   - hit：会话级累计命中率，由 statusline-tokens.py 从 transcript 算出（含 subagent）；
 #     stdin 的 prompt_cache.hit_ratio 是每个进程各自的统计，重启后从零开始，仅作回落。
+#     少数（≤ 5%）消息没上报缓存用量时剔除它们再算，数值前加 ~。
 #   - ↑/↓：transcript 聚合的 session 累计 总输入（含缓存读写）/ 输出，含同会话 subagent。
 #   - 时长：只显示 api = cost.total_api_duration_ms；墙钟时长含离开的空闲时间，不显示。
 #   - ↻：主对话 compact_boundary 次数，为 0 时隐藏。
@@ -217,7 +218,7 @@ JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
-TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest rstate:r_state "
+TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest rstate:r_state hitpart:t_hitpart "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -1656,7 +1657,7 @@ esac
 
 # 辅助尾段（同一胶囊；标签弱化色、值次值灰）。hit 用会话级累计（statusline-tokens.py），拿不到再回落 stdin
 case "$st_ind" in minor|maintenance) item claudem tail MUTED "claude ${st_ind}" "$st_ind" ;; esac
-hit_label=hit; hit_prefix=""
+hit_label=hit; hit_prefix=""; hit_approx=""
 if [ -n "$t_hit" ]; then
   hit=$t_hit
   hit0=$((10#${hit%.*})); _hf=${hit#*.}
@@ -1665,11 +1666,12 @@ if [ -n "$t_hit" ]; then
     # 旧缓存缺少 hit0 或两字段矛盾时，按宽屏值取整。
     [[ $_hf =~ ^50*$ && $t_hit0 == "$hit0" ]] || hit0=$((hit0 + 1))
   fi
+  [ "$t_hitpart" = 1 ] && hit_approx="~"         # 少数消息没上报缓存用量，比例只含其余消息
 elif [ -n "$hit" ]; then
   hit_label="进程 hit"; hit_prefix=进程
 fi
 item cachet tail TER "${ct:+cache ${ct}}" "$ct"; LB[cachet]=cache
-item hit    tail TER "${hit:+${hit_label} ${hit}%}" "${hit_prefix}${hit0}%"; LB[hit]=$hit_label
+item hit    tail TER "${hit:+${hit_label} ${hit_approx}${hit}%}" "${hit_prefix}${hit_approx}${hit0}%"; LB[hit]=$hit_label
 item io     tail TER "${t_in:+↑${t_in}${t_out:+ ↓${t_out}}}" "${t_in:+↑${t_in}}"
 item api    tail TER "${apidur:+api ${apidur}}" "$apidur"; LB[api]=api
 item msgs   tail TER "${msgs:+m${msgs}}"

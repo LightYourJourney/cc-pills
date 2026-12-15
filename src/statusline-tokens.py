@@ -56,14 +56,15 @@
      24h 连续外推一整周会系统性高估（实测：开窗 6.9h 用 30% 即被判「16 小时后用完」）。
 
   6. 会话级缓存命中率 = cache 读 ÷（input + cache 读 + cache 写），由 1 的累计量算出。
-     输入分母所需的任一计数缺失时，整场会话的累计比例未知。主栏回退到
-     stdin 的 prompt_cache.hit_ratio 并标「进程」；两者皆未知时隐藏。
+     缺少输入侧计数的消息不超过全部消息的 HIT_GAP（5%）时，只用上报完整的消息计算，
+     并输出 hitpart=1（主栏加 ~）。缺得更多、或缺口消息没有 ID 而无法剔除时，比例未知：主栏
+     回退到 stdin 的 prompt_cache.hit_ratio 并标「进程」；两者皆未知时隐藏。
 
 输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个 FIELDS 指标；拿不到的指标整行不写（不用占位符）。
 bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一行；首行与它的 TOK_V 不符（别的
 版本写的缓存）则整份不读。各键：
   in / out 总输入、输出    rate $/h    comp compact 次数    hit 命中率%（一位小数）    msgs 消息数
-  hit0 命中率%（整数，紧凑写法用）
+  hit0 命中率%（整数，紧凑写法用）    hitpart=1 命中率只含上报完整的消息
   q5lv q5out / q7lv q7out / dlv dout / splv spout   5h、7d、中转站日限额、网关花费限额的等级与用完倒计时
   rcost 中转站会话花费    runpriced 未计价消息数    rtoday 中转站今日    rlimit 日限额
   rsource 计价来源与配置指纹    rpartial 当日不完整（day）、会话完全缺价（unknown）或两者（both）
@@ -155,6 +156,7 @@ EXHAUSTED = '用尽'            # 已用 ≥ 100% 时的「用完倒计时」段
 # 与 bash 侧同源：显式 CLAUDE_SL_TMP，否则每用户私有目录（不再默认写共享 /tmp）
 TMP = os.environ.get('CLAUDE_SL_TMP') or os.path.join(
     os.environ.get('TMPDIR') or '/tmp', f'claude-sl-{os.getuid()}')
+HIT_GAP = 20                  # 缺输入侧计数的消息不超过 1/20（5%）时，命中率照常给出并标为部分
 RESET_DROP = 0.5              # 追踪值回落超过一半才视为重置；小幅回落（重启后费用重算）只更新基准
 
 EMPTY = {'v': STATE_V, 'files': {}, 'in': 0, 'out': 0, 'cw': 0, 'cr': 0,
@@ -174,7 +176,7 @@ TMP_PREFIX = '.claude-sl-state.'
 FIELDS = ('in', 'out', 'rate', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
           'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0',
           'q5reset', 'q7reset', 'spwindow', 'rdate', 'rglobal', 'runcertain', 'q5eta', 'q7eta', 'deta', 'speta',
-          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate')
+          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate', 'hitpart')
 
 
 def fmt(n):
@@ -1310,6 +1312,26 @@ def rate(st, key, now):
     return r if math.isfinite(r) and r >= 0 else None
 
 
+def hit_totals(st, pend, total):
+    """会话命中率的 (缓存读, 总输入, 是否剔除过消息)；算不出时总输入为 0。"""
+    read, tin = st['cr'], st['in'] + st['cw'] + st['cr']
+    unknown = st['unknown_reads']
+    if not unknown:
+        return read, tin, False
+    if unknown * HIT_GAP > total:
+        return 0, 0, False
+    # 缺口消息的已知计数也在累计量里，整条扣掉：只扣读取量会让比例偏低。
+    for mid, mask in st['missing'].items():
+        if not mask & INPUT_BITS:
+            continue
+        inp, _, cw, cr, flag = (pend.get(mid) or st['history'][mid])[0]
+        if flag:
+            unknown -= 1
+            read -= cr
+            tin -= inp + cw + cr
+    return (read, tin, True) if unknown == 0 else (0, 0, False)
+
+
 def dur(sec):
     sec = int(sec)
     if sec < 60:
@@ -1676,13 +1698,15 @@ def main():
             d['rstate'] = 'error'
             d['rsource'] = local
     tin = st['in'] + st['cw'] + st['cr']
-    if tin and not st['unknown_reads']:
+    read, known, partial = hit_totals(st, pend, len(pend) + len(st['history']))
+    if known:
         # 完整与紧凑写法各自从 token 整数比计算，避免先到一位小数再到整数的二次进位。
-        tenths = (st['cr'] * 1000 + tin // 2) // tin
+        tenths = (read * 1000 + known // 2) // known
         d['hit'] = f'{tenths // 10}.{tenths % 10}'
-        d['hit0'] = str((st['cr'] * 100 + tin // 2) // tin)
+        d['hit0'] = str((read * 100 + known // 2) // known)
     else:
         d['hit'] = d['hit0'] = '-'
+    d['hitpart'] = '1' if known and partial else '-'
     if sp and sp[1] > now:                     # 网关花费限额（百分比口径，cap = 100）
         d['spwindow'] = f'{spv[1].strip()},{sp[2]}'
         d['splv'], d['spout'] = forecast(st, sp[2], sp[0], sp[1], now, th, d)

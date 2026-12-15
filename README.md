@@ -224,7 +224,7 @@ Use `--publish` to create and push the annotated version tag after all nine requ
 
 ## Accuracy caveats
 
-The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If the denominator is zero or a contributing message lacks a required input count, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available. An explicitly reported zero counts as a valid reading.
+The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If at most 5% of messages lack an input-side count, they are left out and the value gets a `~` prefix. If the gap is larger or cannot be isolated, or the denominator is zero, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available. An explicitly reported zero counts as a valid reading.
 
 On the first refresh after upgrading to checkpoint format v15, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
 
