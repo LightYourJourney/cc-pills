@@ -140,7 +140,7 @@ bash install.sh --manage update main
 bash install.sh --manage rollback main
 ```
 
-Rollback restores the last complete set of regular files from before a replacement and keeps your configuration. Local edits block restoration. A bash panel you have since deleted stays removed. A first install has no previous snapshot.
+Rollback restores the last complete set of regular files from before a replacement and keeps your configuration. Local edits block restoration. A bash panel you have since deleted stays removed. A first install, a reinstall after uninstalling, or a repair of an incomplete installation has no usable rollback point. Individual backups are kept.
 
 For a new plugin installation on Claude Code 2.1.346, you can choose `bash install.sh --manage install plugin` to register a managed local marketplace at user scope. Choose this or the GitHub marketplace above. Use `--manage update plugin` or `--manage rollback plugin`, then restart Claude Code. The tool leaves externally managed marketplaces alone. Use Claude Code directly on other CLI versions.
 

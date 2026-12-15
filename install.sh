@@ -101,10 +101,9 @@ check_deps() {
 }
 
 HAS_JQ=0; command -v jq >/dev/null 2>&1 && HAS_JQ=1
-settings_cmd() {  # settings_cmd <settings.json 路径> <键> → 打印该键的 command
-  [ "$HAS_JQ" = 1 ] && [ -f "$1" ] && [ -r "$1" ] || return 1
-  # 只取字符串：数组 / 对象会让 jq -r 打印多行 JSON，进到下面的单行提示里
-  jq -r --arg k "$2" '(.[$k].command // empty) | select(type == "string")' "$1" 2>/dev/null || return 1
+settings_cmd() {  # 用于卸载提示；只取有效的配置命令
+  [ "$HAS_JQ" = 1 ] && read_settings_command "$@" || return 1
+  printf '%s\n' "$SL_CMD"
 }
 # settings.json 存在却解析失败：两个键都无从判断，要说它坏了，而不是报「尚未配置」
 SJ="$DEST/settings.json"; SJ_BAD=0
@@ -126,6 +125,41 @@ protect_sources() {
     echo "安装目录与仓库 src 是同一目录，拒绝安装或卸载。请检查 CLAUDE_CONFIG_DIR。" >&2
     exit 1
   fi
+}
+
+check_key() {  # <键> <脚本名> [本项目未装该面板]
+  local key=$1 f=$2 st
+  read_settings_command "$SJ" "$key"
+  if [ -n "$SL_ERR" ]; then
+    echo "  settings.json 的 $key 无效：$SL_ERR"
+    return 1
+  fi
+  points_to "$SL_CMD" "$f" "$DEST"; st=$?
+  if [ "${3:-}" = absent ]; then
+    if [ "$st" != 1 ]; then
+      echo "  settings.json 指向面板脚本，但文件未安装"
+      return 1
+    elif [ -n "$SL_CMD" ]; then
+      echo "  settings.json 的 $key 配置的是别的程序（面板脚本未安装）"
+    fi
+    return 0
+  fi
+  case $st in
+    0) script_access "$DEST/$f"
+       if [ -n "$SCRIPT_ACCESS" ]; then
+         echo "  settings.json 的 $key 指向 $DEST/${f}：$SCRIPT_ACCESS"
+         return 1
+       fi
+       echo "  settings.json 的 $key 指向：$DEST/$f$(command_detail "$SL_CMD")" ;;
+    2) echo "  settings.json 的 $key 无法确认执行关系，或路径不是已安装副本：$DEST/$f$(command_detail "$SL_CMD")"
+       return 1 ;;
+    *) if [ "$key" = subagentStatusLine ] && [ -z "$SL_CMD" ]; then
+         echo "  settings.json 未配置 subagentStatusLine（面板脚本已安装）"
+       else
+         echo "  settings.json 的 $key 未指向 $f"
+       fi
+       return 1 ;;
+  esac
 }
 
 case $MODE in
@@ -161,25 +195,33 @@ install)
   rc=0
   echo
   [ "$SJ_BAD" = 1 ] && { echo "⚠ $SJ_BAD_MSG"; exit "$rc"; }
-  cmd=$(settings_cmd "$SJ" statusLine)
-  points_to "$cmd" statusline-command.sh "$DEST"; st=$?
-  case $st in
-    0) echo "settings.json 的 statusLine 已指向它：$DEST/statusline-command.sh$(command_detail "$cmd")" ;;
-    2) echo "⚠ statusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$DEST/statusline-command.sh$(command_detail "$cmd")"
-       echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
-    *) echo "⚠ settings.json 尚未配置 statusLine。请在 Claude Code 里运行 /statusline 选择，或手工写入："
-       echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
-  esac
-  if has_file subagent-statusline.sh; then
-    cmd=$(settings_cmd "$SJ" subagentStatusLine)
-    points_to "$cmd" subagent-statusline.sh "$DEST"; st=$?
+  read_settings_command "$SJ" statusLine
+  if [ -n "$SL_ERR" ]; then
+    echo "⚠ settings.json 的 statusLine 无效：$SL_ERR"
+  else
+    points_to "$SL_CMD" statusline-command.sh "$DEST"; st=$?
     case $st in
-      0) echo "settings.json 的 subagentStatusLine 已指向它：$DEST/subagent-statusline.sh$(command_detail "$cmd")" ;;
-      2) echo "⚠ subagentStatusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$DEST/subagent-statusline.sh$(command_detail "$cmd")"
-         echo '  "subagentStatusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh\""}' ;;
-      *) echo "⚠ settings.json 尚未配置 subagentStatusLine（agent 面板会用默认渲染）。手工写入："
-         echo '  "subagentStatusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh\""}' ;;
+      0) echo "settings.json 的 statusLine 已指向它：$DEST/statusline-command.sh$(command_detail "$SL_CMD")" ;;
+      2) echo "⚠ statusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$DEST/statusline-command.sh$(command_detail "$SL_CMD")"
+         echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
+      *) echo "⚠ settings.json 尚未配置 statusLine。请在 Claude Code 里运行 /statusline 选择，或手工写入："
+         echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
     esac
+  fi
+  if has_file subagent-statusline.sh; then
+    read_settings_command "$SJ" subagentStatusLine
+    if [ -n "$SL_ERR" ]; then
+      echo "⚠ settings.json 的 subagentStatusLine 无效：$SL_ERR"
+    else
+      points_to "$SL_CMD" subagent-statusline.sh "$DEST"; st=$?
+      case $st in
+        0) echo "settings.json 的 subagentStatusLine 已指向它：$DEST/subagent-statusline.sh$(command_detail "$SL_CMD")" ;;
+        2) echo "⚠ subagentStatusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$DEST/subagent-statusline.sh$(command_detail "$SL_CMD")"
+           echo '  "subagentStatusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh\""}' ;;
+        *) echo "⚠ settings.json 尚未配置 subagentStatusLine（agent 面板会用默认渲染）。手工写入："
+           echo '  "subagentStatusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh\""}' ;;
+      esac
+    fi
     echo "  注意：subagentStatusLine 已被上游弃用（2.1.330–2.1.332 起每会话警告一次，未来版本会"
     echo "  停止调用）。替代品是本仓库的 mod，在提示符里装："
     echo "    /plugin install cc-pills-agent-row --marketplace LightYourJourney/cc-pills"
@@ -200,28 +242,11 @@ check)
     echo "  缺少依赖 jq，无法检查 settings.json：$SJ"; exit 1
   fi
   [ "$SJ_BAD" = 1 ] && { echo "  $SJ_BAD_MSG"; exit 1; }
-  cmd=$(settings_cmd "$SJ" statusLine)
-  points_to "$cmd" statusline-command.sh "$DEST"; st=$?
-  case $st in
-    0) echo "  settings.json 的 statusLine 指向：$DEST/statusline-command.sh$(command_detail "$cmd")" ;;
-    2) echo "  settings.json 的 statusLine 无法确认执行关系，或路径不是已安装副本：$DEST/statusline-command.sh$(command_detail "$cmd")"; rc=1 ;;
-    *) echo "  settings.json 的 statusLine 未指向 statusline-command.sh"; rc=1 ;;
-  esac
-  cmd=$(settings_cmd "$SJ" subagentStatusLine)
+  check_key statusLine statusline-command.sh || rc=1
   if has_file subagent-statusline.sh; then
-    points_to "$cmd" subagent-statusline.sh "$DEST"; st=$?
-    case $st in
-      0) echo "  settings.json 的 subagentStatusLine 指向：$DEST/subagent-statusline.sh$(command_detail "$cmd")" ;;
-      2) echo "  settings.json 的 subagentStatusLine 无法确认执行关系，或路径不是已安装副本：$DEST/subagent-statusline.sh$(command_detail "$cmd")"; rc=1 ;;
-      *) echo "  settings.json 未配置 subagentStatusLine（面板脚本已安装）"; rc=1 ;;
-    esac
-  elif [ -n "$cmd" ]; then
-    points_to "$cmd" subagent-statusline.sh "$DEST"; st=$?
-    if [ "$st" != 1 ]; then
-      echo "  settings.json 指向面板脚本，但文件未安装"; rc=1
-    else      # 面板脚本没装、配的是别的程序：与本项目无关，不算失败
-      echo "  settings.json 的 subagentStatusLine 配置的是别的程序（面板脚本未安装）"
-    fi
+    check_key subagentStatusLine subagent-statusline.sh || rc=1
+  else
+    check_key subagentStatusLine subagent-statusline.sh absent || rc=1
   fi
   exit "$rc"
   ;;

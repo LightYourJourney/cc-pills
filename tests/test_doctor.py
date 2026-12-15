@@ -145,6 +145,10 @@ class DoctorSandbox:
         return subprocess.run([BASE_BASH, DOCTOR, *args], capture_output=True, text=True,
                               env=dict(self.env, **(env or {})), timeout=120)
 
+    def check_install(self):
+        return subprocess.run([BASE_BASH, INSTALL, '--check'], capture_output=True,
+                              text=True, env=self.env, timeout=60)
+
     @staticmethod
     def checks(r):
         return {m.group(2): (m.group(1), m.group(3)) for m in STATUS.finditer(r.stdout)}
@@ -505,6 +509,68 @@ class Doctor(unittest.TestCase):
                 self.assertIn('不是字符串', self.sb.detail(r, '安装/statusLine'))
                 self.assertNotIn('"bash",', r.stdout)
                 self.assertNotIn('\n]\n', r.stdout)
+
+    def test_malformed_statusline_fields_are_not_reported_as_ready(self):
+        self.sb.install(subagent=False)
+        cmd = f'bash "{self.sb.dest}/statusline-command.sh"'
+        cases = (
+            ('type', {'command': cmd}),
+            ('type', {'type': 'typo', 'command': cmd}),
+            ('command', {'type': 'command', 'command': cmd + '\0'}),
+            ('refreshInterval', {'type': 'command', 'command': cmd, 'refreshInterval': 0}),
+            ('padding', {'type': 'command', 'command': cmd, 'padding': '2'}),
+            ('hideVimModeIndicator', {'type': 'command', 'command': cmd, 'hideVimModeIndicator': 1}),
+        )
+        for label, entry in cases:
+            with self.subTest(entry=entry):
+                self.sb.write_settings({'statusLine': entry})
+                r = self.sb.run()
+                self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL', r.stdout)
+                self.assertIn(label, self.sb.detail(r, '安装/statusLine'))
+                check = self.sb.check_install()
+                self.assertEqual(check.returncode, 1, check.stdout)
+                self.assertIn(label, check.stdout)
+        # Optional documented fields are permitted, as are unfamiliar future fields.
+        self.sb.write_settings({'statusLine': {'type': 'command', 'command': cmd, 'refreshInterval': 5,
+                                               'padding': 0, 'hideVimModeIndicator': False, 'future': True}})
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '安装/statusLine'), 'PASS', r.stdout)
+        check = self.sb.check_install()
+        self.assertEqual(check.returncode, 0, check.stdout)
+
+    def test_only_direct_statusline_invocation_requires_execute_permission(self):
+        self.sb.install(subagent=False)
+        path = os.path.join(self.sb.dest, 'statusline-command.sh')
+        os.chmod(path, 0o644)
+        for cmd, want, rc in ((f'"{path}"', 'FAIL', 1),
+                              (f"""bash -c '"{path}"'""", 'FAIL', 1),
+                              (f'bash "{path}"', 'PASS', 0),
+                              (f"""bash -c 'bash "{path}"'""", 'PASS', 0)):
+            with self.subTest(command=cmd):
+                self.sb.write_settings({'statusLine': {'type': 'command', 'command': cmd}})
+                r = self.sb.run()
+                self.assertEqual(self.sb.status(r, '安装/statusLine'), want, r.stdout)
+                check = self.sb.check_install()
+                self.assertEqual(check.returncode, rc, check.stdout)
+                if rc:
+                    self.assertIn('不可执行', self.sb.detail(r, '安装/statusLine'))
+                    self.assertIn('不可执行', check.stdout)
+
+    def test_panel_checks_share_the_same_command_and_permissions_validation(self):
+        self.sb.install()
+        path = os.path.join(self.sb.dest, 'subagent-statusline.sh')
+        os.chmod(path, 0o644)
+        main = {'type': 'command', 'command': f'bash "{self.sb.dest}/statusline-command.sh"'}
+        for panel, detail in (({'command': f'bash "{path}"'}, 'type'),
+                              ({'type': 'command', 'command': f'"{path}"'}, '不可执行')):
+            with self.subTest(panel=panel):
+                self.sb.write_settings({'statusLine': main, 'subagentStatusLine': panel})
+                r = self.sb.run()
+                self.assertEqual(self.sb.status(r, '安装/subagentStatusLine'), 'FAIL', r.stdout)
+                self.assertIn(detail, self.sb.detail(r, '安装/subagentStatusLine'))
+                check = self.sb.check_install()
+                self.assertEqual(check.returncode, 1, check.stdout)
+                self.assertIn(detail, check.stdout)
 
     def test_bare_filename_is_not_accepted(self):
         """只有文件名、路径不明：install.sh --check 也不认，两边判断必须一致。"""

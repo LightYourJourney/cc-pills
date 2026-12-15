@@ -34,23 +34,26 @@ fi
 keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> [文件缺失时的修复建议] [未配置时的修复建议]
   local key=$1 f=$2 miss=$3 fix=${4:-bash install.sh} keyfix=${5:-} cmd st
   if [ "$SJ_OK" != 1 ]; then res "$SJ_STATE" "安装/$key" "settings.json 不可用，无法校验"; return; fi
-  # command 是数组 / 对象时，jq -r 会把多行 JSON 整个吐出来；Claude Code 也只执行字符串命令
-  case $(jq -r --arg k "$key" '.[$k].command | type' "$sj" 2>/dev/null) in
-    array|object) res FAIL "安装/$key" "command 不是字符串（是 JSON 数组或对象），Claude Code 不会执行它" \
-                    "改成字符串：\"command\": \"bash $DEST/$f\""
-                  return ;;
-  esac
-  cmd=$(jq -r --arg k "$key" '.[$k].command // empty' "$sj" 2>/dev/null)
+  read_settings_command "$sj" "$key" "$jq"
+  if [ -n "$SL_ERR" ]; then
+    res FAIL "安装/$key" "$SL_ERR" '核对该键的配置字段；type 必须为 "command"，command 必须是字符串'
+    return
+  fi
+  cmd=$SL_CMD
   if [ -z "$cmd" ]; then
+    if [ "$miss" = SKIP ]; then
+      res SKIP "安装/$key" "面板脚本未安装、也未配置"
+      return
+    fi
     [ -n "$keyfix" ] || keyfix="写入 \"$key\": {\"type\": \"command\", \"command\": \"bash \\\"\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/$f\\\"\"}"
     res "$miss" "安装/$key" "未配置" "$keyfix"
     return
   fi
   points_to "$cmd" "$f" "$DEST"; st=$?
   case $st in
-    0) if [ -f "$DEST/$f" ] && [ ! -r "$DEST/$f" ]; then
-         # 只判 -f 不够：chmod 000 的副本 bash 读不进来，状态栏是空的
-         res FAIL "安装/$key" "命令指向 $DEST/${f}，该文件存在但不可读（权限）" "chmod u+r \"$DEST/$f\""
+    0) script_access "$DEST/$f"
+       if [ -n "$SCRIPT_ACCESS" ]; then
+         res FAIL "安装/$key" "命令指向 $DEST/${f}：$SCRIPT_ACCESS" "chmod $SCRIPT_MODE \"$DEST/$f\""
        elif [ -f "$DEST/$f" ]; then
          res PASS "安装/$key" "指向 $DEST/$f$(command_detail "$cmd")"
        else
@@ -68,35 +71,22 @@ keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> [文件
        else
          res FAIL "安装/$key" "无法确认执行关系或路径不明$(command_detail "$cmd")" "$fix"
        fi ;;
-    *) res FAIL "安装/$key" "命令未指向已安装副本$(command_detail "$cmd")" "改成指向 $DEST/$f 的绝对路径" ;;
+    *) if [ "$miss" = SKIP ]; then
+         res SKIP "安装/$key" "面板脚本未安装；subagentStatusLine 配置的是别的程序"
+       else
+         res FAIL "安装/$key" "命令未指向已安装副本$(command_detail "$cmd")" "改成指向 $DEST/$f 的绝对路径"
+       fi ;;
   esac
 }
 keycheck statusLine statusline-command.sh FAIL
 
-sub_installed=0
-[ -f "$DEST/subagent-statusline.sh" ] && sub_installed=1
-sub_cfg=0; sub_cmd=""
-if [ "$SJ_OK" = 1 ]; then
-  sub_cmd=$(jq -r '.subagentStatusLine.command // empty' "$sj" 2>/dev/null)
-  [ -n "$sub_cmd" ] && sub_cfg=1
-fi
-if [ "$sub_installed" = 0 ] && [ "$SJ_OK" != 1 ]; then
-  res "$SJ_STATE" 安装/subagentStatusLine "settings.json 不可用，无法校验"
-elif [ "$sub_installed" = 0 ] && [ "$sub_cfg" = 0 ]; then
-  res SKIP 安装/subagentStatusLine "面板脚本未安装、也未配置"
-elif [ "$sub_installed" = 0 ] && { points_to "$sub_cmd" subagent-statusline.sh "$DEST"; [ $? = 1 ]; }; then
-  # 配的是别的面板程序（命令里根本没有本项目的脚本名）：与本项目无关，不是故障
-  res SKIP 安装/subagentStatusLine "面板脚本未安装；subagentStatusLine 配置的是别的程序"
-else
-  # 面板脚本没装：建议可照做的修复。普通 bash install.sh 不装面板（install.sh:43 只看
-  # --with-subagent），照旧提示会陷入「装完 FAIL 依旧」的死循环；改用 mod 则不需要这份脚本。
-  # 面板脚本已装但 settings 没配：两条路都通——已改用 mod 的删掉脚本，继续用 bash 面板的才写键；
-  # 只让人写键的话，已装 mod 的人照做会画两行（README / DECISIONS 要求装 mod 后删脚本）。
-  keycheck subagentStatusLine subagent-statusline.sh \
-    "$([ "$sub_installed" = 1 ] && echo WARN || echo FAIL)" \
-    "删掉 settings.json 的 subagentStatusLine，改用 mod（/plugin install cc-pills-agent-row --marketplace LightYourJourney/cc-pills）；或 bash install.sh --with-subagent" \
-    "已改用 mod（cc-pills-agent-row）就删掉 $DEST/subagent-statusline.sh；继续用 bash 面板才写入 \"subagentStatusLine\": {\"type\": \"command\", \"command\": \"bash \\\"\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/subagent-statusline.sh\\\"\"}"
-fi
+# 面板脚本没装：建议 --with-subagent 或改用 mod；已配置别的程序则不算故障。
+# 面板脚本装了但没配：已改用 mod 的删掉脚本，继续用 bash 面板的才写键。
+sub_missing=SKIP
+[ -f "$DEST/subagent-statusline.sh" ] && sub_missing=WARN
+keycheck subagentStatusLine subagent-statusline.sh "$sub_missing" \
+  "删掉 settings.json 的 subagentStatusLine，改用 mod（/plugin install cc-pills-agent-row --marketplace LightYourJourney/cc-pills）；或 bash install.sh --with-subagent" \
+  "已改用 mod（cc-pills-agent-row）就删掉 $DEST/subagent-statusline.sh；继续用 bash 面板才写入 \"subagentStatusLine\": {\"type\": \"command\", \"command\": \"bash \\\"${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/subagent-statusline.sh\\\"\"}"
 
 for f in statusline-command.sh statusline-tokens.py statusline-theme.py statusline-history.py subagent-statusline.sh; do
   dst=$DEST/$f; src=$REPO/src/$f
