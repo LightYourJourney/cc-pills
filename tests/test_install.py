@@ -154,6 +154,15 @@ class Install(unittest.TestCase):
         self.assertEqual([c for c in calls if len(c) > 1 and c[:2] == ('plugin', 'install')], [])
         self.assertEqual([c for c in calls if len(c) > 1 and c[:2] == ('plugin', 'update')], [])
 
+    def test_manage_settings_directory_reports_clean_error(self):
+        os.makedirs(os.path.join(self.dest, 'settings.json'))
+        manage = self.load_manage()
+        manage.cli = lambda *args: '2.1.346 (Claude Code)'
+        with self.assertRaises(ValueError) as error:
+            manage.plugin('install')
+        self.assertIn('settings.json 不是普通文件', str(error.exception))
+        self.assertNotIn('Errno', str(error.exception))
+
     def test_manage_settings_fifo_does_not_block(self):
         """settings.json 是 FIFO 时 manage 不能阻塞在读取上（O_NONBLOCK + 普通文件检查）。"""
         os.mkfifo(os.path.join(self.dest, 'settings.json'))

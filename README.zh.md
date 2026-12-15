@@ -146,8 +146,7 @@ status_page = off
 
 ## 故障排查
 
-先运行 `bash install.sh --check`，再运行 `bash tools/doctor.sh`。默认隐藏配置命令，跳过有差异的主栏副本。
-仅在信任副本时使用 `--runtime`。分享 `--verbose` 输出前请检查敏感信息。
+先运行 `bash install.sh --check`，再运行 `bash tools/doctor.sh`。默认隐藏配置命令；有差异的副本仍会比较并报告，但不会执行（跳过其自述与冒烟）。仅在信任副本时使用 `--runtime`，它还会允许运行已安装的 `statusline-tokens.py` 探针。分享 `--verbose` 输出前请检查敏感信息。
 
 ### 故障场景与诊断结果
 

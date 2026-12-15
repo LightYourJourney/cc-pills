@@ -38,7 +38,7 @@
 scrub() {
   local nl=$'\001' dq sq cs jv jvq evc v1 v2 uusr k kw yscheme exprs exprs2 pwdeq ck ckv arr
   dq='"([^"\\]|\\.)*("|$)'
-  sq="'[^']*('|\$)"
+  sq="'([^'\\\\]|\\\\.|'')*('|\$)"
   cs='\$\([^)]*\)|`[^`]*`'
   # curl -u 的用户名：普通字符，或 $NAME / 完整的 ${NAME}；未闭合的 ${NAME:-… 不算（见第二段注释）
   uusr='([^:[:space:]"'\''/${]|[$][A-Za-z_][A-Za-z0-9_]*|[$][{][A-Za-z_][A-Za-z0-9_]*[}])+'

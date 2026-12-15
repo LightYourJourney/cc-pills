@@ -8,7 +8,7 @@ Subscription mode keeps Claude Code's equivalent cost. Relay mode defaults to lo
 
 ### Local pricing
 
-Session cost covers the full readable transcript and subtasks. For each unique message ID, multiply input, output, cache reads, five-minute writes and one-hour writes by their corresponding rates and divide by one million. One-hour writes count toward total writes. Unspecified write durations use the five-minute rate. Decimal amounts are rounded to cents for display.
+Session cost covers the full readable transcript and subtasks. For each unique message ID, multiply input, output, cache reads, five-minute writes and one-hour writes by their corresponding rates and divide by one million. Total cache writes include one-hour writes; the five-minute portion is total writes minus one-hour writes. Unspecified write durations use the five-minute rate. Decimal amounts are rounded to cents for display.
 
 Built-in rates follow [Anthropic standard API pricing](https://platform.claude.com/docs/en/about-claude/pricing), checked on 2026-12-14 and stored offline. Haiku 5.5 uses its higher rate for the entire request above 100,000 input tokens including cache reads and writes. Custom rates take priority. Matching ignores case, a trailing `[1m]` and standard date suffixes. Proxy aliases require explicit rates. Estimates exclude tools, batch discounts, fast mode, regional and proxy multipliers.
 

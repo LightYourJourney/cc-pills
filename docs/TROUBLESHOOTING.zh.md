@@ -18,7 +18,7 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 |---|---|
 | `bash install.sh --check` | 比较安装副本，检查配置能否明确调用目标脚本 |
 | `bash tools/doctor.sh` | 检查依赖、安装、缓存和数据来源。主栏和面板分别比对，默认通过仓库源码运行内容相同的代码 |
-| `bash tools/doctor.sh --runtime` | 信任本机修改后，允许执行有差异且支持自述的副本。其行为可能超出只读范围 |
+| `bash tools/doctor.sh --runtime` | 信任本机修改后，允许执行有差异的副本，包括已安装的 `statusline-tokens.py` 探针（该助手不支持 `--facts`）。其行为可能超出只读范围 |
 | `bash tools/doctor.sh --verbose` | 显示经过过滤的配置命令。安装器也支持此选项。它不授权执行差异副本 |
 
 默认隐藏完整命令。详细模式会过滤常见令牌、口令、认证头与 URL 参数，仍可能留下 Cookie 参数、嵌套数组、路径等敏感信息。分享前请检查输出，尤其是 [过滤规则](DECISIONS.md#运行诊断doctor) 未覆盖的写法。
@@ -77,7 +77,7 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 | 面板上次写回失败（含原因码、年龄；超过 1 天视为面板可能已停跑） | WARN | `缓存/面板锁` |
 | 面板的写回失败标记不是普通文件（目录或符号链接，读不出原因） | WARN | `缓存/面板锁` |
 | 缓存目录不可写 | FAIL | `缓存/后台刷新` |
-| 显式 `CLAUDE_SL_TMP` 指向的目录不存在（渲染不会创建） | FAIL | `缓存/根` |
+| 显式 `CLAUDE_SL_TMP` 不存在或不可用（渲染不会创建显式根；自定义 `CLAUDE_CONFIG_DIR` 时，有效根下缺失的 `profile-<digest>` 子目录会在首次刷新创建，报 SKIP） | FAIL / SKIP | `缓存/根` |
 | 手动回退但找不到 CC Switch 库 | WARN | `数据/CCSwitch库` |
 | CC Switch 供应商不唯一 / 日限额值非法 / 当前供应商缺少可归属的 ID | WARN | `数据/CCSwitch库` |
 | 日限额未设置（当前供应商唯一） | SKIP | `数据/CCSwitch库` |

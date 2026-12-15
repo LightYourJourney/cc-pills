@@ -86,7 +86,7 @@ To restore 1.3.0 relay accounting, change `cost_source` to `ccswitch`. Only this
 
 ## Cache
 
-Custom Claude configuration directories have separate cache roots keyed by a path digest. The main line and the subagent panel share one per-user private directory,
+Custom Claude configuration directories have separate cache roots keyed by a path digest: `${TMPDIR:-/tmp}/claude-sl-<uid>-profile-<digest>` (or `$CLAUDE_SL_TMP/profile-<digest>`). The main line and the subagent panel share one per-user private directory,
 `${TMPDIR:-/tmp}/claude-sl-<uid>` (directory 0700, files 0600): palette, git, token, status
 page, refresh lock, and the panel's rate state. Every read checks that the file belongs to
 you, is a regular file, and is **not a symlink** — symlinks are never followed. Every write
@@ -111,4 +111,5 @@ panel state. The 30-day threshold is a constant — there is no config knob.
 move into the private root on the first refresh; the legacy panel state is *not* migrated
 (only rate baselines — losing it costs one frame). **Rollback**: delete the whole cache
 directory to cold-start; it is recreated on the next refresh. An explicit `CLAUDE_SL_TMP`
-is not recreated for you (the diagnostic reports FAIL).
+root is not recreated for you (the diagnostic reports FAIL); with a custom `CLAUDE_CONFIG_DIR`,
+its `profile-<digest>` subdirectory is created on the first refresh when the root exists and is safe.

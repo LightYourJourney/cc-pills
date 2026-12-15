@@ -2370,6 +2370,8 @@ class Doctor(unittest.TestCase):
             ('password: "pa\\"ss"', 'password: ***', 'pa\\"ss'),
             ('password: "secret', 'password: ***', 'secret'),
             ("password: 'secret", 'password: ***', 'secret'),
+            ("password: 'pa''ss'", 'password: ***', "pa''ss"),
+            ("api_key: 'ab\\'cd'", 'api_key: ***', "ab\\'cd"),
         ):
             with self.subTest(text=text):
                 got = self.assert_scrub(text)

@@ -22,7 +22,7 @@ Status requests default to off. Set `status_page = on` to see service alerts. If
 |---|---|
 | `bash install.sh --check` | Compare installed files and check whether the command invokes the expected script |
 | `bash tools/doctor.sh` | Check dependencies, installation, cache and data sources. The doctor compares each script separately and runs identical code from the checkout |
-| `bash tools/doctor.sh --runtime` | Allow locally modified scripts that support `--facts` to run. Only use this if you trust them. Modified scripts can have side effects |
+| `bash tools/doctor.sh --runtime` | Allow locally modified copies to run, including the installed `statusline-tokens.py` provider probe (which does not support `--facts`). Only use this if you trust them; modified copies can have side effects |
 | `bash tools/doctor.sh --verbose` | Include filtered commands. The installer also supports this flag. It grants no execution permission |
 
 Full commands are hidden by default. Verbose output filters common tokens, passwords, authorization headers and URL parameters.
@@ -81,7 +81,7 @@ The render path never calls the diagnostic, so refreshes do not get slower.
 | Panel's last write failed (reason code and age; past 1 day it is treated as possibly stopped) | WARN | `缓存/面板锁` |
 | Panel's write-failure marker is not a regular file (directory or symlink, reason unreadable) | WARN | `缓存/面板锁` |
 | Cache directory not writable | FAIL | `缓存/后台刷新` |
-| Explicit `CLAUDE_SL_TMP` missing (renderer never creates it) | FAIL | `缓存/根` |
+| Explicit `CLAUDE_SL_TMP` missing or unusable (renderer never creates the explicit root; for a custom `CLAUDE_CONFIG_DIR`, a missing `profile-<digest>` subdirectory under a valid root is created on first refresh and reported SKIP) | FAIL / SKIP | `缓存/根` |
 | Manual fallback without a CC Switch database | WARN | `数据/CCSwitch库` |
 | CC Switch provider not unique / invalid daily limit / current provider has no attributable ID | WARN | `数据/CCSwitch库` |
 | Daily limit not set (single current provider) | SKIP | `数据/CCSwitch库` |

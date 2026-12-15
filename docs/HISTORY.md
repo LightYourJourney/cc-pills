@@ -971,3 +971,26 @@ README 与 DECISIONS，另加 Fowler 坏味道基线；规格轴对照 DECISIONS
 | 工具与诊断 | c3b74fd | tokens 信任边界、scoped 缓存根、manage FIFO、scrub、preview |
 | mod / CI / 测试 | 98e0cb2 | 环境隔离、插件测试计数、refresh 失败、AgentRow |
 | 文档与 facts 转义 | 见本提交 | 五处文档、DECISIONS 补充、本记录与协议扩展 |
+
+
+## 2026-12-15 第二轮全量审查与修复（HEAD 38061cc 之后）
+
+在上一轮修复之上再做 5 路只读复核（含对 `f302cb1..38061cc` 新代码的回归审查），886 项测试全过，无未决项。
+
+### 发现与处理
+
+| 区域 | 发现 | 处理 |
+|---|---|---|
+| 主栏 / 面板 / doctor | 上一批改动把自定义 `CLAUDE_CONFIG_DIR` + 默认缓存根误改成嵌套 `claude-sl-<uid>/profile-<PK>`，父目录不存在导致首次刷新永远建不出缓存根；显式根为符号链接时可由嵌套 `profile-<PK>` 绕过 `root_ok`；面板默认 scoped 路径与主栏不一致；面板显式根无效时自述 `/claude-…` 虚假路径；doctor 把悬空符号链接根报成「不存在」，tokens 助手在仓库源码缺失时默认回退执行已安装副本 | 恢复兄弟目录 `claude-sl-<uid>-profile-<PK>`；显式根必须先过 `root_ok` 再接受嵌套目录；面板同步并校验父根、保留预期状态路径；doctor 按父根优先（含 `-L` 先于 `-e`）判定；仓库助手不可用则 SKIP，默认绝不运行已安装副本 |
+| Python 助手 | `daily_ok` 漏校 `changed_zone`（`null` 等永久报错且不删）；`valid_state` 接受 float 时间戳 / bool 标志导致 `today.json` 每轮被删；`local_today` 漏捕 `transcript_stream` 的 `ValueError`；深层嵌套 JSON 抛 `RecursionError` 未被捕获；`transcript_files` 仍穿过 `subagents`/`workflows` 目录符号链接 | 逐项补校验与捕获；目录符号链接与日统计同口径拒绝 |
+| 工具 / CI | `scrub` 单引号不支持 SQL/YAML `''` 与 Python `\'` 转义，漏出后半截凭据；`manage` 读目录型 `settings.json` 抛原始 `Errno` 并漏 fd；macOS CI 语法检查校验 PATH 的 `bash` 而非刚选出的 `$BASH` | 单引号规则支持 `''` / `\'`；`fstat` 先于 `fdopen` 并友好报错；CI 改用 `$BASH` |
+| 测试 | 假 python 仍按 `$3` 取色板路径（加 `-I` 后实为 `$4`），用例失去检出力并把 `tests/dracula` 误写进仓库 | 改 `$4`，删除误提交的 `tests/dracula` |
+| 文档 | `--runtime` 未说明还会执行已安装 tokens 探针；显式 `CLAUDE_SL_TMP` 与 profile 子目录行为；自定义缓存根完整路径；DECISIONS 把格式 4/5/6 的来源写串；ACCOUNTING 一小时写入英中表述相反；README 的 doctor「跳过有差异主栏」已过时 | 六处英中同步修正 |
+
+### 阶段
+
+| 阶段 | 提交 | 测试（累计） | 备注 |
+|---|---|---|---|
+| Python 助手 | da0246e | 880（新增 4） | changed_zone、valid_state、ValueError、RecursionError、目录符号链接 |
+| scoped 根与信任边界 | 40cfe1e | 885（新增 5） | 路径回归、父根符号链接、面板一致性、doctor/data、CI、测试参数与残留 |
+| scrub / manage / 文档 | 见本提交 | 886（新增 1） | 单引号转义、settings 非普通文件、六处文档、本记录 |

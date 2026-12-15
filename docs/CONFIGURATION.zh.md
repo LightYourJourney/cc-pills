@@ -82,7 +82,7 @@ bash "$sl" --history clear-prices
 
 ## 缓存
 
-自定义 Claude 配置目录会给缓存根加独立的路径摘要。主栏与 subagent 面板共用同一个每用户私有目录 `${TMPDIR:-/tmp}/claude-sl-<uid>`
+自定义 Claude 配置目录会给缓存根加独立的路径摘要：`${TMPDIR:-/tmp}/claude-sl-<uid>-profile-<digest>`（显式 `CLAUDE_SL_TMP` 时为 `$CLAUDE_SL_TMP/profile-<digest>`）。主栏与 subagent 面板共用同一个每用户私有目录 `${TMPDIR:-/tmp}/claude-sl-<uid>`
 （目录 0700、文件 0600）：色板、git、token、状态页、刷新锁，以及面板的速率状态。
 读取前校验「属于本人、是普通文件、不是符号链接」——符号链接一律不跟随；写入一律
 `mktemp`（O_EXCL）+ 原子 `mv`，Python 侧用 `mkstemp` + `os.replace`。
@@ -101,4 +101,4 @@ bash "$sl" --history clear-prices
 
 **迁移**：旧版写在 `/tmp` 的本会话 token / 跳过标记 / 会话状态在首次刷新时搬入；旧的面板
 状态不迁移（只有速率基线，丢失代价是一帧）。**回滚**：删掉整个缓存目录即回到冷启动，
-下一轮自动重建；显式 `CLAUDE_SL_TMP` 删掉后需自己重建（doctor 会报 FAIL）。
+下一轮自动重建；显式 `CLAUDE_SL_TMP` 根删掉后需自己重建（doctor 会报 FAIL）；自定义 `CLAUDE_CONFIG_DIR` 时，根存在且安全的 `profile-<digest>` 子目录会在首次刷新创建。

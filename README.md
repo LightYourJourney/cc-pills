@@ -165,8 +165,7 @@ The renderer uses a private temporary directory for each user. See [paths, migra
 
 ## Troubleshooting
 
-Run `bash install.sh --check`, then `bash tools/doctor.sh`. Commands are hidden by default and modified main scripts are skipped.
-Only use `--runtime` with trusted scripts. Check `--verbose` output for sensitive data before sharing.
+Run `bash install.sh --check`, then `bash tools/doctor.sh`. Commands are hidden by default. Modified copies are still compared and reported, but are not executed (their `--facts` and smoke test are skipped) unless you pass `--runtime`; `--runtime` also allows running the installed `statusline-tokens.py` provider probe. Check `--verbose` output for sensitive data before sharing.
 
 ### Scenario → result
 

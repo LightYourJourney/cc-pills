@@ -56,13 +56,19 @@ def settings_doc():
         return None
     except OSError:
         raise ValueError('无法读取 settings.json，确认旧 bash 面板是否已停用后再安装 AgentRow')
-    with os.fdopen(fd, encoding='utf-8') as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-            raise ValueError('settings.json 不是普通文件，无法确认旧 bash 面板是否已停用后再安装 AgentRow')
-        try:
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise ValueError('无法读取 settings.json，确认旧 bash 面板是否已停用后再安装 AgentRow')
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        raise ValueError('settings.json 不是普通文件，无法确认旧 bash 面板是否已停用后再安装 AgentRow')
+    try:
+        with os.fdopen(fd, encoding='utf-8') as f:
             return json.load(f)
-        except ValueError:
-            raise ValueError('无法读取 settings.json，确认旧 bash 面板是否已停用后再安装 AgentRow')
+    except (OSError, ValueError):
+        raise ValueError('无法读取 settings.json，确认旧 bash 面板是否已停用后再安装 AgentRow')
 
 
 def plugin(action):
