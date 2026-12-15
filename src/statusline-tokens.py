@@ -247,6 +247,9 @@ def session_key(sid):
 def transcript_files(path):
     """主 transcript + 同会话 subagent / workflow transcript（CC Switch 同口径）。"""
     raw = path[:-6] if path.endswith('.jsonl') else path
+    # 入口主日志由调用方显式指定，可以是链接；按它自动枚举的会话目录不可以。
+    if os.path.islink(raw):
+        return [path]
     base = glob.escape(raw)                    # 路径里的 [ ] * ? 不能当通配符（如 CLAUDE_CONFIG_DIR=~/claude[1]）
     # glob 也列出断链、名为 *.jsonl 的目录、符号链接与无权读的文件：打开时一抛异常，整轮没有输出、
     # 游标也不落盘，之后每轮如此，该会话永久不出数（同约束 6 那条「每轮再死一次」）。
@@ -634,6 +637,10 @@ def local_quote(row, prices):
 
 def project_logs(root, midnight):
     """只枚举 Claude Code 的固定目录层级，不递归用户工作区、不跟随目录链接。"""
+    # root 是配置目录下的 projects，而非显式选定的配置目录本身。
+    if os.path.islink(root):
+        return
+
     def children(path):
         try:
             with os.scandir(path) as entries:

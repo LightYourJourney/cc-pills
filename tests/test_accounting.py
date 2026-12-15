@@ -669,6 +669,17 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(result['dout'], '用尽')
         self.assertEqual(self.local()['rtoday'], '20.0000')
 
+    def test_symlinked_projects_root_does_not_import_other_profile_usage(self):
+        alt = Path(self.d, 'alt')
+        self.tp = self.write('alt/explicit.jsonl', [self.row('local')])
+        self.env['CLAUDE_CONFIG_DIR'] = str(alt)
+        self.write('other/projects/p/main.jsonl', [self.row('foreign', count=7000000)])
+        (alt / 'projects').symlink_to(Path(self.d, 'other', 'projects'), target_is_directory=True)
+        result = self.local()
+        self.assertEqual(result['rcost'], '4.0000')
+        self.assertEqual(result['rtoday'], '4.0000')
+        self.assertNotEqual(result.get('dout'), '用尽')
+
     def test_other_session_incremental_append_replacement_and_delete(self):
         other = self.write('cfg/projects/b/session.jsonl', [self.row('b')])
         self.assertEqual(self.local()['rtoday'], '8.0000')
