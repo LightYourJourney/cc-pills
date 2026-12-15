@@ -7,25 +7,31 @@ SLT_OK=$F_slt_ok                        # 可不可用由渲染脚本说了算�
 SLT_WHY=缓存根不可用                    # 后面各项 SKIP 的理由；默认根还没创建时不算「不可用」
 if [ "$SLT_OK" = 1 ]; then
   res PASS 缓存/根 "$SLT$src_note"
+elif [ "$F_slt_explicit" = 1 ] && [ "$F_scoped" = 1 ] && [ "${SLT%/*}" != "$SLT" ]; then
+  root=${SLT%/*}
+  if [ -L "$root" ]; then
+    res FAIL 缓存/根 "${root}（CLAUDE_SL_TMP）是符号链接：渲染不会跟随" "换成真实目录，或删掉链接后让刷新重建"
+  elif [ ! -e "$root" ]; then
+    res FAIL 缓存/根 "${root}（CLAUDE_SL_TMP）不存在：显式路径必须由调用方建好，后台刷新不会创建" \
+      "mkdir -m 700 \"$root\"，或取消 CLAUDE_SL_TMP"
+  elif [ ! -d "$root" ]; then
+    res FAIL 缓存/根 "${root}（CLAUDE_SL_TMP）存在但不是目录" "删掉它：rm -f \"$root\"（下次刷新重建）"
+  elif [ ! -O "$root" ]; then
+    res FAIL 缓存/根 "${root}（CLAUDE_SL_TMP）不属于当前用户；渲染会拒绝读取" "换一个 CLAUDE_SL_TMP，或删掉该目录"
+  elif [ -L "$SLT" ]; then
+    res FAIL 缓存/根 "$SLT$src_note 是符号链接：渲染不会跟随" "换成真实目录，或删掉链接后让刷新重建"
+  elif [ ! -e "$SLT" ]; then
+    res SKIP 缓存/根 "$SLT 尚未创建；首次后台刷新会以 0700 创建"
+    SLT_WHY=缓存根还没创建
+  elif [ ! -d "$SLT" ]; then
+    res FAIL 缓存/根 "$SLT$src_note 存在但不是目录" "删掉它：rm -f \"$SLT\"（下次刷新重建）"
+  else
+    res FAIL 缓存/根 "$SLT$src_note 不属于当前用户；渲染会拒绝读取" "换一个 CLAUDE_SL_TMP，或删掉该目录"
+  fi
 elif [ -L "$SLT" ]; then
   res FAIL 缓存/根 "$SLT$src_note 是符号链接：渲染不会跟随" "换成真实目录，或删掉链接后让刷新重建"
 elif [ ! -e "$SLT" ]; then
-  if [ "$F_slt_explicit" = 1 ] && [ "$F_scoped" = 1 ]; then
-    root=${SLT%/*}
-    if [ "$root" != "$SLT" ] && [ -d "$root" ] && [ ! -L "$root" ] && [ -O "$root" ]; then
-      res SKIP 缓存/根 "$SLT 尚未创建；首次后台刷新会以 0700 创建"
-      SLT_WHY=缓存根还没创建
-    elif [ ! -e "$root" ]; then
-      res FAIL 缓存/根 "${root}（CLAUDE_SL_TMP）不存在：显式路径必须由调用方建好，后台刷新不会创建" \
-        "mkdir -m 700 \"$root\"，或取消 CLAUDE_SL_TMP"
-    elif [ -L "$root" ]; then
-      res FAIL 缓存/根 "${root}（CLAUDE_SL_TMP）是符号链接：渲染不会跟随" "换成真实目录，或删掉链接后让刷新重建"
-    elif [ ! -d "$root" ]; then
-      res FAIL 缓存/根 "${root}（CLAUDE_SL_TMP）存在但不是目录" "删掉它：rm -f \"$root\"（下次刷新重建）"
-    else
-      res FAIL 缓存/根 "${root}（CLAUDE_SL_TMP）不属于当前用户；渲染会拒绝读取" "换一个 CLAUDE_SL_TMP，或删掉该目录"
-    fi
-  elif [ "$F_slt_explicit" = 1 ]; then
+  if [ "$F_slt_explicit" = 1 ]; then
     res FAIL 缓存/根 "${SLT}（CLAUDE_SL_TMP）不存在：显式路径必须由调用方建好，后台刷新不会创建" \
       "mkdir -m 700 \"$SLT\"，或取消 CLAUDE_SL_TMP"
   else

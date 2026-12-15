@@ -801,6 +801,22 @@ class Doctor(unittest.TestCase):
         r = self.sb.run(env={'CLAUDE_SUBAGENT_SL_STATE': os.path.join(self.sb.d, 'own.json')})
         self.assertEqual(self.sb.status(r, '缓存/面板锁'), 'SKIP')
 
+    def test_scoped_explicit_symlink_root_fails(self):
+        profile = os.path.join(self.sb.d, 'profile')
+        os.makedirs(profile)
+        target = os.path.join(self.sb.d, 'target')
+        os.makedirs(target, mode=0o700)
+        link = os.path.join(self.sb.d, 'linkroot')
+        os.symlink(target, link)
+        r = self.sb.run(env={'CLAUDE_CONFIG_DIR': profile, 'CLAUDE_SL_TMP': link})
+        self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL', r.stdout)
+        self.assertIn('符号链接', self.sb.detail(r, '缓存/根'))
+        dangling = os.path.join(self.sb.d, 'dangling')
+        os.symlink(os.path.join(self.sb.d, 'gone'), dangling)
+        r = self.sb.run(env={'CLAUDE_CONFIG_DIR': profile, 'CLAUDE_SL_TMP': dangling})
+        self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL', r.stdout)
+        self.assertIn('符号链接', self.sb.detail(r, '缓存/根'))
+
     def test_newline_cache_path_is_diagnosed(self):
         """CLAUDE_SL_TMP 含换行：--facts 转义送达，doctor 解码后按真实路径检查。"""
         slt = os.path.join(self.sb.d, 'a\nb')

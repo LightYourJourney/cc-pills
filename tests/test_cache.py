@@ -1684,7 +1684,7 @@ class RefreshState(unittest.TestCase):
             f.write('\n'.join(l for l in lines if not l.startswith('T_SEC=')) + '\n')
         with open(tc, 'w') as f:
             f.write('\n'.join(l for l in lines if not l.startswith('T_DIM=')) + '\n')
-        env, marker = self.fake_python(f'cp "{first}" "$3"')
+        env, marker = self.fake_python(f'cp "{first}" "$4"')
         self.sb.refresh(self.sb.repo, env=env)
         self.assertEqual(self.calls(marker), 1, '缺键的色板被当成可用，没有重算')
         self.assertTrue(os.path.isfile(tc + '.fail'), '助手写出的色板缺键，却被第一次读到的键补齐、判成可用')
@@ -1789,6 +1789,46 @@ class ProfileIsolation(unittest.TestCase):
                 self.assertTrue(os.path.isdir(roots[-1]))
                 self.assertFalse(os.path.exists(os.path.join(roots[-1], 'claude-sl-status.try')))
             self.assertNotEqual(roots[0], roots[1])
+
+    def test_scoped_default_root_is_sibling_and_created_on_refresh(self):
+        """自定义 CLAUDE_CONFIG_DIR + 默认缓存根：路径是 claude-sl-<uid>-profile-<PK> 兄弟目录，
+        刷新能创建它，且与面板状态目录一致。"""
+        with Sandbox() as sb:
+            tmp = os.path.join(sb.dir, 'tmp')
+            os.makedirs(tmp, mode=0o700)
+            cfg = os.path.join(sb.home, 'profile')
+            os.makedirs(cfg)
+            env = {k: v for k, v in sb.env.items() if k != 'CLAUDE_SL_TMP'}
+            env.update(TMPDIR=tmp, CLAUDE_CONFIG_DIR=cfg)
+            facts, _ = run_facts(SCRIPT, env)
+            root = facts['slt']
+            self.assertTrue(root.startswith(os.path.join(tmp, f'claude-sl-{os.getuid()}-profile-')), root)
+            self.assertEqual(facts['slt_ok'], '0')
+            subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, '-', 'same'], env=env, check=True, timeout=15)
+            self.assertTrue(os.path.isdir(root), '刷新没有创建自定义配置目录的缓存根')
+            self.assertEqual(stat.S_IMODE(os.stat(root).st_mode), 0o700)
+            panel, _ = run_facts(os.path.join(os.path.dirname(SCRIPT), 'subagent-statusline.sh'), env)
+            self.assertEqual(os.path.dirname(panel['state']), root)
+
+    def test_scoped_explicit_symlink_root_is_rejected(self):
+        """显式根是符号链接时，即使目标里有同名 profile 子目录也不能通过 root_ok。"""
+        with Sandbox() as sb:
+            target = os.path.join(sb.dir, 'target')
+            os.makedirs(target, mode=0o700)
+            link = os.path.join(sb.dir, 'linkroot')
+            os.symlink(target, link)
+            cfg = os.path.join(sb.home, 'profile')
+            os.makedirs(cfg)
+            env = dict(sb.env, CLAUDE_SL_TMP=link, CLAUDE_CONFIG_DIR=cfg)
+            facts, _ = run_facts(SCRIPT, env)
+            nested = facts['slt']
+            self.assertTrue(nested.startswith(link + '/profile-'), nested)
+            os.makedirs(os.path.join(target, os.path.basename(nested)), mode=0o700)
+            again, _ = run_facts(SCRIPT, env)
+            self.assertEqual(again['slt_ok'], '0', '符号链接父根下的 profile 目录被接受了')
+            subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, '-', 'same'], env=env, check=True, timeout=15)
+            self.assertEqual(os.listdir(os.path.join(target, os.path.basename(nested))), [],
+                             '刷新把缓存写进了符号链接目标')
 
     def test_explicit_cache_history_works_before_profile_directory_exists(self):
         """自定义配置目录 + 显式 CLAUDE_SL_TMP：profile 子目录尚未被刷新创建时，

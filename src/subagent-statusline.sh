@@ -84,7 +84,7 @@ fnv64() {
   printf -v PK '%016x' "$h"
 }
 
-state_ok=0; make_root=0
+state_ok=0; make_root=0; base_safe=1
 if [ -n "${CLAUDE_SUBAGENT_SL_STATE:-}" ]; then
   STATE=$CLAUDE_SUBAGENT_SL_STATE; state_ok=1   # 显式文件：父目录由调用方负责
 else
@@ -101,16 +101,15 @@ else
   if [ "$scope" != "$HOME/.claude" ]; then
     fnv64 "$scope"
     if [ "$make_root" = 1 ]; then
-      sroot="$sroot-profile-$PK"
-    elif [ -d "$sroot" ] && [ ! -L "$sroot" ] && [ -O "$sroot" ]; then
-      sroot="$sroot/profile-$PK"; make_root=1
+      sroot="$sroot-profile-$PK"                  # 默认根与主栏同用兄弟目录
     else
-      sroot=""
+      if [ -d "$sroot" ] && [ ! -L "$sroot" ] && [ -O "$sroot" ]; then base_safe=1; else base_safe=0; fi
+      sroot="$sroot/profile-$PK"; make_root=1    # 显式根：与主栏同嵌套子目录，根无效时仍自述预期路径
     fi
   fi
   STATE="$sroot/claude-subagent-sl-${UID:-0}.json"
-  [ "$make_root" = 1 ] && [ "${1:-}" != --facts ] && [ ! -d "$sroot" ] && mkdir -m 700 "$sroot" 2>/dev/null
-  [ -d "$sroot" ] && [ ! -L "$sroot" ] && [ -O "$sroot" ] && state_ok=1
+  [ "$base_safe" = 1 ] && [ "$make_root" = 1 ] && [ "${1:-}" != --facts ] && [ ! -d "$sroot" ] && mkdir -m 700 "$sroot" 2>/dev/null
+  [ "$base_safe" = 1 ] && [ -d "$sroot" ] && [ ! -L "$sroot" ] && [ -O "$sroot" ] && state_ok=1
 fi
 # 自述模式：把状态文件路径报给仓库里的诊断工具（它不必再抄一份路径规则）。只读，不建目录。
 facts_enc() {

@@ -30,7 +30,7 @@ jobs:
         run: |
           BASH=/bin/bash
           for b in /opt/homebrew/bin/bash /usr/local/bin/bash; do [ -x "$b" ] && BASH=$b && break; done
-          [ "$(bash -c 'echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))')" -ge 402 ]
+          [ "$("$BASH" -c 'echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))')" -ge 402 ]
           for f in src/*.sh install.sh run_tests.sh tools/preview.sh tools/doctor.sh tools/doctor/*.sh tools/lib/*.sh; do "$BASH" -n "$f"; done
           # 承诺兼容 macOS 自带 bash 3.2 的工具脚本用系统 /bin/bash 全文件静态语法检查
           for f in tools/doctor.sh tools/doctor/*.sh tools/lib/*.sh install.sh; do /bin/bash -n "$f"; done

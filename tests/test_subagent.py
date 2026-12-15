@@ -1397,6 +1397,27 @@ class SubagentState(unittest.TestCase):
         want = os.path.join(slt, f'claude-subagent-sl-{os.getuid()}.json')
         self.assertEqual(f['state'], want.replace('\n', '\\n'))
 
+    def test_panel_scoped_default_root_matches_main(self):
+        from _util import REPO, run_facts
+        cfg = os.path.join(self.d, 'cfg')
+        os.makedirs(cfg)
+        tmp = os.path.join(self.d, 'T')
+        os.makedirs(tmp, mode=0o700)
+        env = dict(self.env, CLAUDE_CONFIG_DIR=cfg, TMPDIR=tmp)
+        main_facts, _ = run_facts(os.path.join(REPO, 'src', 'statusline-command.sh'), env)
+        panel_facts, _ = run_facts(SCRIPT, env)
+        state_dir = os.path.dirname(panel_facts['state'])
+        self.assertEqual(state_dir, main_facts['slt'])
+        self.assertTrue(state_dir.startswith(os.path.join(tmp, f'claude-sl-{os.getuid()}-profile-')))
+
+    def test_facts_report_expected_state_path_for_invalid_scoped_explicit_root(self):
+        cfg = os.path.join(self.d, 'cfg')
+        os.makedirs(cfg)
+        missing = os.path.join(self.d, 'missing')
+        f = self.panel_facts({'CLAUDE_CONFIG_DIR': cfg, 'CLAUDE_SL_TMP': missing})
+        self.assertTrue(f['state'].startswith(missing + '/profile-'), f['state'])
+        self.assertFalse(f['state'].startswith('/claude-'), '显式根无效时自述了根目录下的虚假路径')
+
     def test_facts_report_state_path_without_touching_disk(self):
         """--facts：面板自述状态文件路径给诊断工具；只读，不建缓存目录。"""
         tmp = os.path.join(self.d, 'T')

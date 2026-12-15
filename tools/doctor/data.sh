@@ -189,9 +189,15 @@ else
   tokpy=$REPO/src/statusline-tokens.py
   cand=${FACTS_SRC%/*}/statusline-tokens.py
   if [ "$RUNTIME" = 1 ] && [ -f "$cand" ] && [ -r "$cand" ]; then tokpy=$cand; fi
-  [ -f "$tokpy" ] && [ -r "$tokpy" ] || tokpy=$cand
-  probe=$(python3 -I "$tokpy" --provider-state "$CCSWITCH_DB" 2>/dev/null)
+  if [ -f "$tokpy" ] && [ -r "$tokpy" ]; then
+    probe=$(python3 -I "$tokpy" --provider-state "$CCSWITCH_DB" 2>/dev/null)
+  else
+    probe=__missing_helper__
+  fi
   case "$probe" in
+    __missing_helper__)
+      res SKIP 数据/CCSwitch库 "找不到可用的 statusline-tokens.py 助手（默认只运行仓库源码），无法运行探针" \
+        "检查 $REPO/src/statusline-tokens.py 是否可读；或确认副本可信后加 --runtime" ;;
     '') res WARN 数据/CCSwitch库 "无法只读打开 ${CCSWITCH_DB}：中转站费用会回落为 \$x*（标价估算）" \
           "确认没有被其他进程独占，且文件确实是 SQLite 库；本工具不会写它" ;;
     *)  p_n=""; p_cnt=""; p_state=""

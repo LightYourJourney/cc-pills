@@ -337,10 +337,15 @@ scoped=0
 if [ "$scope" != "$HOME/.claude" ]; then
   fnv64 "$scope"
   scoped=1
-  # 显式根不可用时仍拼出预期路径：--facts 要如实报出它，刷新只会在父根安全时创建子目录
-  SLT="$SLT/profile-$PK"
+  if [ -n "${CLAUDE_SL_TMP:-}" ]; then
+    base_safe=$SLT_OK                    # 显式根自身先通过检查，不能靠嵌套 profile 子目录绕过
+    SLT="$SLT/profile-$PK"
+  else
+    base_safe=0
+    SLT="$SLT-profile-$PK"
+  fi
   SLT_OK=0
-  root_ok "$SLT" && SLT_OK=1
+  if [ -z "${CLAUDE_SL_TMP:-}" ] || [ "$base_safe" = 1 ]; then root_ok "$SLT" && SLT_OK=1; fi
 fi
 
 DATA_ROOT="$scope/.cc-pills"
