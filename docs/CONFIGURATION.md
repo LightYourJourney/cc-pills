@@ -59,7 +59,7 @@ daily_budget_usd = 20
 model_price = my-model,3,15,0.30,3.75,6
 ```
 
-Use the transcript's `message.model` followed by USD per million tokens for input, output, cache reads, five-minute writes and one-hour writes, in that order. The last entry for a model wins. Undated changes take effect when the background helper first observes them. See [accounting rules](ACCOUNTING.md).
+In either price field, use the transcript's `message.model` (with or without its trailing `[1m]` marker) followed by USD per million tokens for input, output, cache reads, five-minute writes and one-hour writes, in that order. The last entry for a model wins. Undated changes take effect when the background helper first observes them. See [accounting rules](ACCOUNTING.md).
 
 Use a dated rate to record or correct the time of a change. Include `Z` or an explicit UTC offset. The last explicit entry wins for the same model and second. Lines with a nonexistent date are ignored and reported by `--doctor`. Dated rates work on their own: after you remove `model_price`, new usage follows the latest one in effect.
 

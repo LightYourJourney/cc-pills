@@ -1996,6 +1996,45 @@ class PriceConfigValues(unittest.TestCase):
             got = self.conf_facts(sb, 'model_price_at = 2026-08-09T08:09:08+08:09,m1,1,2,3,4,5')
             self.assertEqual(got['conf_bad'], '')
 
+    def test_a_terminal_1m_model_suffix_is_valid_in_both_price_fields(self):
+        for suffix in ('[1m]', '[1M]'):
+            with self.subTest(suffix=suffix), Sandbox(conf_extra=(
+                f'model_price = my-model{suffix},3,0,0,0,0\n'
+                f'model_price_at = 2020-01-01T00:00:00Z,my-model{suffix},3,0,0,0,0'
+            )) as sb:
+                got = facts(sb)[0]
+                self.assertEqual(got['cc-pills-facts'], '6')
+                self.assertEqual(got['conf_bad'], '')
+
+    def test_other_bracket_uses_remain_invalid_in_price_fields(self):
+        for model in ('[1m]', 'my[1m]-model', 'my-model[1m][1m]', 'my-model[2m]'):
+            with self.subTest(model=model), Sandbox(conf_extra=(
+                f'model_price = {model},3,0,0,0,0\n'
+                f'model_price_at = 2020-01-01T00:00:00Z,{model},3,0,0,0,0'
+            )) as sb:
+                self.assertEqual(facts(sb)[0]['conf_bad'], 'model_price model_price_at')
+
+    def test_refresh_and_render_price_a_custom_model_copied_from_the_transcript(self):
+        tp_root = os.path.join('.claude', 'projects', 'fixture')
+        for key, when in (('model_price', ''), ('model_price_at', '2020-01-01T00:00:00Z,')):
+            with self.subTest(key=key), Sandbox(conf_extra=(
+                f'{key} = {when}my-model[1m],3,0,0,0,0'
+            )) as sb:
+                logs = os.path.join(sb.home, tp_root)
+                os.makedirs(logs)
+                tp = os.path.join(logs, 'fixture.jsonl')
+                with open(tp, 'w') as f:
+                    json.dump(dict(type='assistant', timestamp='2026-01-01T01:00:00Z', message=dict(
+                        id='m', model='my-model[1m]', usage=dict(input_tokens=1000000, output_tokens=0,
+                        cache_read_input_tokens=0, cache_creation_input_tokens=0), stop_reason='end_turn')), f)
+                    f.write('\n')
+                subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, tp, 't', 'relay'],
+                               env=sb.env, capture_output=True, check=True, timeout=60)
+                out = strip(sb.render(sb.stdin('t', transcript_path=tp),
+                                      env={'ANTHROPIC_BASE_URL': 'https://relay.example'}))
+                self.assertIn('$3.00', out)
+                self.assertNotIn('未定价', out)
+
     def test_bad_timezone_is_reported_in_facts_but_rendering_keeps_it(self):
         if not zoneinfo_works():
             self.skipTest('本机 python3 没有 zoneinfo 或时区库')
@@ -2098,6 +2137,12 @@ class CostKeyDigest(unittest.TestCase):
         names = ['m' + c for c in './:+-@'] + ['m@0', 'm@1', 'm@2', 'm@3', 'm@4', 'm@5', 'm@@1', 'm@01']
         keys = {n: self.key_of(f'model_price = {n},1,2,3,4,5') for n in names}
         self.assertEqual(len(set(keys.values())), len(names), keys)
+
+    def test_model_suffix_aliases_share_the_same_cache_key(self):
+        plain = ('model_price = m1,1,2,3,4,5\n'
+                 'model_price_at = 2020-01-01T00:00:00Z,m2,9,8,7,6,5')
+        aliases = plain.replace('m1,', 'm1[1m],').replace('m2,', 'm2[1M],')
+        self.assertEqual(self.key_of(plain), self.key_of(aliases))
 
     def test_trailing_block_leading_zero_does_not_collide(self):
         """末块 'Z' 与 '0Z' 按 base-64 取值相等，要靠混入长度区分。"""
