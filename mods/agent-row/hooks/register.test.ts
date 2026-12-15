@@ -1,7 +1,7 @@
 import { adaptAgentInfo } from './agent-info.ts'
 import display from './display-cases.ts'
 import { expect, test } from 'claude-code/testing'
-import { kfmt, register, sweepStale } from './register.tsx'
+import { dw, kfmt, register, sweepStale } from './register.tsx'
 
 // AgentRow 的输入是 AgentInfo 再加 rowIds / columns / body / isHidden。
 function row(over: Record<string, unknown> = {}) {
@@ -302,6 +302,37 @@ function direct(start: number) {
 
   return [(ms: number) => { now += ms }, render] as const
 }
+
+test('a narrow row preserves context warnings and status without overflowing', async () => {
+  const start = 1_700_000_100_000
+  const [tick, render] = direct(start)
+  const base = {
+    id: 'narrow', status: 'waiting', effort: 'xhigh', tokenCount: 900_000,
+    startTime: start - 895_000, description: '审查并发写'.repeat(7),
+  }
+  await render(base)
+  tick(5000)
+  for (const columns of [24, 30, 35, 40, 50, 60, 65, 70, 80]) {
+    const text = await render({ ...base, columns, tokenCount: 905_000 }) ?? ''
+    expect(dw(text)).toBeLessThanOrEqual(columns)
+    expect(text).toContain('ctx 剩9%⚠')
+    expect(text.endsWith('[waiting]')).toBe(true)
+    expect(text).not.toMatch(/^[ ·—]/)
+    if (columns === 80) {
+      for (const part of ['opus-5-5', 'xhigh', 'tok 905k ↑1.0k/s', '15m00s']) {
+        expect(text).toContain(part)
+      }
+    }
+  }
+})
+
+test('an unusually long standalone status is shortened without losing its brackets', async () => {
+  const [, render] = direct(1_700_000_100_000)
+  expect(await render({
+    status: '上游自定义状态'.repeat(3), columns: 8, description: '',
+    model: '', effort: undefined, tokenCount: 0,
+  })).toBe('[上游…]')
+})
 
 test('a row asked more often than its tokens are read never inflates the rate', async ($, on) => {
   // 引擎约 5 秒读一次 tokenCount，同一行却会因 label / rowIds 变化被多次询问。真实速率

@@ -95,6 +95,8 @@ subagent 一行，内容不变（描述 · 模型 · effort · tok 与实测增�
 数据直接来自引擎的 `AgentInfo`，不再解析 transcript、不再有共享状态与锁。需要
 Claude Code ≥ 2.1.330（更早的版本没核实过有没有 `AgentRow`）。
 
+两个面板都会按列宽缩减描述。尾段自身超宽时也会逐步隐藏较次要的指标，优先保留上下文警告和任务状态。
+
 在 Claude Code 的提示符里：
 
 ```
@@ -122,7 +124,7 @@ bash install.sh --manage update main
 bash install.sh --manage rollback main
 ```
 
-主栏回滚恢复上一次更换前的完整普通文件副本，保留配置。如发现本地改动会停止。已删除的旧面板不会装回来。首次安装没有旧快照。
+主栏回滚恢复上一次更换前的完整普通文件副本，保留配置。如发现本地改动会停止。已删除的旧面板不会装回来。首次安装、卸载后重装或修复不完整的上一版，都不会留下可用回滚点；旧的逐文件备份仍保留。
 对于 Claude Code 2.1.346 的新插件安装，可选用 `bash install.sh --manage install plugin` 注册由本工具管理的用户级本地市场。此方式与上面的 GitHub 市场安装二选一。更新和回滚分别使用 `--manage update plugin` 和 `--manage rollback plugin`，完成后重启 Claude Code。外部管理的同名市场不会被接管。其他 CLI 版本继续由 Claude Code 管理插件。
 
 用 `both` 代替 `main` 或 `plugin` 可依次处理两者。一个失败时保留另一个成功的结果，命令返回非零。主栏默认安装和 `--check` 不操作插件。

@@ -304,6 +304,14 @@ class Counting(Base):
         o = self.fields(self.run_tok(tp, 'sym').stdout)
         self.assertEqual([o[IDX['in']], o[IDX['out']]], ['10', '5'])
 
+    def test_symlinked_session_directory_does_not_import_other_profile_subtasks(self):
+        tp = self.write('profile-a/projects/p/d.jsonl', [line('main', 10, 5, 'end_turn')])
+        outside = self.write('profile-b/projects/p/b/subagents/agent-x.jsonl',
+                             [line('foreign', 100, 100, 'end_turn')])
+        os.symlink(os.path.dirname(os.path.dirname(outside)), tp.removesuffix('.jsonl'))
+        out = self.fields(self.run_tok(tp, 'sym-session').stdout)
+        self.assertEqual([out[IDX['in']], out[IDX['out']], out[IDX['msgs']]], ['10', '5', '1'])
+
     def test_symlinked_subagent_directory_is_not_followed(self):
         """subagents / workflows 目录本身是符号链接时与日统计同口径：整棵不计入。"""
         tp = self.write('d.jsonl', [line('m1', 10, 5, 'end_turn')])

@@ -82,8 +82,8 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
 工程约束（修改时必须保留）：
   1. 本脚本跑在后台刷新进程里，不阻塞渲染，但仍可能被 abort 波及杀死——按 MAX_CHUNK 分片
      解析、每片之后原子落盘（mkstemp + os.replace，0600，断点在状态文件），被杀
-     只丢一片进度、绝不污染状态；单次调用在 TIME_BUDGET 内连读多片，预算跨文件共用
-     （进入下一个文件前也检查）。游标没前进的文件不落盘：落盘是整份状态重写，给每个
+     只丢一片进度、绝不污染状态；读取、解析及保存分片的 TIME_BUDGET 跨文件共用。
+     缓存校验与归并不计入扫描预算，否则每次重验证都可能耗尽新文件的预算。游标没前进不落盘：给每个
      已追平的文件都写一遍会把预算耗光，subagent 一多就永远追不平、永远不出数。
   2. 追平全部文件尾之前不输出：宁缺勿假，不显示爬升中的半截数字。
   3. 绝不向 stdout 输出错误信息；任何异常静默吞掉。
@@ -130,7 +130,7 @@ except ImportError:  # 精简 Python 仍可按本地 Transcript 计价
     sqlite3 = None
 
 MAX_CHUNK = 32 * 1024 * 1024  # 每片解析字节数（每片之后落盘一次）
-TIME_BUDGET = 1.0             # 单次调用连读分片的时间预算（秒）
+TIME_BUDGET = 1.0             # 单次调用推进各日志分片的时间预算（秒）
 PEND_KEEP = 4096              # 去重 pending 映射的 FIFO 上限（见约束 4；全部文件共用一个映射）
 # token 数上界：单个值 < 2**53（真实用量远低于此，也在 sqlite 64 位整数与浮点精确整数范围内）；
 # 累计量 < 2**100（单值上界 × 远超任何 transcript 的行数）。没有上界时一个 10^400 的合法 JSON 整数
@@ -249,6 +249,9 @@ def session_key(sid):
 def transcript_files(path):
     """主 transcript + 同会话 subagent / workflow transcript（CC Switch 同口径）。"""
     raw = path[:-6] if path.endswith('.jsonl') else path
+    # 入口主日志由调用方显式指定，可以是链接；按它自动枚举的会话目录不可以。
+    if os.path.islink(raw):
+        return [path]
     base = glob.escape(raw)                    # 路径里的 [ ] * ? 不能当通配符（如 CLAUDE_CONFIG_DIR=~/claude[1]）
     # glob 也列出断链、名为 *.jsonl 的目录、符号链接与无权读的文件：打开时一抛异常，整轮没有输出、
     # 游标也不落盘，之后每轮如此，该会话永久不出数（同约束 6 那条「每轮再死一次」）。
@@ -451,7 +454,7 @@ def merge_usage(old, new, *, prefer_copy=False):
                            old.stamp if old.stamp is not None else new.stamp)
 
 
-def usage_fields(event, track_unl):
+def usage_fields(event, track_unl, *, include_zero=False):
     """累计量、缺失掩码和计价行均从同一个合并结果派生。"""
     counters = usage_counts(event)
     missing = sum(bit for value, bit in zip(counters, COUNTER_BITS) if value is None)
@@ -464,7 +467,7 @@ def usage_fields(event, track_unl):
         required &= ~NO_READ
     vals = (inp, out, cw, cr, int(bool(required & INPUT_BITS)))
     row = None
-    if track_unl and event.mid and any(vals[:4]):
+    if track_unl and event.mid and (include_zero or any(vals[:4])):
         row = [event.model, inp, out, cr, cw, event.hour or 0,
                -1 if event.stamp is None else event.stamp, int(bool(required))]
     return vals, missing, row
@@ -494,6 +497,8 @@ def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
     record_blocks(fs, raw)
 
     origin = hashlib.sha256(os.fsencode(path)).hexdigest() if track_unl else None
+    tracker = st['trk'].get('cost') if track_unl and day is None else None
+    cost_after = int(tracker['lt']) if tracker else None
     for line in raw.split(b'\n'):
         # 只丢坏行。解析完成前不修改状态，否则异常会卡住持久化游标。
         try:
@@ -509,6 +514,7 @@ def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
         mid, stamp = event.mid, event.stamp
         history = st['history']
         prior = (pend.get(mid) or history.get(mid)) if mid else None
+        previous = None
         if prior:
             previous = st['unl'].get(mid) or st['matched'].get(mid)
             old_event = stored_event(mid, prior, st['missing'].get(mid, 0), previous)
@@ -523,6 +529,11 @@ def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
                 touched = st.setdefault('touched', {})
                 touched[mid] = max(touched.get(mid, -1), stamp)
         vals, missing, row = usage_fields(event, track_unl)
+        if (mid and cost_after is not None and stamp is not None and stamp >= cost_after
+                and previous != row):
+            # Keep the before/after of observed mutations, not whole message totals. A catch-up
+            # scan can mix these with old mutations, even for the same message ID.
+            st.setdefault('cost_changes', {}).setdefault(mid, []).append([stamp, previous, row])
         if prior:
             old = prior[0]
             for k, nv, ov in zip(KEYS, vals, old):
@@ -636,6 +647,10 @@ def local_quote(row, prices):
 
 def project_logs(root, midnight):
     """只枚举 Claude Code 的固定目录层级，不递归用户工作区、不跟随目录链接。"""
+    # root 是配置目录下的 projects，而非显式选定的配置目录本身。
+    if os.path.islink(root):
+        return
+
     def children(path):
         try:
             with os.scandir(path) as entries:
@@ -704,23 +719,39 @@ def checkpoint_matches(path, info, fs, rotation=None):
     return prefix_ok_at(path, fs, info.st_size, external)
 
 
-def scan_file(path, info, state, pend, checkpoint, deadline, main, track_unl, day=None):
-    """一轮刷新只有一个截止时间。每片先保存游标和用量，再决定能否继续。"""
+class ScanBudget:
+    """已追平断点的读取和校验不占新分片的推进预算。"""
+
+    def __init__(self):
+        self.remaining = TIME_BUDGET
+
+    @contextmanager
+    def charge(self):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self.remaining -= time.monotonic() - start
+
+
+def scan_file(path, info, state, pend, checkpoint, scan_budget, main, track_unl, day=None):
+    """每片先保存游标和用量，再决定是否继续。同一次刷新共用扫描预算。"""
     fs = state['files'].setdefault(path, dict(off=0, fp=0, file_id=[info.st_dev, info.st_ino],
                                                msgs=0, last_id=None))
     while fs['off'] < info.st_size:
-        if time.monotonic() >= deadline:
+        if scan_budget.remaining <= 0:
             return False
-        off = fs['off']
-        done = scan_chunk(path, fs, state, pend, main, track_unl, day)
-        if fs['off'] != off:
-            fs['fp'] = tail_fp(path, fs['off'], day is not None)
-            if fs['off'] == info.st_size:
-                fs['end_mtime_ns'] = info.st_mtime_ns
-            else:
-                fs.pop('end_mtime_ns', None)
-            state['pend'] = list(pend.items())
-            save(checkpoint, state)
+        with scan_budget.charge():
+            off = fs['off']
+            done = scan_chunk(path, fs, state, pend, main, track_unl, day)
+            if fs['off'] != off:
+                fs['fp'] = tail_fp(path, fs['off'], day is not None)
+                if fs['off'] == info.st_size:
+                    fs['end_mtime_ns'] = info.st_mtime_ns
+                else:
+                    fs.pop('end_mtime_ns', None)
+                state['pend'] = list(pend.items())
+                save(checkpoint, state)
         if done:
             break
     return True
@@ -732,7 +763,7 @@ def daily_checkpoint(path):
     return os.path.join(TMP, '.claude-sl-day-' + key + '.json')
 
 
-def daily_file(path, info, day, deadline, rotation):
+def daily_file(path, info, day, scan_budget, rotation):
     checkpoint = daily_checkpoint(path)
     try:
         state = read_checkpoint(checkpoint)
@@ -746,82 +777,128 @@ def daily_file(path, info, day, deadline, rotation):
         state = new_state()
         state['day'] = list(day)
     pend = OrderedDict(state['pend'])
-    done = scan_file(path, info, state, pend, checkpoint, deadline, False, True, day)
+    done = scan_file(path, info, state, pend, checkpoint, scan_budget, False, True, day)
     return state if done else None
+
+
+def daily_quality(stop, mask, row):
+    """保留能决定副本优先级的字段，删除日志以后也能与剩余副本比较。"""
+    return [int(stop), row[U_OUT], int(not row[U_INCOMPLETE]), int(bool(row[U_MODEL])),
+            int(not (mask & NO_HOUR))]
 
 
 def fork_usage(mid, copies):
     """按稳定顺序合并各分叉的同一消息，平级优先选计费细节完整的副本。"""
     def priority(copy):
-        record, mask, row, _ = copy
-        return (record[1], row[U_OUT], not row[U_INCOMPLETE], bool(row[U_MODEL]),
-                not (mask & NO_HOUR), row, mask)
+        record, mask, row, source = copy
+        return daily_quality(record[1], mask, row), row, mask, source
 
     copies.sort(key=priority)
-    event = None
+    event = peer = level = None
     conflict = False
     for record, mask, row, _ in copies:
         candidate = stored_event(mid, record, mask, row)
-        if event is None:
-            event = candidate
-            continue
-        # 同级的明确读数相互冲突时仍稳定去重，但暂停预算判断。
-        if event.stop == candidate.stop and event.out == candidate.out:
-            if (conflicting_counts(event, candidate)
-                    or (event.model and candidate.model and event.model != candidate.model)
-                    or (event.hour is not None and candidate.hour is not None and event.hour != candidate.hour)):
+        current = candidate.stop, row[U_OUT]
+        if current != level:
+            peer, level = candidate, current
+        else:
+            # Compare explicit fields within this stage only. A value inherited from a less
+            # complete copy isn't evidence of a conflict between these two copies.
+            if (conflicting_counts(peer, candidate)
+                    or (peer.model and candidate.model and peer.model != candidate.model)
+                    or (peer.hour is not None and candidate.hour is not None and peer.hour != candidate.hour)):
                 conflict = True
-        event = merge_usage(event, candidate, prefer_copy=True)
-    return usage_fields(event, True)[2], conflict
+            peer = merge_usage(peer, candidate, prefer_copy=True)
+        event = candidate if event is None else merge_usage(event, candidate, prefer_copy=True)
+    _, mask, row = usage_fields(event, True, include_zero=True)
+    return row, conflict, daily_quality(event.stop, mask, row)
 
 
-def local_today(st, day, prices, deadline):
+def local_today(st, day, prices, scan_budget):
     """按本地自然日汇总当前 Claude 配置目录中的会话。未追平时隐藏合计。"""
     root = os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'), 'projects')
     rotation = st.get('day_verify', 0)
     st['day_verify'] = rotation + 1
-    seen_files = {tuple(fs['file_id']) for fs in st['files'].values()}
+    seen_files = set()
     rows, sources = {}, set()
     partial = prices.changed_zone
 
-    def collect(state):
+    def path_digest(path):
+        return hashlib.sha256(os.fsencode(path)).hexdigest()
+
+    def active_logs():
+        for path in st['files']:
+            # The current transcript may have been supplied through a symlink.
+            path = os.path.realpath(path) if os.path.islink(path) else path
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            yield path, info
+
+    def collect(state, source):
         nonlocal partial
         partial |= any(t is None or day[0] <= t < day[1] for t in state['anonymous_ts'])
-        sources.update(hashlib.sha256(os.fsencode(p)).hexdigest() for p in state['files'])
-        pending = dict(state['pend'])
-        for mid, row in state['unl'].items():
-            record = pending.get(mid) or state['history'][mid]
-            rows.setdefault(mid, []).append((record, state['missing'].get(mid, 0), row, state['origins'][mid]))
+        sources.add(source)
+        for mid, record in chain(state['history'].items(), state['pend']):
+            mask = state['missing'].get(mid, 0)
+            row = state['unl'].get(mid)
+            if row is None:
+                # A zero start may anchor another file's first usage time. A terminal zero can
+                # replace another file's interim charge. Only skip zero charges AFTER merging.
+                event = stored_event(mid, record, mask, None)
+                if mid in state['zero_meta']:
+                    model, stamp = state['zero_meta'][mid]
+                    event = event._replace(model=model, stamp=stamp)
+                row = usage_fields(event, True, include_zero=True)[2]
+            rows.setdefault(mid, []).append((record, mask, row, source))
 
-    collect(st)
-    for path, info in sorted(project_logs(root, day[0])):
+    active = active_logs()
+    if len(st['files']) == 1:
+        # Reuse the main checkpoint only when it still represents exactly one source.
+        path, fs = next(iter(st['files'].items()))
+        effective = os.path.realpath(path) if os.path.islink(path) else path
+        collect(st, path_digest(effective))
+        seen_files.add(tuple(fs['file_id']))
+        active = ()
+    for path, info in chain(active, sorted(project_logs(root, day[0]))):
         identity = info.st_dev, info.st_ino
+        source = path_digest(path)
         if identity in seen_files:
+            sources.add(source)
             continue
-        seen_files.add(identity)
         try:
-            state = daily_file(path, info, day, deadline, rotation)
+            state = daily_file(path, info, day, scan_budget, rotation)
         except (OSError, ValueError):
             continue                               # 扫描期间消失 / 不可读 / 被替换成非常规文件的日志不拖垮整日合计
         if state is None:
             return None, True, None
-        collect(state)
-    retained = {}
+        seen_files.add(identity)
+        collect(state, source)
+    retained, quality = {}, {}
     for mid, copies in rows.items():
-        row, conflict = (copies[0][2], False) if len(copies) == 1 else fork_usage(mid, copies)
+        if len(copies) == 1:
+            record, mask, row, _ = copies[0]
+            conflict, rank = False, daily_quality(record[1], mask, row)
+        else:
+            row, conflict, rank = fork_usage(mid, copies)
         winner = copies[-1][3]                     # fork_usage 已按优先级排序，最后一个提供读数
         stamps = [copy[2][U_TS] for copy in copies if copy[2][U_TS] >= 0]
         if not stamps:
-            partial = True
+            partial |= conflict or any(row[U_IN:U_CW+1])
             continue
         first = min(stamps)
         if day[0] <= first < day[1]:
             row = list(row)
             row[U_TS] = first
-            retained[hashlib.sha256(mid.encode()).hexdigest()] = [winner, row, conflict]
+            key = hashlib.sha256(mid.encode()).hexdigest()
+            retained[key], quality[key] = [winner, row, conflict], rank
     total = reliable = Decimal(0)
     priced = False
-    for _, row, conflict in prices.retain(retained, sources):
+    for _, row, conflict in prices.retain(retained, sources, quality):
+        if not any(row[U_IN:U_CW+1]):
+            partial |= conflict
+            continue
         amount, estimated_price = local_quote(row, prices)
         unsure = estimated_price or conflict or bool(row[U_INCOMPLETE])
         partial |= unsure
@@ -833,17 +910,27 @@ def local_today(st, day, prices, deadline):
     return (None if partial and not priced else total), partial, reliable
 
 
-def fresh_row(st, mid, stamp, last, now):
-    """首个事件或最近一次修正落在上次刷新之后：这笔金额的变化属于新发生的花费。"""
-    touched = st.get('touched', {}).get(mid)
-    return last <= stamp <= now or (touched is not None and last <= touched <= now)
+def fresh_amount(st, mid, last, now, quote):
+    """Only the value of mutations in the sample interval, excluding older backfills."""
+    delta = Decimal(0)
+    for stamp, before, after in st.get('cost_changes', {}).get(mid, ()):
+        if last <= stamp <= now:
+            old = Decimal(0) if before is None else quote(before)
+            new = Decimal(0) if after is None else quote(after)
+            if old is not None and new is not None:
+                delta += new - old
+    return max(Decimal(0), delta)
 
 
-def local_ledger(st, now, day, prices, budget, deadline):
+def local_ledger(st, now, day, prices, budget, scan_budget):
     last = int(st.get('trk', {}).get('cost', {}).get('lt', now))
     total = fresh = Decimal(0)
     unpriced, known = st['anonymous'], 0
     uncertain = False
+
+    def quote(row):
+        return local_quote(row, prices)[0]
+
     for mid, row in st['unl'].items():
         amount, estimated_price = local_quote(row, prices)
         uncertain |= bool(row[U_INCOMPLETE]) or row[U_TS] < 0
@@ -853,10 +940,9 @@ def local_ledger(st, now, day, prices, budget, deadline):
         uncertain |= estimated_price
         known += 1
         total += amount
-        if fresh_row(st, mid, row[U_TS], last, now):
-            fresh += amount
+        fresh += fresh_amount(st, mid, last, now, quote)
     try:
-        today, partial, reliable = local_today(st, day, prices, deadline)
+        today, partial, reliable = local_today(st, day, prices, scan_budget)
         state = 'pending' if reliable is None else 'incomplete' if today is None else None
     except (OSError, ValueError, KeyError, TypeError, IndexError, ArithmeticError):
         today, partial, reliable, state = None, True, None, 'error'
@@ -874,14 +960,14 @@ def history_module():
     return runpy.run_path(os.path.join(os.path.dirname(__file__), 'statusline-history.py'))
 
 
-def local_accounting(st, now, kv, deadline):
+def local_accounting(st, now, kv, scan_budget):
     module = history_module()
     root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
     with module['exclusive'](root):
         prices = module['History'](root, now, kv.get('zone'), custom_prices(kv.get('prices', '')),
                                    kv.get('dated', ''), {**LOCAL_PRICES, 'claude-haiku-5-5:long': HAIKU_LONG},
                                    LOCAL_PRICES_DATE)
-        result = local_ledger(st, now, prices.day, prices, _limit_usd(kv.get('budget')), deadline)
+        result = local_ledger(st, now, prices.day, prices, _limit_usd(kv.get('budget')), scan_budget)
         if prices.sweep:
             module['purge_checkpoints'](Path(TMP), prices.day)
         return result, prices.day
@@ -1240,8 +1326,7 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
             continue
         cost += c
         has_estimate = True
-        if fresh_row(st, mid, e[U_TS], last, now):
-            fresh += c
+        fresh += fresh_amount(st, mid, last, now, ledger.estimate)
         if midnight <= e[U_TS] < next_midnight:
             tail_today += c
     day = time.strftime('%Y-%m-%d', time.localtime(now))
@@ -1420,6 +1505,15 @@ def nn_int(v):
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
+def valid_usage_row(row):
+    return (isinstance(row, list) and len(row) == 8
+            and isinstance(row[U_MODEL], str) and utf8_ok(row[U_MODEL])
+            and all(nn_int(row[i]) and row[i] < TOK_MAX for i in range(U_IN, U_CW1 + 1))
+            # SQLite's timestamp binding must stay representable.
+            and type(row[U_TS]) is int and abs(row[U_TS]) < TOK_MAX
+            and type(row[U_INCOMPLETE]) is int and row[U_INCOMPLETE] in (0, 1))
+
+
 def valid_state(d):
     """状态文件的结构校验：认不出本程序写出的形状就整份丢弃、从头重扫。
 
@@ -1507,13 +1601,17 @@ def valid_state(d):
                 or (meta[1] is not None and (type(meta[1]) is not int or abs(meta[1]) >= TOK_MAX))):
             return False
     for mid, row in chain(unl.items(), d['matched'].items()):               # 按位置存 8 列，见 U_*
-        if not (mid in pending_ids and mid in d['origins'] and utf8_ok(mid) and isinstance(row, list) and len(row) == 8
-                and isinstance(row[U_MODEL], str) and utf8_ok(row[U_MODEL])
-                and all(nn_int(row[i]) and row[i] < TOK_MAX for i in range(U_IN, U_CW1 + 1))
-                # 时间戳也要上界：10^20 过得了 num()，绑定 sqlite 的 created_at 时抛
-                # OverflowError，账本每轮死在同一处
-                and type(row[U_TS]) is int and abs(row[U_TS]) < TOK_MAX
-                and type(row[U_INCOMPLETE]) is int and row[U_INCOMPLETE] in (0, 1)):
+        if not (mid in pending_ids and mid in d['origins'] and utf8_ok(mid) and valid_usage_row(row)):
+            return False
+    changes = d.get('cost_changes', {})
+    if not isinstance(changes, dict) or not changes.keys() <= pending_ids:
+        return False
+    for entries in changes.values():
+        if not isinstance(entries, list) or any(
+                not (isinstance(entry, list) and len(entry) == 3
+                     and nn_int(entry[0]) and entry[0] < TOK_MAX
+                     and all(row is None or valid_usage_row(row) for row in entry[1:]))
+                for entry in entries):
             return False
     return True
 
@@ -1575,10 +1673,10 @@ def main():
         st['ledger_v'] = 2
     pend = OrderedDict(st['pend'])
 
-    deadline = time.monotonic() + TIME_BUDGET
+    scan_budget = ScanBudget()
     caught_up = True
     for p, info in file_stats.items():
-        if not scan_file(p, info, st, pend, state_path, deadline, p == path, bool(ledger_key)):
+        if not scan_file(p, info, st, pend, state_path, scan_budget, p == path, bool(ledger_key)):
             caught_up = False
             break
 
@@ -1595,7 +1693,7 @@ def main():
             pass
     if local and caught_up:
         try:
-            relay, (midnight, next_midnight) = local_accounting(st, now, kv, deadline)
+            relay, (midnight, next_midnight) = local_accounting(st, now, kv, scan_budget)
         except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError,
                 ImportError, AttributeError, RecursionError):
             relay = None
@@ -1620,6 +1718,10 @@ def main():
         # 本轮已追平并计入追踪器：早于本轮的修正时刻不会再落进下一轮的区间
         if 'touched' in st:
             st['touched'] = {k: v for k, v in st['touched'].items() if v >= now}
+        if 'cost_changes' in st:
+            changes = {k: [entry for entry in entries if entry[0] > now]
+                       for k, entries in st['cost_changes'].items()}
+            st['cost_changes'] = {k: entries for k, entries in changes.items() if entries}
         if relay['limit'] is not None and relay['today_cur'] is not None:
             # 供应商切换 = 新窗口：epoch 带上 provider_id，避免把两家的速率混在一起
             track(st, 'day', float(relay['today_cur']), now,

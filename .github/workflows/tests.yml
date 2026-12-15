@@ -185,6 +185,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
           persist-credentials: false
+          # 发布门禁从本地 Git 历史取上一版，不查询远端可变的 latest 标签。
+          fetch-depth: 0
       - name: 安装固定版本的 Claude Code
         run: npm install --prefix "$RUNNER_TEMP/cli" --no-audit --no-fund "@anthropic-ai/claude-code@$CLI_VERSION"
       - name: 在空配置中执行插件测试

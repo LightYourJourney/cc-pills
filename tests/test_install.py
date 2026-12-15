@@ -99,9 +99,61 @@ class Install(unittest.TestCase):
         self.assertEqual(json.loads(settings.read_text()), other)
         self.assertNotEqual(self.run_sh('--configure', '--check').returncode, 0)
 
+    def test_repair_of_modern_missing_history_does_not_create_broken_rollback(self):
+        self.assertEqual(self.run_sh('--configure').returncode, 0)
+        history = Path(self.dest, 'statusline-history.py')
+        renderer = Path(self.dest, 'statusline-command.sh')
+        for unreleased in (False, True):
+            with self.subTest(unreleased=unreleased):
+                if unreleased:
+                    # 1.5.0 的开发版已引用 helper，但还没改 1.4.1 的 VERSION。
+                    renderer.write_text(re.sub(r'^VERSION=\d+\.\d+\.\d+', 'VERSION=1.4.1',
+                                               renderer.read_text(), count=1, flags=re.M))
+                history.unlink()
+                self.assertEqual(self.run_sh('--manage', 'update', 'main').returncode, 0)
+                self.assertEqual(self.run_sh('--check').returncode, 0)
+                r = self.run_sh('--manage', 'rollback', 'main')
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertTrue(history.is_file())
+                self.assertEqual(self.run_sh('--check').returncode, 0)
+
+    def test_rollback_refuses_incomplete_snapshot_created_before_the_fix(self):
+        self.assertEqual(self.run_sh('--configure').returncode, 0)
+        dest = Path(self.dest)
+        renderer = dest / 'statusline-command.sh'
+        with renderer.open('a') as out:
+            out.write('# Previous copy\n')
+        self.assertEqual(self.run_sh('--manage', 'update', 'main').returncode, 0)
+        manifest = dest / '.cc-pills-previous.json'
+        snapshot = json.loads(manifest.read_text())
+        # 模拟旧安装器写出的 manifest：三个 CORE 摘要都对，实际少了运行时必需的第四件。
+        snapshot['previous'].pop('statusline-history.py')
+        snapshot['checksums'].pop('statusline-history.py')
+        manifest.write_text(json.dumps(snapshot))
+        r = self.run_sh('--manage', 'rollback', 'main')
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.run_sh('--check').returncode, 0)
+
+    def test_uninstall_and_same_version_reinstall_cannot_revive_old_snapshot(self):
+        self.assertEqual(self.run_sh('--configure').returncode, 0)
+        with Path(self.dest, 'statusline-command.sh').open('a') as out:
+            out.write('# Preserve this copy in the user backup\n')
+        self.assertEqual(self.run_sh('--manage', 'update', 'main').returncode, 0)
+        backup, = Path(self.dest).glob('statusline-command.sh.bak.*')
+        original = backup.read_bytes()
+        self.assertEqual(self.run_sh('--uninstall').returncode, 0)
+        self.assertEqual(self.run_sh('--configure').returncode, 0)
+        self.assertEqual(self.run_sh('--check').returncode, 0)
+        r = self.run_sh('--manage', 'rollback', 'main')
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.run_sh('--check').returncode, 0)
+        self.assertEqual(backup.read_bytes(), original)
+
     def test_main_snapshot_supports_old_three_file_set_and_rejects_drift(self):
         dest = Path(self.dest)
-        for name in ('statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py'):
+        old = '#!/usr/bin/env bash\nVERSION=1.4.1\n'
+        (dest / 'statusline-command.sh').write_text(old)
+        for name in ('statusline-tokens.py', 'statusline-theme.py'):
             (dest / name).write_text('# previous ' + name)
         self.assertEqual(self.run_sh('--configure').returncode, 0)
         settings = (dest / 'settings.json').read_bytes()
@@ -109,7 +161,7 @@ class Install(unittest.TestCase):
         rollback = ('--manage', 'rollback', 'main')
         r = self.run_sh(*rollback)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((dest / 'statusline-command.sh').read_text(), '# previous statusline-command.sh')
+        self.assertEqual((dest / 'statusline-command.sh').read_text(), old)
         self.assertFalse((dest / 'statusline-history.py').exists())
         self.assertEqual((dest / 'settings.json').read_bytes(), settings)
         self.assertEqual(self.run_sh(*rollback).returncode, 0)
@@ -179,15 +231,15 @@ class Install(unittest.TestCase):
 
     def test_installer_lists_and_verified_cli_versions_agree(self):
         """安装文件名单三处、插件管理版本白名单与 CI 作业两处必须同步，缺一处就会漏装或错配。"""
+        import runpy
+
         files = re.search(r'^FILES=\(([^)]*)\)', Path(REPO, 'install.sh').read_text(), re.M).group(1).split()
-        lib = Path(REPO, 'tools/lib/install_files.py').read_text()
-        core = re.findall(r"'([^']+)'", re.search(r'^CORE = \(([^)]*)\)', lib, re.M).group(1))
-        scripts = core + re.findall(r"'([^']+)'", re.search(r'^SCRIPTS = CORE \+ \(([^)]*)\)', lib, re.M).group(1))
+        lib = runpy.run_path(os.path.join(REPO, 'tools/lib/install_files.py'))
         doctor = Path(REPO, 'tools/doctor/install.sh').read_text()
         loop = re.search(r'^for f in ([^;]+); do', doctor, re.M).group(1).split()
-        self.assertEqual(set(scripts), set(loop))
-        self.assertEqual(set(files) | {'subagent-statusline.sh'}, set(scripts))
-        self.assertEqual(set(core), set(files) - {'statusline-history.py'})
+        self.assertEqual(set(lib['SCRIPTS']), set(loop))
+        self.assertEqual(set(files) | {'subagent-statusline.sh'}, set(lib['SCRIPTS']))
+        self.assertEqual(set(lib['CORE']), set(files) - {'statusline-history.py'})
         manage = Path(REPO, 'tools/manage.py').read_text()
         verified = set(re.findall(r"'([^']+)'", re.search(r'^VERIFIED = \{([^}]*)\}', manage, re.M).group(1)))
         workflow = Path(REPO, '.github/workflows/tests.yml').read_text()
@@ -313,7 +365,7 @@ class Install(unittest.TestCase):
                     f'bash /tmp/other {script}', f'bash -n {script}', f'bash -s {script}',
                     f'tool --file {script}', f'P={script} echo ok', f'cat {script}'):
             with self.subTest(command=cmd):
-                result = self.run_sh('--check', settings={'statusLine': {'command': cmd}})
+                result = self.run_sh('--check', settings={'statusLine': {'type': 'command', 'command': cmd}})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('无法确认', result.stdout)
         for cmd in (f'exec bash "{script}"', f'bash -- {script}', f'env FOO=1 bash {script}'):
@@ -1347,12 +1399,14 @@ class Install(unittest.TestCase):
         dest = Path(self.dest)
         core = ('statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py')
         panel = dest / 'subagent-statusline.sh'
+        previous = {name: '# previous ' + name for name in core + ('subagent-statusline.sh',)}
+        previous['statusline-command.sh'] = '#!/usr/bin/env bash\nVERSION=1.4.1\n'
 
         def prepare():
             for f in dest.iterdir():
                 f.unlink() if f.is_file() or f.is_symlink() else shutil.rmtree(f)
-            for name in core + ('subagent-statusline.sh',):
-                (dest / name).write_text('# previous ' + name)
+            for name, contents in previous.items():
+                (dest / name).write_text(contents)
             r = self.run_sh('--manage', 'update', 'main')
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertTrue(panel.exists())
@@ -1363,7 +1417,7 @@ class Install(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(os.path.lexists(panel), '回滚把已停用的面板装回来了')
         for name in core:
-            self.assertEqual((dest / name).read_text(), '# previous ' + name)
+            self.assertEqual((dest / name).read_text(), previous[name])
         for label, mutate in (('面板内容变了', lambda: panel.write_text('edited')),
                               ('面板是断链', lambda: (panel.unlink(), panel.symlink_to('gone'))),
                               ('核心脚本缺失', lambda: (panel.unlink(), (dest / core[1]).unlink())),

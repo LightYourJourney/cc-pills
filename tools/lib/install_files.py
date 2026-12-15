@@ -6,6 +6,7 @@ import json
 import os
 import stat
 from pathlib import Path
+import re
 import shutil
 import signal
 import sys
@@ -74,7 +75,8 @@ def create_config(repo, cfg):
 
 
 CORE = ('statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py')
-SCRIPTS = CORE + ('statusline-history.py', 'subagent-statusline.sh')
+HISTORY = 'statusline-history.py'
+SCRIPTS = CORE + (HISTORY, 'subagent-statusline.sh')
 SNAPSHOT = '.cc-pills-previous.json'
 COMMAND = 'bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"'
 
@@ -114,33 +116,49 @@ def settings_entry(dest, stage):
     return path, new, old, before
 
 
-def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def checksum(contents):
+    return hashlib.sha256(contents).hexdigest()
+
+
+def complete_bundle(files):
+    if not set(CORE) <= files.keys() <= set(SCRIPTS):
+        return False
+    if HISTORY in files:
+        return True
+    # v1.5.0 introduced the required history helper. A development build may
+    # still have the old VERSION value after introducing the dependency.
+    renderer, tokens = (files[name] for name in CORE[:2])
+    versions = re.findall(rb'^VERSION=(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?=\s|$)', renderer, re.M)
+    return (len(versions) == 1 and tuple(map(int, versions[0])) < (1, 5, 0)
+            and all(HISTORY.encode('ascii') not in script for script in (renderer, tokens)))
 
 
 def snapshot(dest, stage, names, remove):
     # A single private manifest is the commit point. Never snapshot settings or credentials.
+    path = dest / SNAPSHOT
     previous = {}
-    checksums = {}
-    current = {}
     for name in names + remove:
         old = stage / (name + '.old')
         if old.is_symlink():
+            path.unlink(missing_ok=True)
             return
         if old.exists():
-            checksums[name] = sha(old)
-            previous[name] = base64.b64encode(old.read_bytes()).decode('ascii')
-        if name not in remove:
-            current[name] = sha(dest / name)
-    if not set(CORE) <= previous.keys():
+            previous[name] = old.read_bytes()
+    if not complete_bundle(previous):
+        # A fresh install (also after uninstall) or a repaired partial install
+        # must not revive a manifest from an earlier installation.
+        path.unlink(missing_ok=True)
         return
-    if not remove and all(previous.get(n) == base64.b64encode((dest/n).read_bytes()).decode('ascii')
-                          for n in names):
-        return
+    current = {name: (dest / name).read_bytes() for name in names}
+    if previous == current:
+        return  # A no-op reinstall preserves the last actual rollback point.
     new = stage / SNAPSHOT
-    new.write_text(json.dumps(dict(previous=previous, current=current, checksums=checksums)), encoding='utf-8')
+    new.write_text(json.dumps(dict(
+        previous={name: base64.b64encode(contents).decode('ascii') for name, contents in previous.items()},
+        current={name: checksum(contents) for name, contents in current.items()},
+        checksums={name: checksum(contents) for name, contents in previous.items()})), encoding='utf-8')
     new.chmod(0o600)
-    os.replace(new, dest / SNAPSHOT)
+    os.replace(new, path)
 
 
 def restore(dest):
@@ -157,20 +175,32 @@ def restore(dest):
     if panel in current and not os.path.lexists(dest / panel):
         previous.pop(panel, None)
         current.pop(panel)
+    live = {}
     for name in previous.keys() | current.keys():
         dst = dest / name
-        if dst.is_symlink() or (name in current and (not dst.is_file() or sha(dst) != current[name])) or (
+        if dst.is_symlink() or (name in current and not dst.is_file()) or (
                 name not in current and dst.exists()):
             raise ValueError(f'{name} 已变化，拒绝覆盖')
+        if name in current:
+            live[name] = dst.read_bytes()
+            if checksum(live[name]) != current[name]:
+                raise ValueError(f'{name} 已变化，拒绝覆盖')
+    if not complete_bundle(live):
+        raise ValueError('当前主栏文件组不完整，拒绝回滚')
+    decoded = {}
+    for name, encoded in previous.items():
+        contents = base64.b64decode(encoded, validate=True)
+        if checksum(contents) != data['checksums'][name]:
+            raise ValueError(f'快照校验失败：{name}')
+        decoded[name] = contents
+    if not complete_bundle(decoded):
+        raise ValueError('上一组主栏快照不完整，拒绝回滚')
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
         repo = Path(tmp)
         (repo / 'src').mkdir()
-        for name, encoded in previous.items():
-            target = repo / 'src' / name
-            target.write_bytes(base64.b64decode(encoded, validate=True))
-            if sha(target) != data['checksums'][name]:
-                raise ValueError(f'快照校验失败：{name}')
-        install(repo, dest, None, list(previous), remove=sorted(current.keys() - previous.keys()))
+        for name, contents in decoded.items():
+            (repo / 'src' / name).write_bytes(contents)
+        install(repo, dest, None, list(decoded), remove=sorted(current.keys() - decoded.keys()))
     report('主栏已恢复到上一组安装副本，配置保持不变')
 
 

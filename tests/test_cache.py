@@ -1089,6 +1089,43 @@ class RefreshState(unittest.TestCase):
         self.assertEqual(self.git_cache()[1], 'stale', '锁还新鲜时不该并行再跑一轮刷新')
         self.assertTrue(os.path.isdir(lock), '别人的锁被删了')
 
+    def test_lock_created_after_first_attempt_crosses_a_second(self):
+        """争锁才跨秒时，另一进程的新锁仍是活锁，不得回收或发布刷新。"""
+        lock = os.path.join(self.sb.tmp, 'claude-sl-lock-race')
+        b = os.path.join(self.sb.dir, 'fake-mkdir')
+        os.mkdir(b)
+        mkdir = os.path.join(b, 'mkdir')
+        attempted = os.path.join(b, 'attempted')
+        # 在 mkdir 边界模拟调度停顿：等真实时钟跨一秒，再代表另一进程获取锁。
+        with open(mkdir, 'w') as f:
+            f.write("""#!/bin/sh
+if [ "$1" = "$TEST_LOCK" ] && [ ! -f "$TEST_ATTEMPTED" ]; then
+  exec "$TEST_PYTHON" -I -c '
+import os, pathlib, sys, time
+lock = pathlib.Path(sys.argv[1])
+now = time.time()
+time.sleep(int(now) + 1.02 - now)
+lock.mkdir()
+(lock / "owner").write_text(os.environ["TEST_OWNER"])
+pathlib.Path(os.environ["TEST_ATTEMPTED"]).touch()
+sys.exit(1)
+' "$1"
+fi
+exec "$TEST_MKDIR" "$@"
+""")
+        os.chmod(mkdir, 0o755)
+        owner = f'{os.getpid()}.1'
+        self.plant_git_cache('stale', age=60)
+        self.sb.refresh(self.sb.repo, sid='race', env={
+            'PATH': b + os.pathsep + self.sb.env['PATH'], 'TEST_LOCK': lock,
+            'TEST_ATTEMPTED': attempted, 'TEST_OWNER': owner,
+            'TEST_PYTHON': sys.executable, 'TEST_MKDIR': shutil.which('mkdir')})
+        self.assertTrue(os.path.isfile(attempted), '跨秒争用夹具没有运行')
+        self.assertTrue(os.path.isdir(lock), '争用方误删了刚获取的活锁')
+        with open(os.path.join(lock, 'owner')) as f:
+            self.assertEqual(f.read(), owner)
+        self.assertEqual(self.git_cache()[1], 'stale')
+
     def test_future_lock_mtime_is_taken_over(self):
         """时钟回拨把锁目录的 mtime 推到未来：按 0 = 很旧处理。否则该会话的后台刷新
         在回拨期间一直停摆（锁永远「还很新」）。"""
@@ -1099,6 +1136,16 @@ class RefreshState(unittest.TestCase):
         self.sb.refresh(self.sb.repo, sid='lk')
         self.assertEqual(self.git_cache()[1], 'main', '未来 mtime 的锁没有被当作残锁')
         self.assertFalse(os.path.exists(lock), '接管后的锁没有释放')
+
+    def test_near_future_lock_mtime_keeps_the_live_lock(self):
+        lock = os.path.join(self.sb.tmp, 'claude-sl-lock-lk')
+        os.mkdir(lock)
+        now = time.time() + 2
+        os.utime(lock, (now, now))
+        self.plant_git_cache('stale', age=60)
+        self.sb.refresh(self.sb.repo, sid='lk')
+        self.assertEqual(self.git_cache()[1], 'stale')
+        self.assertTrue(os.path.isdir(lock))
 
     def test_stale_lock_with_owner_is_reclaimed(self):
         """崩溃的刷新会在锁目录里留下 owner 文件：回收残锁必须连它一起清，否则 rmdir

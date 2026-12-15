@@ -121,45 +121,48 @@ export const register: Register = on => {
       }
     }
 
-    const parts: string[] = []
-
     const shortModel = model.replace(/^claude-/, '').replace(/\[1m\]$/, '')
-    if (shortModel) parts.push(shortModel)
-    if (effort) parts.push(effort)
-
     // token 为 0 = 还没读到第一次用量，不显示「tok 0」或「ctx 剩100%」
-    if (tokens !== null && tokens > 0) {
-      let s = `tok ${kfmt(tokens)}`
-      if (rate !== null && rate >= 1) {
-        // 999.5 起就走 k 格式（四舍五入到 0.1k）：否则 999.7 会被 round 成四位的 ↑1000/s
-        s += rate >= 999.5
-          ? ` ↑${(Math.round(rate / 100) / 10).toFixed(1)}k/s`
-          : ` ↑${Math.round(rate)}/s`
-      }
-      parts.push(s)
+    const tok = tokens !== null && tokens > 0 ? `tok ${kfmt(tokens)}` : ''
+    let rateText = ''
+    if (tok && rate !== null && rate >= 1) {
+      // 999.5 起就走 k 格式（四舍五入到 0.1k）：否则 999.7 会被 round 成四位的 ↑1000/s
+      rateText = rate >= 999.5
+        ? ` ↑${(Math.round(rate / 100) / 10).toFixed(1)}k/s`
+        : ` ↑${Math.round(rate)}/s`
     }
-
+    let ctx = ''
     if (tokens !== null && tokens > 0 && windowSize !== null && windowSize > 0) {
       const left = Math.max(0, Math.min(100, Math.floor(((windowSize - tokens) * 100) / windowSize)))
-      parts.push(left < 20 ? `ctx 剩${left}%⚠` : `ctx 剩${left}%`)
+      ctx = `ctx 剩${left}%${left < 20 ? '⚠' : ''}`
     }
+    const duration = live && started !== null && started > 1e12 ? dfmt((now - started) / 1000) : ''
 
-    if (live && started !== null && started > 1e12) {
-      parts.push(dfmt((now - started) / 1000))
+    // 只有 running / 空状态不加标签，pending / waiting 仍为活跃态但带状态。
+    let tag = st !== '' && st !== 'running' ? `[${st}]` : ''
+    if (dw(tag) > cols) {
+      // 上游可能增加任意长度的状态名。先尽可能保留括号，不让仅有状态的行超宽。
+      tag = cols >= 4 ? `[${cut(st, cols - 2) || '…'}]` : cut(st, cols) || (cols >= 1 ? '…' : '')
     }
-
-    const tail = parts.join(' · ')
-    // 与 bash 面板同口径：只有 running / 空状态不加标签，pending 也要标出来（它是排队，不是运行）
-    const tag = st !== '' && st !== 'running' ? ` [${st}]` : ''
+    const tagSpace = tag ? dw(tag) + 1 : 0
+    const parts = [shortModel, effort, tok + rateText, ctx, duration]
+    const join = () => parts.filter(Boolean).join(' · ')
+    let tail = join()
+    // 即使完全不画描述，尾段本身也可能超宽。按 bash 面板同样的顺序逐级降级，
+    // 尽量保留 ctx 警告和状态标签；只改变显示，不影响上面的速率采样。
+    for (const [i, v] of [[2, tok], [1, ''], [0, ''], [4, ''], [2, ''], [3, '']] as const) {
+      if (dw(tail) + tagSpace <= cols) break
+      parts[i] = v
+      tail = join()
+    }
 
     // ── 描述按剩余显示宽度截断 ──
     const sepTail = tail ? `  — ${tail}` : ''
     // 预算不足 4 列就不放描述（与 bash 面板同阈值）：剩 2–3 列只能挤出「r…」这样的残片
-    const budget = cols - dw(sepTail) - dw(tag)
+    const budget = cols - dw(sepTail) - tagSpace
     const desc2 = desc && budget >= 4 ? cut(desc, budget) : ''
-    // 描述放不下时不留一个孤零零的分隔符；只有状态标签时也不留标签前的分隔空格
     const base = desc2 ? desc2 + sepTail : tail
-    const body = base ? base + tag : tag.trimStart()
+    const body = [base, tag].filter(Boolean).join(' ')
 
     // body 为空串等于「隐藏该行」：什么都没有可显示时原样放行，让引擎画自己的行
     if (!body) return next(e)

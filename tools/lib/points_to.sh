@@ -5,6 +5,56 @@ settings_object() {
   [ -f "$1" ] && [ -r "$1" ] && jq -se 'length == 1 and (.[0] | type == "object")' "$1" >/dev/null 2>&1
 }
 
+# 只校验本工具关心的已知字段，不用 settings 里的命令或 shell 解释 JSON。
+# Keep these string literals lexically ASCII: macOS Bash 3.2 sources this file before
+# points_to can switch LC_ALL to C. In EUC-JP/GB2312 a raw UTF-8 message can consume
+# its closing quote. Octal literals preserve the emitted UTF-8 diagnostics.
+# Claude Code: https://code.claude.com/docs/en/settings-reference#statusline
+read_settings_command() {  # <settings.json> <键> [jq 路径] → SL_CMD / SL_ERR
+  local result
+  SL_CMD=""; SL_ERR=""
+  [ -f "$1" ] && [ -r "$1" ] || return 1
+  result=$("${3:-jq}" -r --arg k "$2" '
+    if (has($k) | not) then "missing"
+    else .[$k] |
+      if type != "object" then "object"
+      elif .type != "command" then "type"
+      elif (.command | type) != "string" then "command"
+      elif (.command | test("^[[:space:]]*$")) or (.command | index("\u0000") != null) then "empty"
+      elif $k == "statusLine" and has("padding") and (.padding | type) != "number" then "padding"
+      elif $k == "statusLine" and has("refreshInterval") and
+           (.refreshInterval | type != "number" or . < 1) then "refresh"
+      elif $k == "statusLine" and has("hideVimModeIndicator") and
+           (.hideVimModeIndicator | type) != "boolean" then "vim"
+      else "ok\n" + .command end
+    end' "$1" 2>/dev/null) || { SL_ERR=$'\346\227\240\346\263\225\350\257\273\345\217\226\351\205\215\347\275\256\351\224\256'; return 2; }
+  case $result in
+    missing) return 1 ;;
+    ok$'\n'*) SL_CMD=${result#*$'\n'}; return 0 ;;
+    object) SL_ERR=$'\351\234\200\350\246\201 JSON \345\257\271\350\261\241' ;;
+    type) SL_ERR=$'type \345\277\205\351\241\273\344\270\272 "command"' ;;
+    command) SL_ERR=$'command \344\270\215\346\230\257\345\255\227\347\254\246\344\270\262' ;;
+    empty) SL_ERR=$'command \344\270\215\350\203\275\344\270\272\347\251\272\346\210\226\345\214\205\345\220\253 NUL' ;;
+    padding) SL_ERR=$'padding \345\277\205\351\241\273\346\230\257\346\225\260\345\255\227' ;;
+    refresh) SL_ERR=$'refreshInterval \345\277\205\351\241\273\346\230\257\344\270\215\345\260\217\344\272\216 1 \347\232\204\346\225\260\345\255\227' ;;
+    vim) SL_ERR=$'hideVimModeIndicator \345\277\205\351\241\273\346\230\257\345\270\203\345\260\224\345\200\274' ;;
+    *) SL_ERR=$'\346\227\240\346\263\225\350\257\273\345\217\226\351\205\215\347\275\256\351\224\256' ;;
+  esac
+  return 2
+}
+
+# 调用方式由 points_to 静态识别。bash <脚本> 需要读权限，不需要执行位；
+# 直接运行（也包括一层 -c 里的直接运行）则还需要执行位。不是普通文件由调用方报告。
+script_access() {  # <安装副本> → SCRIPT_ACCESS / SCRIPT_MODE
+  SCRIPT_ACCESS=""; SCRIPT_MODE=""
+  [ -f "$1" ] || return 0
+  if [ ! -r "$1" ]; then
+    SCRIPT_ACCESS=$'\350\204\232\346\234\254\345\255\230\345\234\250\344\275\206\344\270\215\345\217\257\350\257\273\357\274\210\346\235\203\351\231\220\357\274\211'; SCRIPT_MODE=u+r
+  elif [ "${PT_DIRECT:-0}" = 1 ] && [ ! -x "$1" ]; then
+    SCRIPT_ACCESS=$'\347\233\264\346\216\245\350\260\203\347\224\250\344\275\206\350\204\232\346\234\254\344\270\215\345\217\257\346\211\247\350\241\214\357\274\210\346\235\203\351\231\220\357\274\211'; SCRIPT_MODE=u+x
+  fi
+}
+
 # 剥掉「文件名后紧跟单词字符或 /」的出现（statusline-command.sh.bak / .tmp / 同名目录
 # 指向的都是另一个路径），剩下的才是真的引用；全都被后缀黏住时结果不含文件名。→ 全局 CLEAN。
 # 逐次剥离而不是一次 case：同一条命令里可能既有 .bak 又有真引用。
@@ -278,7 +328,7 @@ dash_c_inner() {  # dash_c_inner <命令> → 0 找到并写入 CCMD
                 [ "$path_bad" = 0 ] || return 1    # bash -t / -k 等：-c 照常、跑脚本路径时会坏
                 # 解释器直接跑脚本路径：脚本是 bash 写的，只有 bash / zsh 跑得了（dash 语法错误；认不出的 sh 不猜）
                 [ "$prefix" = 1 ] || [ "$flav" = bash ] || [ "$flav" = zsh ] || return 1
-                PT_PATH=${s:start:end-start}
+                PT_PATH=${s:start:end-start}; PT_DIRECT=$prefix
                 return 0 ;;
               env|*/env|exec|command) [ "$prefix" = 1 ] || return 1 ;;
               sh|bash|zsh|dash|*/sh|*/bash|*/zsh|*/dash) [ "$prefix" = 1 ] || return 1; prefix=0 ;;
@@ -551,6 +601,7 @@ points_to() {  # points_to <command> <脚本名> <DEST> [no-c] → 0 明确指�
   # 也是按字节认引号 / 空白 / 反斜杠的。[[:space:]] 在 C locale 下只认 ASCII 空白，正合 shell 的词边界。
   local LC_ALL=C
   local d hd PT_PATH="" CCMD=""
+  PT_DIRECT=0
   strip_dirty "$1" "$2"
   case "$CLEAN" in *"$2"*) ;; *) return 1 ;; esac
   dash_c_inner "$1" "$2" || return 2

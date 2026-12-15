@@ -55,7 +55,7 @@ daily_budget_usd = 20
 model_price = my-model,3,15,0.30,3.75,6
 ```
 
-模型 ID 后五列依次是输入、输出、缓存读取、5 分钟写入、1 小时写入，单位为美元/百万 token。模型 ID 取自 Transcript 的 `message.model`。同名最后一行有效。未注明生效时间的改价从后台首次检测到变化时算起。用量不足以定价时见[费用口径](ACCOUNTING.zh.md)。
+模型 ID 后五列依次是输入、输出、缓存读取、5 分钟写入、1 小时写入，单位为美元/百万 token。两个价格设置的模型 ID 都可以直接用 Transcript 的 `message.model`。末尾 `[1m]` 标记不另立价格，可以保留也可以省略。同名最后一行有效。未注明生效时间的改价从后台首次检测到变化时算起。用量不足以定价时见[费用口径](ACCOUNTING.zh.md)。
 
 已知生效时间时可补录多条 `model_price_at`，时间须带 `Z` 或 UTC 偏移。例如以下配置把模型输入单价从 2 调到 3。相同模型、同一生效秒以最后一条明确记录为准。日期不存在的行会被忽略，`--doctor` 会指出。可以只保留 `model_price_at`：删掉 `model_price` 后，新用量按已生效的最新一条计价。
 
@@ -76,6 +76,8 @@ bash "$sl" --history clear-prices
 ```
 
 最后两条分别清除当日留存或历史单价，并使相关缓存失效。仍可读的日志与当前配置会在下一次刷新时重新导入。清除后无法恢复已删除日志的费用或未备份的旧价格。
+
+旧版本若通过 `projects` 或会话目录的符号链接计入了其他配置的日志，已记下的金额可能留到预算日结束；新扫描不会再次跟随这些链接。若要立刻重算，请在受影响配置的 `CLAUDE_CONFIG_DIR`（如有也带上 `CLAUDE_SL_TMP`）下运行 `--history clear-day`。它也会清除已删除日志所保留的费用；若当天还要保留这些费用，请等预算日结束。
 记录位于 `${CLAUDE_CONFIG_DIR:-~/.claude}/.cc-pills/`，目录 0700，文件 0600。显式 `CLAUDE_SL_TMP` 将数据隔离到 `$CLAUDE_SL_TMP/usage/`，自定义 `CLAUDE_CONFIG_DIR` 时是 `$CLAUDE_SL_TMP/profile-<digest>/usage/`。配置文件本身依然由 XDG 用户目录共享。
 
 要恢复 1.3.0 的中转站计费，在同一配置文件将 `cost_source` 改为 `ccswitch`。仅此模式会读取 `~/.cc-switch/cc-switch.db`，并改用该库价格和供应商限额。改回 `local` 或删除该键即可恢复本地模式。切换后等待后台刷新，旧来源的金额和速率会隐藏。订阅模式不受影响。

@@ -327,6 +327,46 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(result['rtoday'], '4.0000')
         self.assertNotIn('rpartial', result)
 
+    def test_daily_conflicting_child_is_independent_of_active_session(self):
+        self.write('cfg/projects/a/main/subagents/child.jsonl', [self.row('m', count=2000000)])
+        other = self.write('cfg/projects/b/empty.jsonl', [])
+        for path, sid in ((self.tp, 'test'), (other, 'other'), (self.tp, 'test')):
+            with self.subTest(sid=sid):
+                output = self.run_tok(path, sid, 'local=local', 'budget=6').stdout
+                result = dict(line.split('=', 1) for line in output.splitlines())
+                self.assertEqual(result.get('rtoday'), '8.0000')
+                self.assertEqual(result.get('rpartial'), 'day')
+                self.assertEqual(result.get('ralert'), 'possible')
+                self.assertNotIn('rlimit', result)
+                self.assertNotIn('dout', result)
+
+    def test_zero_completion_in_another_file_replaces_billable_partial_usage(self):
+        self.write('cfg/projects/a/main.jsonl',
+                   [fixtures.line('m', 1000000, 0, None, iso_utc(self.now))])
+        self.write('cfg/projects/b/other.jsonl', [self.row('m', count=0)])
+        result = self.local('budget=3')
+        self.assertEqual(result.get('rtoday'), '0.0000')
+        self.assertNotIn('dout', result)
+
+    def test_conflict_still_disables_budget_when_selected_copy_is_zero(self):
+        self.write('cfg/projects/a/main.jsonl', [self.row('m'), self.row('reliable', count=500000)])
+        self.write('cfg/projects/b/other.jsonl', [self.row('m', model='zero-alias', count=0)])
+        result = self.local('budget=3')
+        self.assertEqual(result.get('rtoday'), '2.0000')
+        self.assertEqual(result.get('rpartial'), 'day')
+        self.assertNotIn('rlimit', result)
+        self.assertNotIn('dout', result)
+
+    def test_zero_start_in_another_file_keeps_original_day_and_model(self):
+        self.write('cfg/projects/a/main.jsonl',
+                   [fixtures.line('m', 0, 0, None, iso_utc(self.start - 1))])
+        final = json.loads(self.row('m', stamp=self.start + 1))
+        del final['message']['model']
+        self.write('cfg/projects/b/other.jsonl', [json.dumps(final)])
+        result = self.local()
+        self.assertEqual(result.get('rtoday'), '0.0000')
+        self.assertNotIn('rpartial', result)
+
     def test_daily_cost_independent_of_active_fork(self):
         event = json.loads(self.row('shared', count=0))
         usage = event['message']['usage']
@@ -350,6 +390,18 @@ class LocalAccounting(fixtures.Base):
             self.assertNotIn('dout', values)
             amounts.append(values['rtoday'])
         self.assertEqual(amounts[0], amounts[1])
+
+    def test_only_explicit_same_rank_fields_can_conflict(self):
+        self.write('cfg/projects/a/main.jsonl',
+                   [fixtures.line('m', 1000000, 0, None, iso_utc(self.now))])
+        final = json.loads(self.row('m'))
+        del final['message']['usage']['input_tokens']
+        self.write('cfg/projects/b/omitted.jsonl', [json.dumps(final)])
+        self.write('cfg/projects/b/complete.jsonl', [self.row('m', count=2000000)])
+        result = self.local('budget=6')
+        self.assertEqual(result.get('rtoday'), '8.0000')
+        self.assertNotIn('rpartial', result)
+        self.assertEqual(result.get('dout'), '用尽')
 
     def test_anonymous_usage_only_affects_its_own_day(self):
         for external in (True, False):
@@ -400,6 +452,27 @@ class LocalAccounting(fixtures.Base):
         self.assertNotIn('rtoday', first)
         self.assertFalse(os.path.exists(self.t.daily_checkpoint(other)))
         self.assertEqual(self.run_in_process()['rtoday'], '8.0000')
+
+    def test_warm_checkpoint_validation_cannot_starve_new_log(self):
+        warm = self.write('cfg/projects/b/warm.jsonl', [self.row('warm')])
+        self.assertEqual(self.local()['rtoday'], '8.0000')
+        self.write('cfg/projects/z/last.jsonl', [self.row('new')])
+
+        clock = [0]
+        checkpoint = self.t.daily_checkpoint(warm)
+        read = self.t.read_checkpoint
+
+        def slow_read(path):
+            # 校验已追平的断点很慢，待处理的新日志仍必须推进并计入本轮。
+            if path == checkpoint:
+                clock[0] += 2 * self.t.TIME_BUDGET
+            return read(path)
+
+        with mock.patch.object(self.t.time, 'monotonic', side_effect=lambda: clock[0]), \
+                mock.patch.object(self.t, 'read_checkpoint', side_effect=slow_read):
+            result = self.run_in_process()
+        self.assertEqual(result.get('rtoday'), '12.0000')
+        self.assertNotIn('rstate', result)
 
     def test_interrupted_daily_scan_resumes_last_completed_chunk(self):
         lines = [self.row('msg' + str(i)) for i in range(6)]
@@ -503,6 +576,13 @@ class LocalAccounting(fixtures.Base):
             row[0] = model
             self.assertIsNone(self.quote(row, spec))
 
+    def test_legal_fixed_point_override_rates_roundtrip_before_pricing(self):
+        for rate in ('0.000000000', '0.000000001'):
+            with self.subTest(rate=rate):
+                result = self.local(f'prices=tiny,{rate},1,2,3,4')
+                self.assertEqual(result.get('rcost'), '4.0000')  # unrelated built-in model still prices.
+                self.assertNotIn('rstate', result)
+
     def test_long_context_uses_individual_prompt_including_cache(self):
         row = ['claude-haiku-5-5', 1, 0, 99999, 0, 0, self.now, 0]
         self.assertEqual(self.quote(row), Decimal('0.00100009'))
@@ -550,6 +630,34 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual((result['rcost'], result['runpriced']), ('6.0000', '0'))
         self.assertNotIn('rpartial', result)
 
+    def test_removing_last_override_preserves_previously_effective_dated_interval(self):
+        now = 1800000000
+        model = 'claude-opus-5-5'
+        dated = f'{iso_utc(now-1000)},{model},2,2,2,2,2'
+        root = Path(self.d) / 'rates-interval'
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        with module['exclusive'](root):
+            self.history(root, now, 'UTC', {model: (3,)*5}, dated)
+            _, before = self.history(root, now + 60, '', {}, dated)
+            self.assertEqual(before.rates(model, model, now + 90, False)[0], (2,)*5)
+            _, after = self.history(root, now + 120, '', {}, '')
+            self.assertEqual(after.rates(model, model, now + 30, False)[0], (3,)*5)
+            self.assertEqual(after.rates(model, model, now + 90, False)[0], (2,)*5)
+            self.assertEqual(after.rates(model, model, now + 180, False)[0], self.t.LOCAL_PRICES[model])
+
+    def test_removing_only_dated_overrides_closes_live_and_cancels_future_prices(self):
+        now = 1800000000
+        model = 'claude-opus-5-5'
+        dated = f'{iso_utc(now-1000)},{model},2,2,2,2,2;{iso_utc(now+120)},{model},3,3,3,3,3'
+        root = Path(self.d) / 'rates-remove-only'
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        with module['exclusive'](root):
+            self.history(root, now, 'UTC', {}, dated)
+            _, after = self.history(root, now + 60, '', {}, '')
+            self.assertEqual(after.rates(model, model, now - 30, False)[0], (2,)*5)
+            for stamp in (now + 90, now + 180):
+                self.assertEqual(after.rates(model, model, stamp, False)[0], self.t.LOCAL_PRICES[model])
+
     def streaming_pair(self, first_stamp, last_stamp):
         first = json.loads(fixtures.line('s', 0, 1, None, iso_utc(first_stamp)))
         last = json.loads(fixtures.line('s', 0, 400000, 'end_turn', iso_utc(last_stamp)))
@@ -573,6 +681,38 @@ class LocalAccounting(fixtures.Base):
         amount = float(re.fullmatch(r'\$([0-9.]+)/h', result['rate']).group(1))
         self.assertGreater(amount, 50)           # 约 $8 / 200s = $144/h，不是 $0.00/h
         self.assertNotIn('s', self.state('test').get('touched', {}))
+
+    def test_v1_price_history_preserves_effective_prices_during_upgrade(self):
+        now = 1800000000
+        model = 'claude-opus-5-5'
+        root = Path(self.d) / 'rates-legacy'
+        root.mkdir(mode=0o700)
+        legacy = dict(version=1, zone='UTC', active={}, events={
+            model: {str(now-200): [['2']*5, 'explicit'], str(now-100): [None, 'observed']}
+        })
+        (root / 'prices.json').write_text(json.dumps(legacy), encoding='utf-8')
+        dated = f'{iso_utc(now-200)},{model},2,2,2,2,2'
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        with module['exclusive'](root):
+            self.history(root, now, '', {}, dated)
+            _, after = self.history(root, now + 60, '', {}, '')
+            self.assertEqual(after.rates(model, model, now - 10, False)[0], (2,)*5)
+            self.assertEqual(after.rates(model, model, now + 90, False)[0], self.t.LOCAL_PRICES[model])
+
+    def test_streaming_cost_counts_only_fresh_delta_when_old_child_is_backfilled(self):
+        previous, now = self.now - 200, self.now
+        self.write('cfg/projects/a/main.jsonl',
+                   [fixtures.line('s', 1000000, 0, None, iso_utc(previous - 100))])
+        with mock.patch.object(time, 'time', return_value=previous):
+            self.run_in_process()
+        with open(self.tp, 'a') as f:
+            f.write(fixtures.line('s', 1000000, 5000, 'end_turn', iso_utc(now - 30)) + '\n')
+        self.write('cfg/projects/a/main/subagents/late.jsonl',
+                   [fixtures.line('backfill', 1000000, 0, 'end_turn', iso_utc(previous - 1000))])
+        with mock.patch.object(time, 'time', return_value=now):
+            result = self.run_in_process()
+        self.assertEqual(result.get('rcost'), '8.1000')
+        self.assertEqual(result.get('rate'), '$1.8/h')  # $0.10 / 200s; the two $4 charges precede the interval.
 
     def test_late_backfill_of_an_old_message_is_still_not_spend(self):
         first, last = self.streaming_pair(self.now - 4000, self.now - 3900)
@@ -648,6 +788,29 @@ class LocalAccounting(fixtures.Base):
     def test_deleting_the_complete_fork_keeps_its_amount_with_paths_swapped(self):
         self.delete_complete_copy('cfg/projects/c/full.jsonl', 'cfg/projects/b/stub.jsonl')
 
+    def test_deleting_complete_child_preserves_daily_but_not_session_total(self):
+        self.write('cfg/projects/a/main.jsonl', [fixtures.line('m', 0, 1, None, iso_utc(self.now))])
+        child = self.write('cfg/projects/a/main/subagents/child.jsonl',
+                           [fixtures.line('m', 0, 1000000, 'end_turn', iso_utc(self.now))])
+        self.assertEqual(self.local().get('rtoday'), '20.0000')
+        os.remove(child)
+        result = self.local()
+        self.assertEqual(result.get('rcost'), '0.00002')
+        self.assertEqual(result.get('rtoday'), '20.0000')
+
+    def test_removing_copy_with_only_cache_hour_detail_does_not_lower_today(self):
+        event = json.loads(self.row('m', count=0))
+        usage = event['message']['usage']
+        usage['cache_creation_input_tokens'] = 1000000
+        self.write('cfg/projects/a/main.jsonl', [json.dumps(event)])
+        usage['cache_creation'] = {'ephemeral_1h_input_tokens': 1000000}
+        full = self.write('cfg/projects/b/other.jsonl', [json.dumps(event)])
+        self.assertEqual(self.local().get('rtoday'), '8.0000')
+        os.remove(full)
+        result = self.local('budget=7')
+        self.assertEqual(result.get('rtoday'), '8.0000')
+        self.assertEqual(result.get('dout'), '用尽')
+
     def test_shrinking_a_live_copy_still_takes_the_new_reading(self):
         path = self.write('cfg/projects/b/other.jsonl', [self.row('b', count=3000000)])
         self.assertEqual(self.local()['rtoday'], '16.0000')
@@ -668,6 +831,17 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(result['rtoday'], '20.0000')
         self.assertEqual(result['dout'], '用尽')
         self.assertEqual(self.local()['rtoday'], '20.0000')
+
+    def test_symlinked_projects_root_does_not_import_other_profile_usage(self):
+        alt = Path(self.d, 'alt')
+        self.tp = self.write('alt/explicit.jsonl', [self.row('local')])
+        self.env['CLAUDE_CONFIG_DIR'] = str(alt)
+        self.write('other/projects/p/main.jsonl', [self.row('foreign', count=7000000)])
+        (alt / 'projects').symlink_to(Path(self.d, 'other', 'projects'), target_is_directory=True)
+        result = self.local()
+        self.assertEqual(result['rcost'], '4.0000')
+        self.assertEqual(result['rtoday'], '4.0000')
+        self.assertNotEqual(result.get('dout'), '用尽')
 
     def test_other_session_incremental_append_replacement_and_delete(self):
         other = self.write('cfg/projects/b/session.jsonl', [self.row('b')])
@@ -711,6 +885,16 @@ class LocalAccounting(fixtures.Base):
         history['expire'](root, Path(self.d), self.now + 90000)
         self.assertFalse((root / 'today.json').exists())
         self.assertTrue((root / 'prices.json').exists())
+
+    def test_v1_daily_record_retains_deleted_usage_during_upgrade(self):
+        other = self.write('cfg/projects/b/other.jsonl', [self.row('other')])
+        self.assertEqual(self.local().get('rtoday'), '8.0000')
+        today = Path(self.d) / 'usage' / 'today.json'
+        legacy = json.loads(today.read_text(encoding='utf-8'))
+        legacy.pop('quality', None)
+        today.write_text(json.dumps(legacy), encoding='utf-8')
+        os.remove(other)
+        self.assertEqual(self.local().get('rtoday'), '8.0000')
 
     def test_undated_change_history_timezone_and_uncertain_cap(self):
         module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))

@@ -61,13 +61,19 @@ def daily_record_ok(key, item, day):
 def daily_ok(data):
     day = data.get('day')
     deleted = data.get('deleted', [])
+    quality = data.get('quality', {})
     return (isinstance(data.get('zone'), str)
             and isinstance(day, list) and len(day) == 2
             and all(type(v) is int for v in day)
             and isinstance(data.get('changed_zone', False), bool)
             and isinstance(data.get('rows'), dict)
             and isinstance(deleted, list) and all(isinstance(v, str) for v in deleted)
-            and all(daily_record_ok(k, v, day) for k, v in data['rows'].items()))
+            and all(daily_record_ok(k, v, day) for k, v in data['rows'].items())
+            and isinstance(quality, dict) and quality.keys() <= data['rows'].keys()
+            and all(isinstance(rank, list) and len(rank) == 5
+                    and all(type(v) is int and v in (0, 1) for i, v in enumerate(rank) if i != 1)
+                    and type(rank[1]) is int and rank[1] == data['rows'][key][1][2]
+                    for key, rank in quality.items()))
 
 
 def write(path, data):
@@ -121,6 +127,76 @@ def rate_values(values):
     return tuple(map(Decimal, values))
 
 
+def price_strings(values):
+    # str(Decimal('0.000000000')) is '0E-9', which is not an accepted fixed-point rate.
+    return [format(v, 'f') if isinstance(v, Decimal) else str(v) for v in values]
+
+
+def update_price_events(state, overrides, dated, now):
+    """Record effective price changes without reinterpreting an old interval after a config edit."""
+    events = state['events']
+    active = {model: price_strings(v) for model, v in overrides.items()}
+    configured = {}
+    for item in filter(None, dated.split(';')):
+        date, model, *values = item.split(',')
+        rate_values(values)
+        configured.setdefault(model.lower(), {})[str(parse_date(date))] = values
+
+    def latest(table):
+        return max((key for key in table if int(key) <= now), key=int, default=None)
+
+    previous = state.get('dated_active')
+    since = state.setdefault('undated_since', {})
+    if not isinstance(since, dict) or any(type(v) is not int for v in since.values()):
+        raise ValueError('invalid override timestamp')
+    if previous is None:
+        # Older snapshots did not record which dated entries were still enabled. Preserve the
+        # legacy fallback where the current config proves it; do not invent a past removal date.
+        previous = {}
+        for model, entries in events.items():
+            previous[model] = {at: values for at, (values, kind) in entries.items() if kind == 'explicit'}
+            for at, (values, kind) in tuple(entries.items()):
+                if values is None and kind == 'observed':
+                    applicable = [t for t in configured.get(model, {}) if int(t) <= int(at)]
+                    if applicable:
+                        entries[at] = [configured[model][max(applicable, key=int)], 'observed']
+            if model in state['active'] and model not in since:
+                starts = [int(at) for at, (values, kind) in entries.items()
+                          if kind == 'observed' and values == state['active'][model]]
+                since[model] = max(starts, default=now)
+    if not isinstance(previous, dict) or any(not isinstance(v, dict) for v in previous.values()):
+        raise ValueError('invalid dated override history')
+
+    for model in set(active) | set(state['active']) | set(configured) | set(previous):
+        actual = active.get(model)
+        prior = state['active'].get(model)
+        dates = configured.get(model, {})
+        old_dates = previous.get(model, {})
+        if actual == prior and dates == old_dates:
+            continue
+        entries = events.setdefault(model, {})
+        # A scheduled future price that was removed from config never came into effect.
+        for at in old_dates.keys() - dates.keys():
+            if int(at) > now and entries.get(at) == [old_dates[at], 'explicit']:
+                del entries[at]
+        if actual != prior:
+            if actual is None:
+                since.pop(model, None)
+            else:
+                since[model] = now
+        for at, values in dates.items():
+            entries[at] = [values, 'explicit']
+        latest_dated = latest(dates)
+        if (latest_dated is not None
+                and (actual is None or int(latest_dated) >= since.get(model, now))):
+            actual = dates[latest_dated]
+        at = latest(entries)
+        if actual != (entries[at][0] if at is not None else None):
+            entries[str(now)] = [actual, 'observed']
+    state['active'] = active
+    state['dated_active'] = configured
+
+
 class History:
     """Call under exclusive(). Price events are independent of session checkpoints."""
 
@@ -138,24 +214,10 @@ class History:
         if not isinstance(state.get('zone'), str):
             raise ValueError('invalid budget zone')
         self.day = bounds(now, state['zone'])
-        events = state['events']
-        active = {k: list(map(str, v)) for k, v in overrides.items()}
-        for model in set(active) | set(state['active']):
-            if active.get(model) != state['active'].get(model):
-                events.setdefault(model, {})[str(int(now))] = [active.get(model), 'observed']
-        state['active'] = active
-        # A dated correction overrides a previously observed change at the same instant.
-        # 本次配置里的 dated 价另存一份：删掉 undated 行写入的 None 事件不能盖住仍在配置里的 dated 价。
-        configured = {}
-        for item in filter(None, dated.split(';')):
-            date, model, *values = item.split(',')
-            stamp = str(parse_date(date))
-            configured.setdefault(model.lower(), {})[int(stamp)] = rate_values(values)
-            events.setdefault(model.lower(), {})[stamp] = [values, 'explicit']
-        self.configured = {k: sorted(v.items()) for k, v in configured.items()}
+        update_price_events(state, overrides, dated, int(now))
         # Keep each built-in schedule with its verification date, including the long tier.
         catalog = state.setdefault('catalog', {})
-        catalog[standard_date] = {k: list(map(str, v)) for k, v in standard.items()}
+        catalog[standard_date] = {k: price_strings(v) for k, v in standard.items()}
         parsed_catalog = []
         for day, table in catalog.items():
             if not isinstance(day, str) or not isinstance(table, dict):
@@ -164,7 +226,7 @@ class History:
                                    {k: rate_values(v) for k, v in table.items()}))
         self.catalog = sorted(parsed_catalog)
         parsed_events = {}
-        for model, entries in events.items():
+        for model, entries in state['events'].items():
             if not isinstance(model, str) or not isinstance(entries, dict):
                 raise ValueError('invalid price events')
             records = []
@@ -215,10 +277,7 @@ class History:
                 if start <= stamp:
                     if values is not None:
                         return values, False
-                    # 删掉 undated 行留下的空事件：仍在配置里的 dated 价照常生效。
-                    for at, dated in reversed(self.configured.get(key, ())):
-                        if at <= stamp:
-                            return dated, False
+                    # A persisted removal applies only from its recorded second onward.
                     break
             else:
                 # A future price is not proof of an earlier price; it is only a fallback.
@@ -233,10 +292,12 @@ class History:
                     uncertain = (ts, table[key])
         return (uncertain[1], True) if uncertain else (None, True)
 
-    def retain(self, rows, sources):
+    def retain(self, rows, sources, quality=None):
         """Keep deleted sources, replace corrected live files, deduplicate restored copies."""
+        quality = {} if quality is None else quality
         if self.previous:
             removed = set()
+            old_quality = self.previous.get('quality', {})
             for key, item in self.previous['rows'].items():
                 if not daily_record_ok(key, item, self.day):
                     raise ValueError('invalid daily record')
@@ -244,15 +305,24 @@ class History:
                 if source in sources:
                     continue
                 if key in rows:
-                    # 提供读数的副本被删后，不能退回更不完整的分叉副本。
-                    # 列：row[2] 输出，row[7] 不完整标记（对应 statusline-tokens.py 的 U_OUT / U_INCOMPLETE）
-                    new = rows[key][1]
-                    if not (row[2] > new[2] or (row[2] == new[2] and not row[7] and new[7])):
-                        continue
+                    if key in old_quality and key in quality:
+                        # Same ordering as live matching (terminal, output, counting details).
+                        if old_quality[key] <= quality[key]:
+                            continue
+                    else:
+                        # v1 snapshots without quality keep their previous comparison rule.
+                        new = rows[key][1]
+                        if not (row[2] > new[2] or (row[2] == new[2] and not row[7] and new[7])):
+                            continue
                 rows[key] = item
+                if key in old_quality:
+                    quality[key] = old_quality[key]
+                else:
+                    quality.pop(key, None)
                 removed.add(source)
             self.sweep |= removed != set(self.previous.get('deleted', []))
-        data = dict(version=1, zone=self.zone, day=list(self.day), rows=rows,
+        # Optional alongside the unchanged rows: older versions can still read retained charges.
+        data = dict(version=1, zone=self.zone, day=list(self.day), rows=rows, quality=quality,
                     changed_zone=self.changed_zone, deleted=sorted({v[0] for v in rows.values() if v[0] not in sources}))
         if self.previous != data:
             write(self.daily, data)

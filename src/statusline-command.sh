@@ -246,6 +246,13 @@ DATED_PRICES=""
 BUDGET_ZONE=""
 PRICE_RE='^[A-Za-z0-9_./:@+-]+(,[0-9]{1,6}(\.[0-9]{1,9})?){5}$'
 BUDGET_RE='^[0-9]{1,6}(\.[0-9]{1,2})?$'
+# 1M 后缀是窗口标记，不是另一张价格表。仅剥模型份里的末尾标记，余下按原规则验证；
+# 缓存键、历史价与 --facts 都看同一个规范化结果。保留 bash 3.2 兼容。
+normalize_price() {
+  local model=${1%%,*}
+  PRICE_ROW=${model%\[1[mM]\]}${1#"$model"}
+  [[ $PRICE_ROW =~ $PRICE_RE ]]
+}
 # 价格生效时间必须是真实时刻（只查外形会放过 2026-02-30，计价助手遇到它整体报错）：
 # 年 ≥ 1970、日不超过当月天数（含闰年）、时 ≤ 23、分秒 ≤ 59、UTC 偏移 ≤ 23:59。纯内建，bash 3.2 可跑。
 valid_ts() {
@@ -302,12 +309,18 @@ if [ -f "$SL_CONF" ] && [ -r "$SL_CONF" ]; then
       budget_timezone)
         if [[ $v =~ ^[a-zA-Z0-9_+/.-]+$ && $v != /* && $v != *..* ]]; then BUDGET_ZONE=$v; else CONF_BAD="$CONF_BAD $k"; fi ;;
       model_price_at)
-        if valid_ts "${v%%,*}" && [[ ${v#*,} =~ $PRICE_RE ]] && [ "${#v}" -le 1140 ] && [ "${#DATED_PRICES}" -lt 32000 ]; then
-          DATED_PRICES="${DATED_PRICES}${v};"
-        else CONF_BAD="$CONF_BAD $k"; fi ;;
+        ts=${v%%,*}
+        if valid_ts "$ts" && normalize_price "${v#*,}"; then
+          row="$ts,$PRICE_ROW"
+          if [ "${#row}" -le 1140 ] && [ "${#DATED_PRICES}" -lt 32000 ]; then
+            DATED_PRICES="$DATED_PRICES$row;"
+            continue
+          fi
+        fi
+        CONF_BAD="$CONF_BAD $k" ;;
       model_price)
-        if [[ $v =~ $PRICE_RE ]] && [ "${#v}" -le 1104 ] && [ "${#MODEL_PRICES}" -lt 32000 ]; then
-          MODEL_PRICES="${MODEL_PRICES}${v};"
+        if normalize_price "$v" && [ "${#PRICE_ROW}" -le 1104 ] && [ "${#MODEL_PRICES}" -lt 32000 ]; then
+          MODEL_PRICES="$MODEL_PRICES$PRICE_ROW;"
         else CONF_BAD="$CONF_BAD $k"; fi ;;
       theme)  case "$v" in auto|tokyonight|dracula|catppuccin|onedark|nord) THEME=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
       glyphs) case "$v" in nerd|ascii) GLYPHS=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
@@ -716,8 +729,16 @@ if [ "${1:-}" = "--refresh" ]; then
     if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -d "$lock" ]; }; then
       rm -f "$lock" 2>/dev/null
     else
-      lt=$(mtime "$lock"); [ -n "$lt" ] || lt=$now; not_future "$lt" lt
-      [ $((now - lt)) -lt "$LOCK_STALE" ] && exit 0
+      lt=$(mtime "$lock")
+      [ -n "$lt" ] || exit 0   # 锁可能刚被释放，留给下一轮
+      # 争锁可能跨秒，不能拿本轮开头的 now 判断刚建的锁。近未来也当新锁，
+      # 只有明显的时钟回拨才走原先的超时恢复。
+      printf -v lock_now '%(%s)T' -1
+      if [ "$lt" -gt "$lock_now" ]; then
+        [ $((lt - lock_now)) -le 2 ] && exit 0
+        lt=0
+      fi
+      [ $((lock_now - lt)) -lt "$LOCK_STALE" ] && exit 0
       rm -f "$lock/owner" 2>/dev/null; rmdir "$lock" 2>/dev/null
     fi
     mkdir "$lock" 2>/dev/null || exit 0
