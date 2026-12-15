@@ -792,20 +792,22 @@ def fork_usage(mid, copies):
         return daily_quality(record[1], mask, row), row, mask, source
 
     copies.sort(key=priority)
-    event = None
+    event = peer = level = None
     conflict = False
     for record, mask, row, _ in copies:
         candidate = stored_event(mid, record, mask, row)
-        if event is None:
-            event = candidate
-            continue
-        # 同级的明确读数相互冲突时仍稳定去重，但暂停预算判断。
-        if event.stop == candidate.stop and event.out == candidate.out:
-            if (conflicting_counts(event, candidate)
-                    or (event.model and candidate.model and event.model != candidate.model)
-                    or (event.hour is not None and candidate.hour is not None and event.hour != candidate.hour)):
+        current = candidate.stop, row[U_OUT]
+        if current != level:
+            peer, level = candidate, current
+        else:
+            # Compare explicit fields within this stage only. A value inherited from a less
+            # complete copy isn't evidence of a conflict between these two copies.
+            if (conflicting_counts(peer, candidate)
+                    or (peer.model and candidate.model and peer.model != candidate.model)
+                    or (peer.hour is not None and candidate.hour is not None and peer.hour != candidate.hour)):
                 conflict = True
-        event = merge_usage(event, candidate, prefer_copy=True)
+            peer = merge_usage(peer, candidate, prefer_copy=True)
+        event = candidate if event is None else merge_usage(event, candidate, prefer_copy=True)
     _, mask, row = usage_fields(event, True, include_zero=True)
     return row, conflict, daily_quality(event.stop, mask, row)
 

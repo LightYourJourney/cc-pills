@@ -382,6 +382,18 @@ class LocalAccounting(fixtures.Base):
             amounts.append(values['rtoday'])
         self.assertEqual(amounts[0], amounts[1])
 
+    def test_only_explicit_same_rank_fields_can_conflict(self):
+        self.write('cfg/projects/a/main.jsonl',
+                   [fixtures.line('m', 1000000, 0, None, iso_utc(self.now))])
+        final = json.loads(self.row('m'))
+        del final['message']['usage']['input_tokens']
+        self.write('cfg/projects/b/omitted.jsonl', [json.dumps(final)])
+        self.write('cfg/projects/b/complete.jsonl', [self.row('m', count=2000000)])
+        result = self.local('budget=6')
+        self.assertEqual(result.get('rtoday'), '8.0000')
+        self.assertNotIn('rpartial', result)
+        self.assertEqual(result.get('dout'), '用尽')
+
     def test_anonymous_usage_only_affects_its_own_day(self):
         for external in (True, False):
             with self.subTest(external=external):
@@ -661,6 +673,23 @@ class LocalAccounting(fixtures.Base):
         self.assertGreater(amount, 50)           # 约 $8 / 200s = $144/h，不是 $0.00/h
         self.assertNotIn('s', self.state('test').get('touched', {}))
 
+    def test_v1_price_history_preserves_effective_prices_during_upgrade(self):
+        now = 1800000000
+        model = 'claude-opus-5-5'
+        root = Path(self.d) / 'rates-legacy'
+        root.mkdir(mode=0o700)
+        legacy = dict(version=1, zone='UTC', active={}, events={
+            model: {str(now-200): [['2']*5, 'explicit'], str(now-100): [None, 'observed']}
+        })
+        (root / 'prices.json').write_text(json.dumps(legacy), encoding='utf-8')
+        dated = f'{iso_utc(now-200)},{model},2,2,2,2,2'
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        with module['exclusive'](root):
+            self.history(root, now, '', {}, dated)
+            _, after = self.history(root, now + 60, '', {}, '')
+            self.assertEqual(after.rates(model, model, now - 10, False)[0], (2,)*5)
+            self.assertEqual(after.rates(model, model, now + 90, False)[0], self.t.LOCAL_PRICES[model])
+
     def test_streaming_cost_counts_only_fresh_delta_when_old_child_is_backfilled(self):
         previous, now = self.now - 200, self.now
         self.write('cfg/projects/a/main.jsonl',
@@ -847,6 +876,16 @@ class LocalAccounting(fixtures.Base):
         history['expire'](root, Path(self.d), self.now + 90000)
         self.assertFalse((root / 'today.json').exists())
         self.assertTrue((root / 'prices.json').exists())
+
+    def test_v1_daily_record_retains_deleted_usage_during_upgrade(self):
+        other = self.write('cfg/projects/b/other.jsonl', [self.row('other')])
+        self.assertEqual(self.local().get('rtoday'), '8.0000')
+        today = Path(self.d) / 'usage' / 'today.json'
+        legacy = json.loads(today.read_text(encoding='utf-8'))
+        legacy.pop('quality', None)
+        today.write_text(json.dumps(legacy), encoding='utf-8')
+        os.remove(other)
+        self.assertEqual(self.local().get('rtoday'), '8.0000')
 
     def test_undated_change_history_timezone_and_uncertain_cap(self):
         module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
