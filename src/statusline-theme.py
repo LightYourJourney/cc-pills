@@ -30,7 +30,7 @@
                    bash 侧 CDEPTH=5 时优先用 5;<色号>，
                    CDEPTH=2（真彩）完全忽略。P_/T_/L_/W_ 行本身保持真彩色不变
   F_CTX / F_Q5 / F_Q7   液位胶囊（gauge=on 才有）：ctx / 5h / 7d 三组底色「已填」的那一段
-  E_CTX / E_Q5 / E_Q7   「未填」的那一段：往文字更好读的方向偏（浅字更暗、深字更亮）、彩度降一点；
+  E_CTX / E_Q5 / E_Q7   「未填」的那一段：往文字更好读的方向偏（浅字更暗、深字更亮）、色调靠向中性胶囊；
                    也是该组最好读的底色，跨档提示的反显字用它。tokyo-glass 的胶囊本来就贴着背景，
                    E 约等于 P、F 往远离背景的方向提
   B_CTX / B_Q5 / B_Q7   呼吸的另一档：F 与 E 的中点
@@ -132,7 +132,7 @@ GAUGE_FE_AIM = 14
 GAUGE_BG_DE = 6      # 未填与实际终端背景的最小 ΔE（再靠近就和背景分不开）
 GAUGE_E_SHIFT = 4    # 未填比 P 往「文字更好读」方向偏的明度上限（L*）
 GAUGE_E_BACK = 6     # P 本身贴着背景时，未填往「更难读」方向让出的明度上限（L*），文字仍须达标
-GAUGE_E_CHROMA = 60  # 未填的彩度占 P 的百分比
+GAUGE_E_TINT = 40    # 未填里 P 自身色调的占比（%），其余取中性胶囊的色调：单降彩度时紫 / 粉会发棕
 GAUGE_F_DC = 8       # 已填比 P 多出的彩度起点（L* 相同，逐步加到 40）
 GAUGE_F_BACKOFF = (0, 0.5, 1, 2)   # P 无余量时，已填往好读方向退的明度（L*）
 GAUGE_TG_UP = 3      # tokyo-glass：已填往远离背景方向多提的明度上限（L*）
@@ -421,7 +421,7 @@ def gauge_colors(out, pills, hues, bgs, e_shift=GAUGE_E_SHIFT, f_up=0, away=1):
     """液位胶囊的 F_ / E_ / B_ 色（返回 [(键, RGB)]）。out 是已生成的 T_/L_（文字色不再变）。
 
     pills / hues：{组: 胶囊色 / 色相来源色}；bgs：必须与之拉开距离的终端背景。
-    E：L* 往文字更好读的方向偏 e_shift 以内（浅字 → 更暗、深字 → 更亮）、彩度降到 GAUGE_E_CHROMA%，
+    E：L* 往文字更好读的方向偏 e_shift 以内（浅字 → 更暗、深字 → 更亮）、色调向中性胶囊（尾段）靠到只剩 GAUGE_E_TINT%，
        取与每个背景 ΔE ≥ GAUGE_BG_DE 且全部文字达标的最大偏移；P 本身贴着背景、往好读一侧找不到时，
        再往难读一侧让（最多 GAUGE_E_BACK）；都不行就用 P 本身。
     F：L* 与 P 相同（相对亮度相同，文字对比度不变）、彩度比 P 多 GAUGE_F_DC 起，加到与 E 的 ΔE 达
@@ -434,6 +434,7 @@ def gauge_colors(out, pills, hues, bgs, e_shift=GAUGE_E_SHIFT, f_up=0, away=1):
         return all(contrast(t, c) >= floor for t, floor in texts)
 
     res = {'F_': [], 'E_': [], 'B_': []}
+    _, an, bn = lab(pills['tail'])
     for g in GAUGE_GROUPS:
         p, hue = pills[g], hues[g]
         Lp, ap, bp = lab(p)
@@ -443,7 +444,7 @@ def gauge_colors(out, pills, hues, bgs, e_shift=GAUGE_E_SHIFT, f_up=0, away=1):
         # 先往「更好读」的一侧找（偏移从大到小）；P 本身就贴着背景（glass 的低档胶囊）时，再往远离
         # 文字的一侧让几档，只要文字仍达标
         for dl in list(range(e_shift, -1, -1)) + list(range(-1, -GAUGE_E_BACK - 1, -1)):
-            c = lch(Lp + sgn * dl, cp * GAUGE_E_CHROMA / 100, hue)
+            c = lab2rgb(Lp + sgn * dl, an + (ap - an) * GAUGE_E_TINT / 100, bn + (bp - bn) * GAUGE_E_TINT / 100)
             if readable(c) and all(math.dist(lab(c), lab(b)) >= GAUGE_BG_DE for b in bgs):
                 e = c
                 break

@@ -310,6 +310,13 @@ class TintHues(unittest.TestCase):
             kv = self.kv(name)
             self.assertGreaterEqual(theme.hue_diff(self.hue(kv['P_Q7']), self.hue(kv['P_Q5'])), 12, name)
 
+    def test_unfilled_is_not_brownish(self):
+        """未填段靠向中性胶囊的色调：单降彩度时紫 / 粉会发棕（12-16 复核截图）。棕 / 暖灰的 Lab b 不为负。"""
+        for name in THEMES:
+            kv = self.kv(name)
+            for k in ('E_Q5', 'E_Q7'):
+                self.assertLess(theme.lab(kv[k])[2], -5, f'{name} {k}={kv[k]}')
+
     def test_other_groups_keep_theme_colours(self):
         """ctx / 5h 仍取主题色（HUES 里没有对应项），usd 同理；只有 git / 7d 换了来源。"""
         for name in ('dracula', 'catppuccin'):
