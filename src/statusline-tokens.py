@@ -452,7 +452,7 @@ def merge_usage(old, new, *, prefer_copy=False):
                            old.stamp if old.stamp is not None else new.stamp)
 
 
-def usage_fields(event, track_unl):
+def usage_fields(event, track_unl, *, include_zero=False):
     """累计量、缺失掩码和计价行均从同一个合并结果派生。"""
     counters = usage_counts(event)
     missing = sum(bit for value, bit in zip(counters, COUNTER_BITS) if value is None)
@@ -465,7 +465,7 @@ def usage_fields(event, track_unl):
         required &= ~NO_READ
     vals = (inp, out, cw, cr, int(bool(required & INPUT_BITS)))
     row = None
-    if track_unl and event.mid and any(vals[:4]):
+    if track_unl and event.mid and (include_zero or any(vals[:4])):
         row = [event.model, inp, out, cr, cw, event.hour or 0,
                -1 if event.stamp is None else event.stamp, int(bool(required))]
     return vals, missing, row
@@ -495,6 +495,8 @@ def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
     record_blocks(fs, raw)
 
     origin = hashlib.sha256(os.fsencode(path)).hexdigest() if track_unl else None
+    tracker = st['trk'].get('cost') if track_unl and day is None else None
+    cost_after = int(tracker['lt']) if tracker else None
     for line in raw.split(b'\n'):
         # 只丢坏行。解析完成前不修改状态，否则异常会卡住持久化游标。
         try:
@@ -510,6 +512,7 @@ def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
         mid, stamp = event.mid, event.stamp
         history = st['history']
         prior = (pend.get(mid) or history.get(mid)) if mid else None
+        previous = None
         if prior:
             previous = st['unl'].get(mid) or st['matched'].get(mid)
             old_event = stored_event(mid, prior, st['missing'].get(mid, 0), previous)
@@ -524,6 +527,11 @@ def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
                 touched = st.setdefault('touched', {})
                 touched[mid] = max(touched.get(mid, -1), stamp)
         vals, missing, row = usage_fields(event, track_unl)
+        if (mid and cost_after is not None and stamp is not None and stamp >= cost_after
+                and previous != row):
+            # Keep the before/after of observed mutations, not whole message totals. A catch-up
+            # scan can mix these with old mutations, even for the same message ID.
+            st.setdefault('cost_changes', {}).setdefault(mid, []).append([stamp, previous, row])
         if prior:
             old = prior[0]
             for k, nv, ov in zip(KEYS, vals, old):
@@ -771,12 +779,17 @@ def daily_file(path, info, day, scan_budget, rotation):
     return state if done else None
 
 
+def daily_quality(stop, mask, row):
+    """保留能决定副本优先级的字段，删除日志以后也能与剩余副本比较。"""
+    return [int(stop), row[U_OUT], int(not row[U_INCOMPLETE]), int(bool(row[U_MODEL])),
+            int(not (mask & NO_HOUR))]
+
+
 def fork_usage(mid, copies):
     """按稳定顺序合并各分叉的同一消息，平级优先选计费细节完整的副本。"""
     def priority(copy):
-        record, mask, row, _ = copy
-        return (record[1], row[U_OUT], not row[U_INCOMPLETE], bool(row[U_MODEL]),
-                not (mask & NO_HOUR), row, mask)
+        record, mask, row, source = copy
+        return daily_quality(record[1], mask, row), row, mask, source
 
     copies.sort(key=priority)
     event = None
@@ -793,7 +806,8 @@ def fork_usage(mid, copies):
                     or (event.hour is not None and candidate.hour is not None and event.hour != candidate.hour)):
                 conflict = True
         event = merge_usage(event, candidate, prefer_copy=True)
-    return usage_fields(event, True)[2], conflict
+    _, mask, row = usage_fields(event, True, include_zero=True)
+    return row, conflict, daily_quality(event.stop, mask, row)
 
 
 def local_today(st, day, prices, scan_budget):
@@ -801,48 +815,85 @@ def local_today(st, day, prices, scan_budget):
     root = os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'), 'projects')
     rotation = st.get('day_verify', 0)
     st['day_verify'] = rotation + 1
-    seen_files = {tuple(fs['file_id']) for fs in st['files'].values()}
+    seen_files = set()
     rows, sources = {}, set()
     partial = prices.changed_zone
 
-    def collect(state):
+    def path_digest(path):
+        return hashlib.sha256(os.fsencode(path)).hexdigest()
+
+    def active_logs():
+        for path in st['files']:
+            # The current transcript may have been supplied through a symlink.
+            path = os.path.realpath(path) if os.path.islink(path) else path
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            yield path, info
+
+    def collect(state, source):
         nonlocal partial
         partial |= any(t is None or day[0] <= t < day[1] for t in state['anonymous_ts'])
-        sources.update(hashlib.sha256(os.fsencode(p)).hexdigest() for p in state['files'])
-        pending = dict(state['pend'])
-        for mid, row in state['unl'].items():
-            record = pending.get(mid) or state['history'][mid]
-            rows.setdefault(mid, []).append((record, state['missing'].get(mid, 0), row, state['origins'][mid]))
+        sources.add(source)
+        for mid, record in chain(state['history'].items(), state['pend']):
+            mask = state['missing'].get(mid, 0)
+            row = state['unl'].get(mid)
+            if row is None:
+                # A zero start may anchor another file's first usage time. A terminal zero can
+                # replace another file's interim charge. Only skip zero charges AFTER merging.
+                event = stored_event(mid, record, mask, None)
+                if mid in state['zero_meta']:
+                    model, stamp = state['zero_meta'][mid]
+                    event = event._replace(model=model, stamp=stamp)
+                row = usage_fields(event, True, include_zero=True)[2]
+            rows.setdefault(mid, []).append((record, mask, row, source))
 
-    collect(st)
-    for path, info in sorted(project_logs(root, day[0])):
+    active = active_logs()
+    if len(st['files']) == 1:
+        # Reuse the main checkpoint only when it still represents exactly one source.
+        path, fs = next(iter(st['files'].items()))
+        effective = os.path.realpath(path) if os.path.islink(path) else path
+        collect(st, path_digest(effective))
+        seen_files.add(tuple(fs['file_id']))
+        active = ()
+    for path, info in chain(active, sorted(project_logs(root, day[0]))):
         identity = info.st_dev, info.st_ino
+        source = path_digest(path)
         if identity in seen_files:
+            sources.add(source)
             continue
-        seen_files.add(identity)
         try:
             state = daily_file(path, info, day, scan_budget, rotation)
         except (OSError, ValueError):
             continue                               # 扫描期间消失 / 不可读 / 被替换成非常规文件的日志不拖垮整日合计
         if state is None:
             return None, True, None
-        collect(state)
-    retained = {}
+        seen_files.add(identity)
+        collect(state, source)
+    retained, quality = {}, {}
     for mid, copies in rows.items():
-        row, conflict = (copies[0][2], False) if len(copies) == 1 else fork_usage(mid, copies)
+        if len(copies) == 1:
+            record, mask, row, _ = copies[0]
+            conflict, rank = False, daily_quality(record[1], mask, row)
+        else:
+            row, conflict, rank = fork_usage(mid, copies)
         winner = copies[-1][3]                     # fork_usage 已按优先级排序，最后一个提供读数
         stamps = [copy[2][U_TS] for copy in copies if copy[2][U_TS] >= 0]
         if not stamps:
-            partial = True
+            partial |= any(row[U_IN:U_CW+1])
             continue
         first = min(stamps)
         if day[0] <= first < day[1]:
             row = list(row)
             row[U_TS] = first
-            retained[hashlib.sha256(mid.encode()).hexdigest()] = [winner, row, conflict]
+            key = hashlib.sha256(mid.encode()).hexdigest()
+            retained[key], quality[key] = [winner, row, conflict], rank
     total = reliable = Decimal(0)
     priced = False
-    for _, row, conflict in prices.retain(retained, sources):
+    for _, row, conflict in prices.retain(retained, sources, quality):
+        if not any(row[U_IN:U_CW+1]):
+            continue
         amount, estimated_price = local_quote(row, prices)
         unsure = estimated_price or conflict or bool(row[U_INCOMPLETE])
         partial |= unsure
@@ -854,10 +905,16 @@ def local_today(st, day, prices, scan_budget):
     return (None if partial and not priced else total), partial, reliable
 
 
-def fresh_row(st, mid, stamp, last, now):
-    """首个事件或最近一次修正落在上次刷新之后：这笔金额的变化属于新发生的花费。"""
-    touched = st.get('touched', {}).get(mid)
-    return last <= stamp <= now or (touched is not None and last <= touched <= now)
+def fresh_amount(st, mid, last, now, quote):
+    """Only the value of mutations in the sample interval, excluding older backfills."""
+    delta = Decimal(0)
+    for stamp, before, after in st.get('cost_changes', {}).get(mid, ()):
+        if last <= stamp <= now:
+            old = Decimal(0) if before is None else quote(before)
+            new = Decimal(0) if after is None else quote(after)
+            if old is not None and new is not None:
+                delta += new - old
+    return max(Decimal(0), delta)
 
 
 def local_ledger(st, now, day, prices, budget, scan_budget):
@@ -865,6 +922,10 @@ def local_ledger(st, now, day, prices, budget, scan_budget):
     total = fresh = Decimal(0)
     unpriced, known = st['anonymous'], 0
     uncertain = False
+
+    def quote(row):
+        return local_quote(row, prices)[0]
+
     for mid, row in st['unl'].items():
         amount, estimated_price = local_quote(row, prices)
         uncertain |= bool(row[U_INCOMPLETE]) or row[U_TS] < 0
@@ -874,8 +935,7 @@ def local_ledger(st, now, day, prices, budget, scan_budget):
         uncertain |= estimated_price
         known += 1
         total += amount
-        if fresh_row(st, mid, row[U_TS], last, now):
-            fresh += amount
+        fresh += fresh_amount(st, mid, last, now, quote)
     try:
         today, partial, reliable = local_today(st, day, prices, scan_budget)
         state = 'pending' if reliable is None else 'incomplete' if today is None else None
@@ -1261,8 +1321,7 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
             continue
         cost += c
         has_estimate = True
-        if fresh_row(st, mid, e[U_TS], last, now):
-            fresh += c
+        fresh += fresh_amount(st, mid, last, now, ledger.estimate)
         if midnight <= e[U_TS] < next_midnight:
             tail_today += c
     day = time.strftime('%Y-%m-%d', time.localtime(now))
@@ -1421,6 +1480,15 @@ def nn_int(v):
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
+def valid_usage_row(row):
+    return (isinstance(row, list) and len(row) == 8
+            and isinstance(row[U_MODEL], str) and utf8_ok(row[U_MODEL])
+            and all(nn_int(row[i]) and row[i] < TOK_MAX for i in range(U_IN, U_CW1 + 1))
+            # SQLite's timestamp binding must stay representable.
+            and type(row[U_TS]) is int and abs(row[U_TS]) < TOK_MAX
+            and type(row[U_INCOMPLETE]) is int and row[U_INCOMPLETE] in (0, 1))
+
+
 def valid_state(d):
     """状态文件的结构校验：认不出本程序写出的形状就整份丢弃、从头重扫。
 
@@ -1508,13 +1576,17 @@ def valid_state(d):
                 or (meta[1] is not None and (type(meta[1]) is not int or abs(meta[1]) >= TOK_MAX))):
             return False
     for mid, row in chain(unl.items(), d['matched'].items()):               # 按位置存 8 列，见 U_*
-        if not (mid in pending_ids and mid in d['origins'] and utf8_ok(mid) and isinstance(row, list) and len(row) == 8
-                and isinstance(row[U_MODEL], str) and utf8_ok(row[U_MODEL])
-                and all(nn_int(row[i]) and row[i] < TOK_MAX for i in range(U_IN, U_CW1 + 1))
-                # 时间戳也要上界：10^20 过得了 num()，绑定 sqlite 的 created_at 时抛
-                # OverflowError，账本每轮死在同一处
-                and type(row[U_TS]) is int and abs(row[U_TS]) < TOK_MAX
-                and type(row[U_INCOMPLETE]) is int and row[U_INCOMPLETE] in (0, 1)):
+        if not (mid in pending_ids and mid in d['origins'] and utf8_ok(mid) and valid_usage_row(row)):
+            return False
+    changes = d.get('cost_changes', {})
+    if not isinstance(changes, dict) or not changes.keys() <= pending_ids:
+        return False
+    for entries in changes.values():
+        if not isinstance(entries, list) or any(
+                not (isinstance(entry, list) and len(entry) == 3
+                     and nn_int(entry[0]) and entry[0] < TOK_MAX
+                     and all(row is None or valid_usage_row(row) for row in entry[1:]))
+                for entry in entries):
             return False
     return True
 
@@ -1621,6 +1693,10 @@ def main():
         # 本轮已追平并计入追踪器：早于本轮的修正时刻不会再落进下一轮的区间
         if 'touched' in st:
             st['touched'] = {k: v for k, v in st['touched'].items() if v >= now}
+        if 'cost_changes' in st:
+            changes = {k: [entry for entry in entries if entry[0] > now]
+                       for k, entries in st['cost_changes'].items()}
+            st['cost_changes'] = {k: entries for k, entries in changes.items() if entries}
         if relay['limit'] is not None and relay['today_cur'] is not None:
             # 供应商切换 = 新窗口：epoch 带上 provider_id，避免把两家的速率混在一起
             track(st, 'day', float(relay['today_cur']), now,
