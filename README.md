@@ -127,7 +127,7 @@ copies (and refuses if they differ from this checkout — edited locally, or not
 pull — add `--force` to remove them anyway).
 The script and new configuration directories must support hard links.
 Install and uninstall both reject the repository’s `src/` as a destination, even via a symlink or with `--force`.
-The default installer leaves `settings.json` unchanged. To back it up and add a missing `statusLine`, run `bash install.sh --configure`. A different command stops the operation.
+The default installer leaves `settings.json` unchanged. To back it up and add a missing `statusLine`, run `bash install.sh --configure`. A different command or a symlinked `settings.json` stops the operation. File permissions are kept.
 
 ### Updates and rollback
 
@@ -138,7 +138,7 @@ bash install.sh --manage update main
 bash install.sh --manage rollback main
 ```
 
-Rollback restores the last complete set of regular files from before a replacement and keeps your configuration. Local edits block restoration. A first install has no previous snapshot.
+Rollback restores the last complete set of regular files from before a replacement and keeps your configuration. Local edits block restoration. A bash panel you have since deleted stays removed. A first install has no previous snapshot.
 
 For a new plugin installation on Claude Code 2.1.346, you can choose `bash install.sh --manage install plugin` to register a managed local marketplace at user scope. Choose this or the GitHub marketplace above. Use `--manage update plugin` or `--manage rollback plugin`, then restart Claude Code. The tool leaves externally managed marketplaces alone. Use Claude Code directly on other CLI versions.
 
