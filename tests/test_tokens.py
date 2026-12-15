@@ -304,6 +304,15 @@ class Counting(Base):
         o = self.fields(self.run_tok(tp, 'sym').stdout)
         self.assertEqual([o[IDX['in']], o[IDX['out']]], ['10', '5'])
 
+    def test_symlinked_subagent_directory_is_not_followed(self):
+        """subagents / workflows 目录本身是符号链接时与日统计同口径：整棵不计入。"""
+        tp = self.write('d.jsonl', [line('m1', 10, 5, 'end_turn')])
+        outside = self.write('outside-dir/agent-x.jsonl', [line('x1', 100, 100, 'end_turn')])
+        os.makedirs(os.path.join(self.d, 'd'), exist_ok=True)
+        os.symlink(os.path.dirname(outside), os.path.join(self.d, 'd/subagents'))
+        o = self.fields(self.run_tok(tp, 'symdir').stdout)
+        self.assertEqual([o[IDX['in']], o[IDX['out']]], ['10', '5'])
+
     def test_output_is_versioned_key_value_lines(self):
         """首行是调用方传入的格式版本（版本号只在 bash 一处维护），其后每行「键=值」；
         拿不到的指标整行不写，不用占位符。"""

@@ -246,13 +246,11 @@ def session_key(sid):
 
 def transcript_files(path):
     """主 transcript + 同会话 subagent / workflow transcript（CC Switch 同口径）。"""
-    base = path[:-6] if path.endswith('.jsonl') else path
-    base = glob.escape(base)                   # 路径里的 [ ] * ? 不能当通配符（如 CLAUDE_CONFIG_DIR=~/claude[1]）
-    subs = glob.glob(os.path.join(base, 'subagents', '*.jsonl'))
-    subs += glob.glob(os.path.join(base, 'subagents', 'workflows', '*', '*.jsonl'))
+    raw = path[:-6] if path.endswith('.jsonl') else path
+    base = glob.escape(raw)                    # 路径里的 [ ] * ? 不能当通配符（如 CLAUDE_CONFIG_DIR=~/claude[1]）
     # glob 也列出断链、名为 *.jsonl 的目录、符号链接与无权读的文件：打开时一抛异常，整轮没有输出、
     # 游标也不落盘，之后每轮如此，该会话永久不出数（同约束 6 那条「每轮再死一次」）。
-    # 与日统计同口径：只收本人拥有的普通文件，不跟随符号链接。
+    # 与日统计同口径：只收本人拥有的普通文件，不跟随符号链接（包括 subagents / workflows 目录链接）。
     def usable(p):
         try:
             info = os.lstat(p)
@@ -260,6 +258,15 @@ def transcript_files(path):
             return False
         return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                 and os.access(p, os.R_OK))
+    subs = []
+    sub_dir = os.path.join(raw, 'subagents')
+    if os.path.isdir(sub_dir) and not os.path.islink(sub_dir):
+        subs += glob.glob(os.path.join(base, 'subagents', '*.jsonl'))
+        wf_dir = os.path.join(sub_dir, 'workflows')
+        if os.path.isdir(wf_dir) and not os.path.islink(wf_dir):
+            for candidate in glob.glob(os.path.join(base, 'subagents', 'workflows', '*', '*.jsonl')):
+                if not os.path.islink(os.path.dirname(candidate)):
+                    subs.append(candidate)
     subs = [p for p in subs if usable(p)]
     return [path] + sorted(subs)
 
@@ -796,8 +803,8 @@ def local_today(st, day, prices, deadline):
         seen_files.add(identity)
         try:
             state = daily_file(path, info, day, deadline, rotation)
-        except OSError:
-            continue                               # 扫描期间消失 / 不可读的日志不拖垮整日合计
+        except (OSError, ValueError):
+            continue                               # 扫描期间消失 / 不可读 / 被替换成非常规文件的日志不拖垮整日合计
         if state is None:
             return None, True, None
         collect(state)
@@ -1475,8 +1482,8 @@ def valid_state(d):
                 and all(nn_int(row[i]) and row[i] < TOK_MAX for i in range(U_IN, U_CW1 + 1))
                 # 时间戳也要上界：10^20 过得了 num()，绑定 sqlite 的 created_at 时抛
                 # OverflowError，账本每轮死在同一处
-                and num(row[U_TS]) and abs(row[U_TS]) < TOK_MAX
-                and row[U_INCOMPLETE] in (0, 1)):
+                and type(row[U_TS]) is int and abs(row[U_TS]) < TOK_MAX
+                and type(row[U_INCOMPLETE]) is int and row[U_INCOMPLETE] in (0, 1)):
             return False
     return True
 
@@ -1554,13 +1561,13 @@ def main():
             module = history_module()
             with module['exclusive'](data_root):
                 module['expire'](data_root, Path(TMP), now)
-        except (OSError, ValueError, KeyError, TypeError, IndexError, ImportError):
+        except (OSError, ValueError, KeyError, TypeError, IndexError, ImportError, RecursionError):
             pass
     if local and caught_up:
         try:
             relay, (midnight, next_midnight) = local_accounting(st, now, kv, deadline)
         except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError,
-                ImportError, AttributeError):
+                ImportError, AttributeError, RecursionError):
             relay = None
     elif db and caught_up:
         try:

@@ -64,6 +64,7 @@ def daily_ok(data):
     return (isinstance(data.get('zone'), str)
             and isinstance(day, list) and len(day) == 2
             and all(type(v) is int for v in day)
+            and isinstance(data.get('changed_zone', False), bool)
             and isinstance(data.get('rows'), dict)
             and isinstance(deleted, list) and all(isinstance(v, str) for v in deleted)
             and all(daily_record_ok(k, v, day) for k, v in data['rows'].items()))
@@ -175,7 +176,7 @@ class History:
         self.daily = root / 'today.json'
         try:
             prior = read(self.daily)
-        except (ValueError, OSError):
+        except (ValueError, OSError, RecursionError):
             prior = None
         if prior is not None and not daily_ok(prior):
             prior = None
@@ -265,7 +266,7 @@ def expire(root, cache, now):
     try:
         prior = read(path)
         stale = prior is not None and (not daily_ok(prior) or not prior['day'][0] <= now < prior['day'][1])
-    except (ValueError, OSError):
+    except (ValueError, OSError, RecursionError):
         stale = True
     if stale:
         try:
@@ -290,7 +291,7 @@ def manage(root, cache, command):
                     zone = (read(root / name) or {}).get('zone')
                     if zone is not None:
                         bounds(time.time(), zone)
-                except (ValueError, KeyError, TypeError, OSError, OverflowError):
+                except (ValueError, KeyError, TypeError, OSError, OverflowError, RecursionError):
                     zone = None
             if zone:
                 write(root / name, dict(version=1, zone=zone, active={}, events={}))

@@ -618,6 +618,8 @@ class LocalAccounting(fixtures.Base):
             {**data, 'rows': {key: []}},
             {**data, 'deleted': [['x']]},
             {**data, 'rows': {key: data['rows'][key][:2] + ['notbool']}},
+            {**data, 'changed_zone': None},
+            {**data, 'changed_zone': 1},
         ):
             with self.subTest(bad=bad):
                 (root / 'today.json').write_text(json.dumps(bad))
@@ -633,6 +635,30 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(result['rtoday'], '4.0000')
         self.assertTrue(target.exists())
         self.assertFalse((root / 'today.json').is_symlink())
+
+    def test_deeply_nested_corrupt_files_report_error_or_recover(self):
+        root = Path(self.d, 'usage')
+        root.mkdir(mode=0o700, exist_ok=True)
+        deep = '[' * 50000 + ']' * 50000
+        (root / 'prices.json').write_text(deep)
+        result = self.local()
+        self.assertEqual(result.get('rstate'), 'error')
+        (root / 'prices.json').unlink()
+        (root / 'today.json').write_text(deep)
+        result = self.local()
+        self.assertNotIn('rstate', result)
+        self.assertEqual(result['rtoday'], '4.0000')
+        self.assertFalse((root / 'today.json').read_text() == deep)
+
+    def test_valid_state_rejects_rows_daily_writer_cannot_roundtrip(self):
+        self.local()
+        base = json.loads(Path(self.d, 'claude-statusline-test.json').read_text())
+        mid = next(iter(base['unl']))
+        self.assertTrue(self.t.valid_state(base))
+        for column, value in ((self.t.U_TS, 123.5), (self.t.U_INCOMPLETE, True)):
+            broken = json.loads(json.dumps(base))
+            broken['unl'][mid][column] = value
+            self.assertFalse(self.t.valid_state(broken), f'列 {column} 接受 {value!r}')
 
     def test_unreadable_project_directory_is_skipped(self):
         if os.geteuid() == 0:
@@ -678,6 +704,21 @@ class LocalAccounting(fixtures.Base):
             yield from real_logs(root, midnight)
             yield ghost, os.stat(decoy)
         with mock.patch.object(self.t, 'project_logs', with_ghost):
+            output = self.run_in_process()
+        self.assertEqual(output['rtoday'], '4.0000')
+        self.assertNotIn('rstate', output)
+
+    def test_unusual_daily_file_is_skipped_instead_of_erroring(self):
+        """枚举后被替换成 FIFO 等非常规文件的日志：ValueError 同样跳过，不拖垮整日合计。"""
+        decoy = self.write('decoy.txt', ['x'])
+        fifo = os.path.join(self.d, 'cfg/projects/a/fifo.jsonl')
+        os.mkfifo(fifo)
+        real_logs = self.t.project_logs
+
+        def with_fifo(root, midnight):
+            yield from real_logs(root, midnight)
+            yield fifo, os.stat(decoy)
+        with mock.patch.object(self.t, 'project_logs', with_fifo):
             output = self.run_in_process()
         self.assertEqual(output['rtoday'], '4.0000')
         self.assertNotIn('rstate', output)
