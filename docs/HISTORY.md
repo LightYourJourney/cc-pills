@@ -994,3 +994,11 @@ README 与 DECISIONS，另加 Fowler 坏味道基线；规格轴对照 DECISIONS
 | Python 助手 | da0246e | 880（新增 4） | changed_zone、valid_state、ValueError、RecursionError、目录符号链接 |
 | scoped 根与信任边界 | 40cfe1e | 885（新增 5） | 路径回归、父根符号链接、面板一致性、doctor/data、CI、测试参数与残留 |
 | scrub / manage / 文档 | 见本提交 | 886（新增 1） | 单引号转义、settings 非普通文件、六处文档、本记录 |
+
+
+## 2026-12-15 发布 1.5.1
+
+- 两轮全量审查修复：本地计价费率回退、午夜夏令时边界、损坏的价格/日文件自愈、不可读或异常日志跳过；子任务只认本人普通文件且不跟随目录链接。
+- 主栏与面板缓存路径和信任边界：自定义配置目录的兄弟/嵌套 profile 路径一致，符号链接父根拒绝，后台助手统一 `python3 -I`，`dw()` 按 4 字节字符占 2 列，`mtime` 非数字输出容错。
+- `--facts` 升到格式 6（`cost_source`、`scoped` 与转义协议），doctor 默认只运行仓库源码助手并准确诊断 scoped 缓存根；`--manage` 二选一检查与非阻塞 settings 读取、scrub 引号转义等修复。
+- token 缓存保持 v7、断点 v15、插件保持 0.1.11。升级后运行 `bash install.sh --manage update main` 更新已安装副本。
