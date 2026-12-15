@@ -1036,6 +1036,33 @@ class Format(Base):
         """字段在但值非法（负数）与缺失同样是未知，不能按 0 读取量算出 0%。"""
         self.assertEqual(self.totals('neg', [self.usage_row('a', 'end_turn', 100, 1, 0, -5)])[2:], ('-', '-'))
 
+    def test_small_gap_is_excluded_and_marked_partial(self):
+        """缺口 ≤ 5%：整条剔除缺读取量的消息（连同它的 input），并标 hitpart。"""
+        good = [self.usage_row(f'm{i}', 'end_turn', 100, 1, 0, 900) for i in range(19)]
+        bad = self.usage_row('bad', 'end_turn', 50_000, 1, 0)
+        out = self.fields(self.run_tok(self.write('gap.jsonl', good + [bad]), 'gap').stdout)
+        self.assertEqual((out[IDX['hit']], out[IDX['hit0']], out[IDX['hitpart']]), ('90.0', '90', '1'))
+        self.assertEqual(out[IDX['in']], '69k')               # 累计输入仍含缺口消息
+        # 19 条里缺 1 条（> 5%）仍按未知处理
+        out = self.fields(self.run_tok(self.write('wide.jsonl', good[:18] + [bad]), 'wide').stdout)
+        self.assertEqual((out[IDX['hit']], out[IDX['hit0']], out[IDX['hitpart']]), ('-', '-', '-'))
+
+    def test_partial_mark_clears_once_the_gap_is_filled(self):
+        rows = [self.usage_row(f'm{i}', 'end_turn', 100, 1, 0, 900) for i in range(19)]
+        tp = self.write('heal.jsonl', rows + [self.usage_row('bad', 'end_turn', 100, 1, 0)])
+        self.assertEqual(self.fields(self.run_tok(tp, 'heal').stdout)[IDX['hitpart']], '1')
+        with open(tp, 'a') as f:
+            f.write(self.usage_row('bad', 'end_turn', 100, 1, 0, 900) + '\n')
+        out = self.fields(self.run_tok(tp, 'heal').stdout)
+        self.assertEqual((out[IDX['hit']], out[IDX['hitpart']]), ('90.0', '-'))
+
+    def test_gap_without_message_id_stays_unknown(self):
+        """没有消息 ID 的缺口无法从累计量里剔除，比例保持未知。"""
+        rows = [self.usage_row(f'm{i}', 'end_turn', 100, 1, 0, 900) for i in range(40)]
+        rows.append(self.usage_row(None, 'end_turn', 100, 1, 0))
+        out = self.fields(self.run_tok(self.write('anon.jsonl', rows), 'anon').stdout)
+        self.assertEqual((out[IDX['hit']], out[IDX['hitpart']]), ('-', '-'))
+
     def test_read_fill_requires_identical_usage(self):
         """补全读取量只接受其余用量相同的块：output 更小的块不是同一份用量的补全，不能顶替。"""
         rows = [self.usage_row('a', None, 100, 50, 0), self.usage_row('a', None, 100, 10, 0, 900)]
