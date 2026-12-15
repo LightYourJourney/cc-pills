@@ -401,6 +401,27 @@ class LocalAccounting(fixtures.Base):
         self.assertFalse(os.path.exists(self.t.daily_checkpoint(other)))
         self.assertEqual(self.run_in_process()['rtoday'], '8.0000')
 
+    def test_warm_checkpoint_validation_cannot_starve_new_log(self):
+        warm = self.write('cfg/projects/b/warm.jsonl', [self.row('warm')])
+        self.assertEqual(self.local()['rtoday'], '8.0000')
+        self.write('cfg/projects/z/last.jsonl', [self.row('new')])
+
+        clock = [0]
+        checkpoint = self.t.daily_checkpoint(warm)
+        read = self.t.read_checkpoint
+
+        def slow_read(path):
+            # 校验已追平的断点很慢，待处理的新日志仍必须推进并计入本轮。
+            if path == checkpoint:
+                clock[0] += 2 * self.t.TIME_BUDGET
+            return read(path)
+
+        with mock.patch.object(self.t.time, 'monotonic', side_effect=lambda: clock[0]), \
+                mock.patch.object(self.t, 'read_checkpoint', side_effect=slow_read):
+            result = self.run_in_process()
+        self.assertEqual(result.get('rtoday'), '12.0000')
+        self.assertNotIn('rstate', result)
+
     def test_interrupted_daily_scan_resumes_last_completed_chunk(self):
         lines = [self.row('msg' + str(i)) for i in range(6)]
         other = self.write('cfg/projects/b/other.jsonl', lines)

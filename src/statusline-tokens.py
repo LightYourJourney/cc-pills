@@ -81,8 +81,8 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
 工程约束（修改时必须保留）：
   1. 本脚本跑在后台刷新进程里，不阻塞渲染，但仍可能被 abort 波及杀死——按 MAX_CHUNK 分片
      解析、每片之后原子落盘（mkstemp + os.replace，0600，断点在状态文件），被杀
-     只丢一片进度、绝不污染状态；单次调用在 TIME_BUDGET 内连读多片，预算跨文件共用
-     （进入下一个文件前也检查）。游标没前进的文件不落盘：落盘是整份状态重写，给每个
+     只丢一片进度、绝不污染状态；读取、解析及保存分片的 TIME_BUDGET 跨文件共用。
+     缓存校验与归并不计入扫描预算，否则每次重验证都可能耗尽新文件的预算。游标没前进不落盘：给每个
      已追平的文件都写一遍会把预算耗光，subagent 一多就永远追不平、永远不出数。
   2. 追平全部文件尾之前不输出：宁缺勿假，不显示爬升中的半截数字。
   3. 绝不向 stdout 输出错误信息；任何异常静默吞掉。
@@ -129,7 +129,7 @@ except ImportError:  # 精简 Python 仍可按本地 Transcript 计价
     sqlite3 = None
 
 MAX_CHUNK = 32 * 1024 * 1024  # 每片解析字节数（每片之后落盘一次）
-TIME_BUDGET = 1.0             # 单次调用连读分片的时间预算（秒）
+TIME_BUDGET = 1.0             # 单次调用推进各日志分片的时间预算（秒）
 PEND_KEEP = 4096              # 去重 pending 映射的 FIFO 上限（见约束 4；全部文件共用一个映射）
 # token 数上界：单个值 < 2**53（真实用量远低于此，也在 sqlite 64 位整数与浮点精确整数范围内）；
 # 累计量 < 2**100（单值上界 × 远超任何 transcript 的行数）。没有上界时一个 10^400 的合法 JSON 整数
@@ -709,23 +709,39 @@ def checkpoint_matches(path, info, fs, rotation=None):
     return prefix_ok_at(path, fs, info.st_size, external)
 
 
-def scan_file(path, info, state, pend, checkpoint, deadline, main, track_unl, day=None):
-    """一轮刷新只有一个截止时间。每片先保存游标和用量，再决定能否继续。"""
+class ScanBudget:
+    """已追平断点的读取和校验不占新分片的推进预算。"""
+
+    def __init__(self):
+        self.remaining = TIME_BUDGET
+
+    @contextmanager
+    def charge(self):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self.remaining -= time.monotonic() - start
+
+
+def scan_file(path, info, state, pend, checkpoint, scan_budget, main, track_unl, day=None):
+    """每片先保存游标和用量，再决定是否继续。同一次刷新共用扫描预算。"""
     fs = state['files'].setdefault(path, dict(off=0, fp=0, file_id=[info.st_dev, info.st_ino],
                                                msgs=0, last_id=None))
     while fs['off'] < info.st_size:
-        if time.monotonic() >= deadline:
+        if scan_budget.remaining <= 0:
             return False
-        off = fs['off']
-        done = scan_chunk(path, fs, state, pend, main, track_unl, day)
-        if fs['off'] != off:
-            fs['fp'] = tail_fp(path, fs['off'], day is not None)
-            if fs['off'] == info.st_size:
-                fs['end_mtime_ns'] = info.st_mtime_ns
-            else:
-                fs.pop('end_mtime_ns', None)
-            state['pend'] = list(pend.items())
-            save(checkpoint, state)
+        with scan_budget.charge():
+            off = fs['off']
+            done = scan_chunk(path, fs, state, pend, main, track_unl, day)
+            if fs['off'] != off:
+                fs['fp'] = tail_fp(path, fs['off'], day is not None)
+                if fs['off'] == info.st_size:
+                    fs['end_mtime_ns'] = info.st_mtime_ns
+                else:
+                    fs.pop('end_mtime_ns', None)
+                state['pend'] = list(pend.items())
+                save(checkpoint, state)
         if done:
             break
     return True
@@ -737,7 +753,7 @@ def daily_checkpoint(path):
     return os.path.join(TMP, '.claude-sl-day-' + key + '.json')
 
 
-def daily_file(path, info, day, deadline, rotation):
+def daily_file(path, info, day, scan_budget, rotation):
     checkpoint = daily_checkpoint(path)
     try:
         state = read_checkpoint(checkpoint)
@@ -751,7 +767,7 @@ def daily_file(path, info, day, deadline, rotation):
         state = new_state()
         state['day'] = list(day)
     pend = OrderedDict(state['pend'])
-    done = scan_file(path, info, state, pend, checkpoint, deadline, False, True, day)
+    done = scan_file(path, info, state, pend, checkpoint, scan_budget, False, True, day)
     return state if done else None
 
 
@@ -780,7 +796,7 @@ def fork_usage(mid, copies):
     return usage_fields(event, True)[2], conflict
 
 
-def local_today(st, day, prices, deadline):
+def local_today(st, day, prices, scan_budget):
     """按本地自然日汇总当前 Claude 配置目录中的会话。未追平时隐藏合计。"""
     root = os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'), 'projects')
     rotation = st.get('day_verify', 0)
@@ -805,7 +821,7 @@ def local_today(st, day, prices, deadline):
             continue
         seen_files.add(identity)
         try:
-            state = daily_file(path, info, day, deadline, rotation)
+            state = daily_file(path, info, day, scan_budget, rotation)
         except (OSError, ValueError):
             continue                               # 扫描期间消失 / 不可读 / 被替换成非常规文件的日志不拖垮整日合计
         if state is None:
@@ -844,7 +860,7 @@ def fresh_row(st, mid, stamp, last, now):
     return last <= stamp <= now or (touched is not None and last <= touched <= now)
 
 
-def local_ledger(st, now, day, prices, budget, deadline):
+def local_ledger(st, now, day, prices, budget, scan_budget):
     last = int(st.get('trk', {}).get('cost', {}).get('lt', now))
     total = fresh = Decimal(0)
     unpriced, known = st['anonymous'], 0
@@ -861,7 +877,7 @@ def local_ledger(st, now, day, prices, budget, deadline):
         if fresh_row(st, mid, row[U_TS], last, now):
             fresh += amount
     try:
-        today, partial, reliable = local_today(st, day, prices, deadline)
+        today, partial, reliable = local_today(st, day, prices, scan_budget)
         state = 'pending' if reliable is None else 'incomplete' if today is None else None
     except (OSError, ValueError, KeyError, TypeError, IndexError, ArithmeticError):
         today, partial, reliable, state = None, True, None, 'error'
@@ -879,14 +895,14 @@ def history_module():
     return runpy.run_path(os.path.join(os.path.dirname(__file__), 'statusline-history.py'))
 
 
-def local_accounting(st, now, kv, deadline):
+def local_accounting(st, now, kv, scan_budget):
     module = history_module()
     root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
     with module['exclusive'](root):
         prices = module['History'](root, now, kv.get('zone'), custom_prices(kv.get('prices', '')),
                                    kv.get('dated', ''), {**LOCAL_PRICES, 'claude-haiku-5-5:long': HAIKU_LONG},
                                    LOCAL_PRICES_DATE)
-        result = local_ledger(st, now, prices.day, prices, _limit_usd(kv.get('budget')), deadline)
+        result = local_ledger(st, now, prices.day, prices, _limit_usd(kv.get('budget')), scan_budget)
         if prices.sweep:
             module['purge_checkpoints'](Path(TMP), prices.day)
         return result, prices.day
@@ -1560,10 +1576,10 @@ def main():
         st['ledger_v'] = 2
     pend = OrderedDict(st['pend'])
 
-    deadline = time.monotonic() + TIME_BUDGET
+    scan_budget = ScanBudget()
     caught_up = True
     for p, info in file_stats.items():
-        if not scan_file(p, info, st, pend, state_path, deadline, p == path, bool(ledger_key)):
+        if not scan_file(p, info, st, pend, state_path, scan_budget, p == path, bool(ledger_key)):
             caught_up = False
             break
 
@@ -1580,7 +1596,7 @@ def main():
             pass
     if local and caught_up:
         try:
-            relay, (midnight, next_midnight) = local_accounting(st, now, kv, deadline)
+            relay, (midnight, next_midnight) = local_accounting(st, now, kv, scan_budget)
         except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError,
                 ImportError, AttributeError, RecursionError):
             relay = None

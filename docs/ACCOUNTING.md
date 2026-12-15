@@ -87,6 +87,6 @@ The v15 checkpoint keeps message IDs and usage across the main and child logs,
 including IDs outside the 4,096-entry hot queue. Disk and memory use grow with
 distinct messages. A rotating 256 KiB checksum complements the cursor fingerprint.
 An earlier in-place edit in a large log may take several refreshes to detect.
-Each other transcript has a private `.claude-sl-day-<SHA256>.json` checkpoint keyed by its path. It stores daily counters, message metadata and the cursor without conversation text. All logs share a one-second scan budget checked between chunks. A chunk can take longer. Each completed chunk saves progress atomically so the next refresh can resume.
+Each other transcript has a private `.claude-sl-day-<SHA256>.json` checkpoint keyed by its path. It stores daily counters, message metadata and the cursor without conversation text. All logs share a one-second budget for reading, parsing and saving new chunks, checked between chunks. A chunk can take longer. Reading and validating existing checkpoints and combining costs are outside that budget, so the refresh can take more than a second. Each completed chunk saves progress atomically so the next refresh can resume.
 
 Run `bash run_tests.sh accounting tokens` to exercise reconciliation and replay.
