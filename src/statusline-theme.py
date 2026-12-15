@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Claude Code 状态栏配色助手（由 statusline-command.sh 的 --refresh 后台模式调用）。
 
-用法：statusline-theme.py <THEME> <缓存路径> [pill_chroma] [pill_style] [格式版本]
+用法：statusline-theme.py <THEME> <缓存路径> [pill_chroma] [pill_style] [格式版本] [gauge]
   THEME = auto | tokyonight | dracula | catppuccin | onedark | nord
   pill_style = tint | cool | jewel | glass | mono | pastel | tokyo-glass（见 STYLES）
   格式版本由 bash 侧 PALETTE_V 传入，原样写进首行——版本号只在 bash 一处维护
+  gauge = on | off（缺省 on）：液位胶囊的色板键要不要输出，见下面 F_ / E_ / B_
 
-写入缓存：首行 THEME=<请求值>/<pill_chroma>/<pill_style>/v<格式版本>，次行 NAME=<实际主题>，
+写入缓存：首行 THEME=<请求值>/<pill_chroma>/<pill_style>/<gauge>/v<格式版本>，次行 NAME=<实际主题>，
 其余每行 KEY=R;G;B（W_ACC 例外，是字重 SGR）。bash 同步路径只读缓存、不做颜色计算：
   P_GIT / P_MODEL / P_CTX / P_Q5 / P_Q7 / P_USD / P_TAIL
                    各组胶囊底色，由胶囊风格 STYLES 生成（pill_style 可选）；模型、尾段胶囊各有
@@ -25,8 +26,17 @@
   T_CRIT           强危险：已用 ≥ crit_at 或很快用完（tokyo-glass 为明显红；其余风格 = T_BAD）
   T_MUTED / T_DIM  尾段标签弱化字 / 分隔符
   X_<KEY>          256 色终端的备用色号（16–255，见下）：仅当真彩色在 xterm 256 色量化后
-                   对某块胶囊不达标时才出现；bash 侧 CDEPTH=5 时优先用 5;<色号>，
+                   对某块胶囊不达标时才出现（液位的 F_ 与 E_ 量化后同号时也成对给 X_F_* / X_E_*）；
+                   bash 侧 CDEPTH=5 时优先用 5;<色号>，
                    CDEPTH=2（真彩）完全忽略。P_/T_/L_/W_ 行本身保持真彩色不变
+  F_CTX / F_Q5 / F_Q7   液位胶囊（gauge=on 才有）：ctx / 5h / 7d 三组底色「已填」的那一段
+  E_CTX / E_Q5 / E_Q7   「未填」的那一段：往文字更好读的方向偏（浅字更暗、深字更亮）、彩度降一点；
+                   也是该组最好读的底色，跨档提示的反显字用它。tokyo-glass 的胶囊本来就贴着背景，
+                   E 约等于 P、F 往远离背景的方向提
+  B_CTX / B_Q5 / B_Q7   呼吸的另一档：F 与 E 的中点
+                   F 明度尽量与该组 P_ 相同、彩度更高（同明度 = 同相对亮度，文字色基本不必变）；
+                   E 与终端背景 ΔE ≥ GAUGE_BG_DE，F 与 E 的 ΔE ≥ GAUGE_FE_DE；全部 T_ / L_ 对
+                   P_ / F_ / E_ / B_ 都要达标（放法搜索与 256 色复核把它们一并算进去）
   W_ACC            会话费用的字重 SGR：1 加粗 / 22 常规（tokyo-glass 降为二级、不加粗）
 
   1. 终端识别（THEME=auto）：在 iTerm 里（TERM_PROGRAM=iTerm.app 或 LC_TERMINAL=iTerm2，
@@ -70,13 +80,15 @@ PILL_STYLE = 'tint'  # 胶囊风格（argv[4] 可覆盖），见 STYLES
 
 # 固定色相（取自 Dracula 强调色，冷色 / 宝石 / 粉彩风格用；与终端主题无关）
 HUES = {'indigo': '#6272a4', 'teal': '#50e3c2', 'purple': '#bd93f9', 'blue': '#6c8cff',
-        'cyan': '#8be9fd', 'pink': '#ff79c6', 'green': '#50fa7b'}
+        'cyan': '#8be9fd', 'pink': '#ff79c6', 'green': '#50fa7b',
+        'orchid': '#f5c2e7'}      # 粉紫（Catppuccin 的粉）：色相与 5h 的紫差约 25–30°，tint 的 7d 用
 GROUPS = ('git', 'model', 'ctx', 'q5', 'q7', 'usd', 'tail')
 # 胶囊风格（先做了 A–F 六种，看完 iTerm 实渲染预览后全部保留为配置项）。
 # 每组 (色相, 明度, 彩度)：色相 = 'key' 取主题色板（THEMES 键）、HUES 名取固定色相、
 # None 取表面色自身的色相；明度 dark 风格为相对表面色明度的偏移（适配各主题），
 # light 风格为绝对值。label='pill' 时标签色取自己胶囊的色相，否则取主题组色。
-#   tint   A 同明度淡染：只换色相、彩度 = pill_chroma（第十版；暖色组偏棕，用户嫌土气）
+#   tint   A 同明度淡染：只换色相、彩度 = pill_chroma（第十版；暖色组偏棕，用户嫌土气，
+#          12-16 起 git 固定蓝、7d 固定粉紫，五套主题一致，不再取主题的橙 / 各自的 q7 色）
 #   cool   B 冷色系：蓝 / 靛 / 紫 / 青 / 蓝绿，Tokyo Night / lualine 气质
 #   jewel  C 宝石色：更深更纯、避开棕 / 橄榄色相，GitHub / Linear 标签气质
 #   glass  D 极简玻璃：纯中性灰两档明暗交替，颜色只在标签与告警上
@@ -85,8 +97,8 @@ GROUPS = ('git', 'model', 'ctx', 'q5', 'q7', 'usd', 'tail')
 #   tokyo-glass  B / C / D 融合：Tokyo Night 冷色 Token + 近背景
 #          的「玻璃」胶囊 + 三级信息层级，见 glass_tokens()
 STYLES = {
-    'tint':   dict(label='theme', groups={'git': ('git', 0, None), 'model': (None, 0, 0),
-                   'ctx': ('ctx', 0, None), 'q5': ('q5', 0, None), 'q7': ('q7', 0, None),
+    'tint':   dict(label='theme', groups={'git': ('blue', 0, None), 'model': (None, 0, 0),
+                   'ctx': ('ctx', 0, None), 'q5': ('q5', 0, None), 'q7': ('orchid', 0, None),
                    'usd': ('usd', 0, None), 'tail': (None, 0, 0)}),
     'cool':   dict(label='pill', groups={'git': ('indigo', -0.6, 18), 'model': (None, 0, 0),
                    'ctx': ('teal', -0.6, 18), 'q5': ('purple', -0.6, 18), 'q7': ('blue', -0.6, 18),
@@ -111,6 +123,19 @@ PRI_CONTRAST = 7.0   # 主值字与胶囊底的最低对比度：明显亮于次
 SEC_MIX = 55         # 次值灰中前景色的占比（%），其余为胶囊底；不足 MIN_CONTRAST 时自动提亮
 MIN_CONTRAST = 4.5   # WCAG AA
 DIM_CONTRAST = 2.0   # 分隔符只需可辨
+
+# 液位胶囊（gauge）：ctx / 5h / 7d 三组的底色从左填到已用百分比。每组三个色：
+# F_ 已填、E_ 未填、B_ 呼吸的另一档（F 与 E 的中点）
+GAUGE_GROUPS = ('ctx', 'q5', 'q7')
+GAUGE_FE_DE = 10     # 已填与未填的最小 ΔE（肉眼可辨）；取色时先追 GAUGE_FE_AIM，追不到才退到这条下限
+GAUGE_FE_AIM = 14
+GAUGE_BG_DE = 6      # 未填与实际终端背景的最小 ΔE（再靠近就和背景分不开）
+GAUGE_E_SHIFT = 4    # 未填比 P 往「文字更好读」方向偏的明度上限（L*）
+GAUGE_E_BACK = 6     # P 本身贴着背景时，未填往「更难读」方向让出的明度上限（L*），文字仍须达标
+GAUGE_E_CHROMA = 60  # 未填的彩度占 P 的百分比
+GAUGE_F_DC = 8       # 已填比 P 多出的彩度起点（L* 相同，逐步加到 40）
+GAUGE_F_BACKOFF = (0, 0.5, 1, 2)   # P 无余量时，已填往好读方向退的明度（L*）
+GAUGE_TG_UP = 3      # tokyo-glass：已填往远离背景方向多提的明度上限（L*）
 
 # 各主题：标准背景、标准终端 ANSI 1–6（红绿黄蓝品青，用于识别），以及角色强调色
 THEMES = {
@@ -234,17 +259,80 @@ def hue_diff(a, b):
     return min(d, 360 - d)
 
 
+GAUGE_FE_DE_256 = 8     # 256 色里 F 与 E 备用色号之间的最小 ΔE（色块本身只有 240 档，比真彩的 10 放宽一点）
+GAUGE_X_NEAR = 8        # 备用色号只在与真彩值最近的这几个里挑
+
+
+def _gauge_near(c):
+    """与真彩值 c Lab 最近的几个 xterm 色（XTERM 下标）。"""
+    want = lab(c)
+    return sorted(range(len(XTERM)), key=lambda j: (math.dist(XTERM[j][2], want), j))[:GAUGE_X_NEAR]
+
+
+def _gauge_x256_one(c, texts):
+    """c 量化后文字（真彩值）对它不达标时，换一个邻近的、文字达标的色号；没有就返回 None（不动）。"""
+    q = q256(c)
+    if all(contrast_lum(lum(t), lum(xterm_rgb(q))) >= floor for t, floor in texts):
+        return None
+    for j in _gauge_near(c):
+        if all(contrast_lum(lum(t), XTERM_LUM[j]) >= floor for t, floor in texts):
+            return XTERM[j][0]
+    return None
+
+
+def _gauge_x256(f, e, texts):
+    """F_ / E_ 量化后落到同一色号时给两个不同的备用色号：各取与真彩值 Lab 最近的几个，
+    要求文字（真彩值）对两者都达标、两者 ΔE ≥ GAUGE_FE_DE_256，总距离最小；没有这样的组合
+    就放宽到「只要不同色号」。返回 (F 色号, E 色号)。"""
+    def readable(j):
+        return all(contrast_lum(lum(t), XTERM_LUM[j]) >= floor for t, floor in texts)
+    cf, ce = _gauge_near(f), _gauge_near(e)
+    lf, le = lab(f), lab(e)
+    best = None
+    for strict in (True, False):
+        for i in cf:
+            for j in ce:
+                if i == j:
+                    continue
+                if strict and not (readable(i) and readable(j)
+                                   and math.dist(XTERM[i][2], XTERM[j][2]) >= GAUGE_FE_DE_256):
+                    continue
+                d = math.dist(XTERM[i][2], lf) + math.dist(XTERM[j][2], le)
+                if best is None or d < best[0]:
+                    best = (d, XTERM[i][0], XTERM[j][0])
+        if best:
+            break
+    return best[1], best[2]
+
+
 def x256_overrides(out):
     """256 色复核：给定真彩色板 out=[(KEY, RGB)]，返回需要额外输出的 X_ 行。
 
-    先把所有 P_ 量化成终端实际显示的色块；某个 T_/L_ 键量化后对任一 P_ 低于阈值
-    （T_DIM 用 DIM_CONTRAST，其余 MIN_CONTRAST）时，在 16–255 里找一个对全部量化 P_
+    先把所有 P_（和液位的 F_ / E_ / B_）量化成终端实际显示的色块；F 与 E 量化后落到同一色号
+    时先各给一个备用色号（X_F_* / X_E_*，见 _gauge_x256）。某个 T_/L_ 键量化后对任一胶囊低于阈值
+    （T_DIM 用 DIM_CONTRAST，其余 MIN_CONTRAST）时，在 16–255 里找一个对全部量化胶囊
     都达标、且与该键真彩值 Lab 距离最近的色号（平局取较小色号）；语义色先按色相过滤
-    （见 SEM_CHROMA_MIN / SEM_HUE_MAX）。找不到达标色号就取「对全部 P_ 最差对比度最高」的。
+    （见 SEM_CHROMA_MIN / SEM_HUE_MAX）。找不到达标色号就取「对全部胶囊最差对比度最高」的。
     没有问题的键不输出，真彩色行完全不受影响。"""
-    pills = [xterm_rgb(q256(c)) for k, c in out if k.startswith('P_')]
+    kv = dict(out)
+    texts = [(c, DIM_CONTRAST if k == 'T_DIM' else MIN_CONTRAST) for k, c in out if k[:2] in ('T_', 'L_')]
+    extra, gx = [], {}
+    for g in GAUGE_GROUPS:
+        f, e = kv.get('F_' + g.upper()), kv.get('E_' + g.upper())
+        if f is None or e is None:
+            continue
+        fix = {k: _gauge_x256_one(kv[k + g.upper()], texts) for k in ('F_', 'E_', 'B_')}
+        # 量化后文字对它不达标的，先换邻近达标的色号；换完 F 与 E 仍同号（或本来就同号）再成对挑
+        qf = q256(f) if fix['F_'] is None else fix['F_']
+        qe = q256(e) if fix['E_'] is None else fix['E_']
+        if qf == qe:
+            fix['F_'], fix['E_'] = _gauge_x256(f, e, texts)
+        for k, x in fix.items():
+            if x is not None:
+                gx[k + g.upper()] = x
+    extra += [('X_' + k, v) for k, v in gx.items()]
+    pills = [xterm_rgb(gx.get(k, q256(c))) for k, c in out if k[:2] in ('P_', 'F_', 'E_', 'B_')]
     pill_lums = [lum(p) for p in pills]
-    extra = []
     for k, c in out:
         if k[:2] not in ('T_', 'L_') or not pills:
             continue
@@ -329,6 +417,78 @@ def chroma(c):
     return math.hypot(a, b)
 
 
+def gauge_colors(out, pills, hues, bgs, e_shift=GAUGE_E_SHIFT, f_up=0, away=1):
+    """液位胶囊的 F_ / E_ / B_ 色（返回 [(键, RGB)]）。out 是已生成的 T_/L_（文字色不再变）。
+
+    pills / hues：{组: 胶囊色 / 色相来源色}；bgs：必须与之拉开距离的终端背景。
+    E：L* 往文字更好读的方向偏 e_shift 以内（浅字 → 更暗、深字 → 更亮）、彩度降到 GAUGE_E_CHROMA%，
+       取与每个背景 ΔE ≥ GAUGE_BG_DE 且全部文字达标的最大偏移；P 本身贴着背景、往好读一侧找不到时，
+       再往难读一侧让（最多 GAUGE_E_BACK）；都不行就用 P 本身。
+    F：L* 与 P 相同（相对亮度相同，文字对比度不变）、彩度比 P 多 GAUGE_F_DC 起，加到与 E 的 ΔE 达
+       GAUGE_FE_AIM；f_up > 0（tokyo-glass）时先试往 away 方向多提几档。
+    B：F 与 E 的中点。"""
+    texts = [(c, DIM_CONTRAST if k == 'T_DIM' else MIN_CONTRAST) for k, c in out if k[:2] in ('T_', 'L_')]
+    fg = dict(out)['T_NEU']
+
+    def readable(c):
+        return all(contrast(t, c) >= floor for t, floor in texts)
+
+    res = {'F_': [], 'E_': [], 'B_': []}
+    for g in GAUGE_GROUPS:
+        p, hue = pills[g], hues[g]
+        Lp, ap, bp = lab(p)
+        cp = math.hypot(ap, bp)
+        sgn = -1 if lab(fg)[0] > Lp else 1       # 浅字 → E 往暗处偏，深字 → 往亮处偏
+        e = None
+        # 先往「更好读」的一侧找（偏移从大到小）；P 本身就贴着背景（glass 的低档胶囊）时，再往远离
+        # 文字的一侧让几档，只要文字仍达标
+        for dl in list(range(e_shift, -1, -1)) + list(range(-1, -GAUGE_E_BACK - 1, -1)):
+            c = lch(Lp + sgn * dl, cp * GAUGE_E_CHROMA / 100, hue)
+            if readable(c) and all(math.dist(lab(c), lab(b)) >= GAUGE_BG_DE for b in bgs):
+                e = c
+                break
+        if e is None:
+            e = list(p)
+        f, best = None, None
+        # F 的 L* 先取与 P 相同（相对亮度相同）；P 正是最难达标的那块时一点余量都没有，再往好读的一侧
+        # 退半档、一档……（B 是 F 与 E 的中点，也要达标）
+        for up in range(f_up, -1, -1):
+            for dd in GAUGE_F_BACKOFF:
+                for dc in range(GAUGE_F_DC, 41, 2):
+                    c = lch(Lp + away * up + sgn * dd, cp + dc, hue)
+                    if not (readable(c) and readable(mix(c, e, 50))):
+                        continue
+                    d = math.dist(lab(c), lab(e))
+                    if d >= GAUGE_FE_AIM:
+                        f = c
+                        break
+                    if best is None or d > best[0]:
+                        best = (d, c)
+                if f:
+                    break
+            if f:
+                break
+        if f is None:
+            f = best[1] if best else list(p)
+        res['F_'].append(('F_' + g.upper(), f))
+        res['E_'].append(('E_' + g.upper(), e))
+        res['B_'].append(('B_' + g.upper(), mix(f, e, 50)))
+    return res['F_'] + res['E_'] + res['B_']
+
+
+def _gauge_worst(out, bgs):
+    """液位胶囊的 ΔE 余量（<0 即不达标）：F 与 E、E 与每个终端背景；没有 F_ 键（gauge=off）时为 0。"""
+    kv = dict(out)
+    worst = None
+    for g in GAUGE_GROUPS:
+        f, e = kv.get('F_' + g.upper()), kv.get('E_' + g.upper())
+        if f is None or e is None:
+            continue
+        m = min([math.dist(lab(f), lab(e)) - GAUGE_FE_DE] + [math.dist(lab(e), lab(b)) - GAUGE_BG_DE for b in bgs])
+        worst = m if worst is None else min(worst, m)
+    return 0 if worst is None else worst
+
+
 def iterm_profile():
     """返回当前 iTerm profile 的 (背景色, ANSI 1–6, 前景色)；不可得时返回 None。"""
     path = os.path.expanduser('~/Library/Preferences/com.googlecode.iterm2.plist')
@@ -372,7 +532,7 @@ TG_C1, TG_C2, TG_C3 = 7.0, 5.5, 4.5
 TG_CM = 5.5          # 模型名：一级信息，但用色相而非亮度突出
 
 
-def style_palette(bg, neu, t, name, style, pc, pill, dark=None):
+def style_palette(bg, neu, t, name, style, pc, pill, dark=None, gauge=True):
     """按基础表面色 pill 生成非 tokyo-glass 风格的色板（P_/T_/L_ 键）。
 
     dark=None 沿用原判据：pastel 用墨色字对最暗胶囊，其余用终端前景色（浅字）对最亮胶囊。
@@ -424,17 +584,20 @@ def style_palette(bg, neu, t, name, style, pc, pill, dark=None):
     out.append(('T_MUTED', legible(rgb(t['muted']) if not light else mix(rgb(t['muted']), INK, 40),
                                    ref, MIN_CONTRAST)))
     out.append(('T_DIM', legible(rgb(t['dim']), ref, DIM_CONTRAST)))
+    if gauge:     # 文字色已定：液位的 F_ / E_ / B_ 照着它取，不反过来动文字
+        out += gauge_colors(out, pills, {g: hue_src(style['groups'][g][0]) for g in GAUGE_GROUPS},
+                            [bg, rgb(t['bg'])])
     return out
 
 
 def _style_worst(out):
-    """T_/L_ 相对全部胶囊的最差余量（<0 即不达标）；T_DIM 只需可辨。"""
-    pills = [c for k, c in out if k.startswith('P_')]
+    """T_/L_ 相对全部胶囊（P_ 与液位的 F_ / E_ / B_）的最差余量（<0 即不达标）；T_DIM 只需可辨。"""
+    pills = [c for k, c in out if k[:2] in ('P_', 'F_', 'E_', 'B_')]
     return min(contrast(c, p) - (DIM_CONTRAST if k == 'T_DIM' else MIN_CONTRAST)
                for k, c in out if k[:2] in ('T_', 'L_') for p in pills)
 
 
-def style_tokens(bg, neu, t, name, style, pc):
+def style_tokens(bg, neu, t, name, style, pc, gauge=True):
     """非 tokyo-glass 风格的完整色板（含 T_MODEL / T_TER / T_CRIT 与 W_ACC）。
 
     默认放法：基础表面色向常态字色提亮（每档 3%，最多到 42%），直到与两种背景的 ΔE 都
@@ -454,8 +617,9 @@ def style_tokens(bg, neu, t, name, style, pc):
     while not visible(pill) and lift < 40:
         lift += 3
         pill = mix(neu, base, lift)
-    out = style_palette(bg, neu, t, name, style, pc, pill)
-    if _style_worst(out) < 0 or (not style.get('light') and not visible(pill)):
+    gbgs = (bg, theme_bg)
+    out = style_palette(bg, neu, t, name, style, pc, pill, gauge=gauge)
+    if _style_worst(out) < 0 or _gauge_worst(out, gbgs) < 0 or (not style.get('light') and not visible(pill)):
         other = INK if lum(neu) > lum(base) else WHITE   # 与默认提亮相反的一侧
         cands = [mix(neu, base, lf) for lf in range(0, 100, 3) if lf != lift]
         cands += [mix(other, base, d) for d in range(3, 100, 3)]
@@ -465,8 +629,8 @@ def style_tokens(bg, neu, t, name, style, pc):
         for p in cands:
             if not visible(p):
                 continue          # 换放法也要保住表面色与背景的可辨距离
-            cand = style_palette(bg, neu, t, name, style, pc, p, dark='auto')
-            if _style_worst(cand) >= 0:
+            cand = style_palette(bg, neu, t, name, style, pc, p, dark='auto', gauge=gauge)
+            if _style_worst(cand) >= 0 and _gauge_worst(cand, gbgs) >= 0:
                 out = cand
                 break
     kv = dict(out)
@@ -475,7 +639,7 @@ def style_tokens(bg, neu, t, name, style, pc):
     return out + x256_overrides(out)
 
 
-def _glass(bgs, put, flip=1, extra=0):
+def _glass(bgs, put, flip=1, extra=0, gauge=True):
     """bgs = 可能的终端背景（profile 背景、主题标准背景；iTerm 透明度会把前者提亮成后者）。
     flip = -1 把胶囊放到背景的另一侧、extra 让胶囊再远离背景几档明度：只由 glass_tokens 在
     默认放法过不了对比度下限时才用，默认参数的输出与引入它们之前逐字节相同。"""
@@ -486,6 +650,11 @@ def _glass(bgs, put, flip=1, extra=0):
     lt = is_light(bgs[0])
     if lt:
         bgs = bgs[:1]
+    emitted, emit = [], put
+
+    def put(k, c):
+        emitted.append((k, c))
+        emit(k, c)
     ref_bg = (min if lt else max)(bgs, key=lum)    # 暗底以更亮的为基准，胶囊不至于融进实际背景
     Lb = lab(ref_bg)[0]
     sign = (-1 if lt else 1) * flip
@@ -535,22 +704,25 @@ def _glass(bgs, put, flip=1, extra=0):
     put('T_CRIT', crit)
     put('T_MUTED', legible(rgb(TG['slate']), ref, TG_C3))
     put('T_DIM', legible(rgb(TG['slate']), ref, DIM_CONTRAST))
+    if gauge:     # 胶囊本来就贴着背景：E 不再往背景偏（≈ P），F 往远离背景的方向提
+        for k, c in gauge_colors(emitted, pills, {g: rgb(TG[TG_PILLS[g][2]]) for g in GAUGE_GROUPS}, bgs,
+                                 e_shift=0, f_up=GAUGE_TG_UP, away=sign):
+            put(k, c)
     return ['W_ACC=22']
 
 
-def glass_tokens(bgs, put):
+def glass_tokens(bgs, put, gauge=True):
     """生成 tokyo-glass 色板；先按默认放法，过不了文字对比度下限才换放法。
     胶囊明度 = 背景 L* ± 5–10：背景 L* 约 40–62 时这段会跨进 L* 50–52 的死区——白字与墨字
     都够不到 4.5，任何单一文字色都无解（旧实现只能退到端点，最差 3.56）。此时把胶囊换到
     背景的另一侧（远离 50 的一边），仍不行再逐档拉远；每一档只试两侧，共 12 档，必然终止。
     已达标的背景第一个候选就通过，输出与此前逐字节相同。"""
     best = None
+    gbgs = bgs[:1] if is_light(bgs[0]) else bgs          # 与 _glass 里实际验收的背景一致
     for extra, flip in ((e, f) for e in range(12) for f in (1, -1)):
         out = []
-        tail = _glass(bgs, lambda k, c: out.append((k, c)), flip, extra)
-        pills = [c for k, c in out if k.startswith('P_')]
-        worst = min(contrast(c, p) - (DIM_CONTRAST if k == 'T_DIM' else MIN_CONTRAST)
-                    for k, c in out if k[:2] in ('T_', 'L_') for p in pills)
+        tail = _glass(bgs, lambda k, c: out.append((k, c)), flip, extra, gauge)
+        worst = min(_style_worst(out), _gauge_worst(out, gbgs))
         if best is None or worst > best[0]:
             best = (worst, out, tail)
         if worst >= 0:
@@ -570,6 +742,7 @@ def main():
         pc = PILL_CHROMA
     ps = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] in STYLES else PILL_STYLE
     ver = sys.argv[5] if len(sys.argv) > 5 else '0'
+    gauge = not (len(sys.argv) > 6 and sys.argv[6] == 'off')
     try:
         term = iterm_profile() if want == 'auto' else None
     except Exception:                             # plist 缺键 / 损坏 → 回落 tokyonight（文档 1）
@@ -585,16 +758,16 @@ def main():
     bg = term[0] if term else rgb(t['bg'])
 
     style = STYLES[ps]
-    lines = [f'THEME={want}/{pc}/{ps}/v{ver}', f'NAME={name}']
+    lines = [f'THEME={want}/{pc}/{ps}/{"on" if gauge else "off"}/v{ver}', f'NAME={name}']
 
     def put(k, c):
         vals = c if isinstance(c, (list, tuple)) else [c]
         lines.append(f'{k}=' + ';'.join(map(str, vals)))
     if style.get('tokens'):
-        lines += glass_tokens([bg, rgb(t['bg'])], put)
+        lines += glass_tokens([bg, rgb(t['bg'])], put, gauge)
         return write(out, lines)
     neu = term[2] if term else rgb(t['model'])        # 常态字 = 终端前景色
-    for k, c in style_tokens(bg, neu, t, name, style, pc):
+    for k, c in style_tokens(bg, neu, t, name, style, pc, gauge):
         put(k, c)
     write(out, lines)
 

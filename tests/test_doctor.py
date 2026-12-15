@@ -21,7 +21,8 @@ from _util import REPO, THEME, TOKENS, need_system_bash, sandbox_git_env, tok_li
 
 DOCTOR = os.path.join(REPO, 'tools', 'doctor.sh')
 PAL_KEYS = ('P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT '
-            'L_CTX L_QUOTA L_Q7 L_USD T_WARN T_BAD T_MUTED T_DIM').split()
+            'L_CTX L_QUOTA L_Q7 L_USD T_WARN T_BAD T_MUTED T_DIM '
+            'F_CTX F_Q5 F_Q7 E_CTX E_Q5 E_Q7 B_CTX B_Q5 B_Q7').split()
 DOCTOR_LIB = os.path.join(REPO, 'tools', 'doctor')
 INSTALL = os.path.join(REPO, 'install.sh')
 SRC = os.path.join(REPO, 'src')
@@ -262,7 +263,7 @@ class DoctorSandbox:
     def healthy(self, relay=False, tok_age=0):
         """健康态：装好副本、settings 两个键、私有缓存目录、新鲜色板与 token 缓存。"""
         self.install()
-        line = f'THEME=auto/12/tint/v{PALETTE_V}'
+        line = f'THEME=auto/12/tint/on/v{PALETTE_V}'
         self.make_cache(theme_line=line, tok_age=tok_age)
         env = {}
         if relay:
@@ -1200,7 +1201,7 @@ class Doctor(unittest.TestCase):
 
     def test_theme_header_mismatch_warns(self):
         self.sb.install()
-        self.sb.make_cache(theme_line=f'THEME=auto/12/tint/v{PALETTE_V}old')
+        self.sb.make_cache(theme_line=f'THEME=auto/12/tint/on/v{PALETTE_V}old')
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/色板'), 'WARN')
 
@@ -1215,7 +1216,7 @@ class Doctor(unittest.TestCase):
     def test_old_theme_cache_is_still_usable(self):
         """渲染侧读色板不看 mtime：年龄只影响后台何时重算，不算故障（没有活跃会话时必然偏旧）。"""
         self.sb.install()
-        self.sb.make_cache(theme_line=f'THEME=auto/12/tint/v{PALETTE_V}', theme_age=THEME_TTL + 60)
+        self.sb.make_cache(theme_line=f'THEME=auto/12/tint/on/v{PALETTE_V}', theme_age=THEME_TTL + 60)
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/色板'), 'PASS')
         self.assertIn('按需', self.sb.detail(r, '缓存/色板'))
@@ -1438,7 +1439,7 @@ class Doctor(unittest.TestCase):
         """装着旧副本时色板缓存是它按自己的格式版本写的：只比主题 / 彩度 / 风格，不比版本。"""
         self.sb.install()
         self.sb.set_installed('#!/usr/bin/env bash\necho hello\n')
-        self.sb.make_cache(theme_line=f'THEME=auto/12/tint/v{int(PALETTE_V) - 1}')
+        self.sb.make_cache(theme_line=f'THEME=auto/12/tint/on/v{int(PALETTE_V) - 1}')
         self.assertEqual(self.sb.status(self.sb.run(), '缓存/色板'), 'PASS')
 
     def test_leftover_old_format_caches_do_not_hide_a_stale_one(self):
@@ -1502,7 +1503,7 @@ class Doctor(unittest.TestCase):
         os.chmod(self.sb.cache, 0o700)
         p = os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache')
         with open(p, 'w') as f:
-            f.write(f'THEME=dracula/12/tint/v{PALETTE_V}\nNAME=dracula\nP_CTX=garbage\n')
+            f.write(f'THEME=dracula/12/tint/on/v{PALETTE_V}\nNAME=dracula\nP_CTX=garbage\n')
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/色板'), 'WARN')
         self.assertIn('无色', self.sb.detail(r, '缓存/色板'))
@@ -1513,7 +1514,7 @@ class Doctor(unittest.TestCase):
         self.sb.install()
         with open(os.path.join(self.sb.cfg, 'claude-statusline.conf'), 'w') as f:
             f.write('theme = dracula\n')
-        self.sb.make_cache(theme_line=f'THEME=dracula/12/tint/v{PALETTE_V}')
+        self.sb.make_cache(theme_line=f'THEME=dracula/12/tint/on/v{PALETTE_V}')
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/色板'), 'PASS', '前提：写全的色板可用')
         p = os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache')
@@ -1558,7 +1559,7 @@ class Doctor(unittest.TestCase):
         with open(os.path.join(self.sb.cfg, 'claude-statusline.conf'), 'w') as f:
             f.write('theme = dracula\n')
         # 主题相同、格式版本旧：渲染侧照常上色
-        self.sb.make_cache(theme_line=f'THEME=dracula/12/tint/v{PALETTE_V}old')
+        self.sb.make_cache(theme_line=f'THEME=dracula/12/tint/on/v{PALETTE_V}old')
         with open(os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache.fail'), 'w') as f:
             f.write(f'{int(time.time())}\n')
         r = self.sb.run()
@@ -3064,7 +3065,7 @@ class Doctor(unittest.TestCase):
         """双列 .fail（epoch\\tTHEME_WANT）被 doctor 正常解码，年龄为整数秒。"""
         self.sb.healthy()
         with open(os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache.fail'), 'w') as f:
-            f.write(f'{int(time.time()) - 42}\tTHEME=auto/12/tint/v{PALETTE_V}\n')
+            f.write(f'{int(time.time()) - 42}\tTHEME=auto/12/tint/on/v{PALETTE_V}\n')
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/退避'), 'WARN')
         self.assertRegex(self.sb.detail(r, '缓存/退避'), r'（4[2-9]s 前）')

@@ -22,7 +22,7 @@
 #     预览 / 测试用 CLAUDE_SL_TMP 指定隔离目录。旧版写在 /tmp 的本会话文件在首次刷新时迁入；
 #     默认根内 30 天没动过的会话 / 路径缓存由后台每天清一次，显式根由调用方负责）
 #     $SLT/claude-sl-theme-<终端键>.cache  （statusline-theme.py 产出的完整色板，首行
-#                                           THEME=<主题>/<彩度>/<风格>/v<PALETTE_V>；THEME_TTL 节流）
+#                                           THEME=<主题>/<彩度>/<风格>/<gauge>/v<PALETTE_V>；THEME_TTL 节流）
 #     $SLT/claude-sl-git-<路径键>.cache    （repo_root \t branch \t 状态旗标 \t 写入时刻；GIT_TTL 节流，
 #                                           .git/HEAD 或 index 不比缓存旧则立即重算；路径键见 pathkey）
 #     $SLT/claude-sl-tok-<会话键>.cache    （statusline-tokens.py 的输出：首行 TOK=<TOK_V>，其后每行「键=值」；
@@ -31,6 +31,8 @@
 #                                           旁的 .cache.ts 是写入时刻，超过 TOK_STALE 秒
 #                                           同步路径丢弃派生项，只保留 stdin 的额度百分比）
 #     $SLT/claude-sl-status.cache          （拉取时刻 epoch \t indicator，全会话共享）
+#     $SLT/claude-sl-seen-<会话键>.cache   （同步路径写：ctx / 5h / 7d 三项的档位与跨档时刻，一行；
+#                                           只在档位变化那一帧写，见「跨档提示」；MOTION=off 不读不写）
 #   并发刷新幂等（同输入同输出 + mv 原子替换）；被 abort 杀掉的刷新进程由下一周期重试补上。
 #   token 缓存仍可读、输入（transcript 属性 / 费用 / 额度及阈值）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
 #
@@ -49,6 +51,10 @@
 # 胶囊风格：tint（默认）/ cool / jewel / glass / mono / pastel / tokyo-glass，见
 # statusline-theme.py 的 STYLES。色板由 statusline-theme.py 运行时计算并做对比度验收；
 # THEME=auto 时读 iTerm 当前 profile 的 ANSI 色识别终端主题。
+# 液位（GAUGE=on，默认）：ctx / 5h / 7d 三个胶囊的底色从左填到已用百分比（F_ 已填 / E_ 未填），
+# 总宽不变，其余胶囊照旧；去掉 SGR 后的文字与 GAUGE=off 逐字相同。动效（MOTION=on，默认）：
+# 百分比为强红（CRIT）时已填色按 (now/2)%2 在 F_ 与 B_ 间切换（呼吸，无状态）；百分比跨档（升降都算）
+# 后 FLASH_SECS 秒内把该项的数字反显。两者的收尾都靠状态栏再刷新一次（refreshInterval），没设时停在最后一帧。
 # 非 truecolor 终端自动降为 256 色（xterm 色块六档 + 24 级灰阶取最近）；无 Nerd Font 时设
 # GLYPHS=ascii（端帽改为带胶囊底色的空格，宽度不变）。
 #
@@ -134,11 +140,13 @@
 #  16. 输出用 printf '%s'、转义序列用真实 ESC 字节拼接，外部文本（路径 / 分支 / 模型名）
 #      先剔除控制字符——printf '%b' 会把目录名里的 \c 当「停止输出」、\033[41m 当真转义
 #  17. 同步路径只允许 jq 一次外部进程，其余全用 bash 内建（cd -P / 参数展开 / read）；
-#      唯一例外：某目录还没有 git 缓存时同步跑 git_data quick（2–3 个进程，只取仓库根与分支，
+#      例外一：某目录还没有 git 缓存时同步跑 git_data quick（2–3 个进程，只取仓库根与分支，
 #      不跑 status——大仓库的 status 要几秒，期间每帧都会卡住）；状态旗标等后台刷新写出缓存
+#      例外二：跨档提示的状态文件只在档位变化（或会话首次记录）那一帧写——临时文件用内建 printf
+#      （noclobber 即 O_EXCL）建，再 mv 原子替换，这一帧多一个 mv 进程；档位没变的帧一个都不多
 #  18. 外部输入一律容错：stdin 任一字段类型不符只影响该项（jq 里先 objects 过滤）；
 #      配置数值按十进制规范化（10#，免得 08 被当成非法八进制）
-#  19. 缓存读取拒绝符号链接（-L）；生命周期清理只在默认私有根清普通文件与超龄的空/仅含 owner 锁目录，
+#  19. 缓存读取拒绝符号链接（-L）；生命周期清理只在默认私有根清普通文件（含跨档提示的 seen 文件）与超龄的空/仅含 owner 锁目录，
 #      不递归任意子目录、不碰色板 / 状态页，显式 CLAUDE_SL_TMP 不清理。会话状态
 #      （claude-statusline-*.json）另加 transcript 守卫，见 docs/DECISIONS.md
 #  20. --facts（自述模式）分支及其之前的全部代码保持 bash 3.2 可跑、且没有副作用：仓库里的
@@ -201,6 +209,9 @@ CTX_BAD=90               # ctx 已用 ≥ 此值 → 红
 CRIT_AT=95               # 额度已用 ≥ 此值 → 强红；ctx 还要同时 ≥ CTX_BAD（T_CRIT；只有 tokyo-glass 与红色有别）
 PILL_STYLE=tint          # 胶囊风格：tint cool jewel glass mono pastel tokyo-glass（见 statusline-theme.py STYLES）
 PILL_CHROMA=12           # tint 风格的淡染彩度（0 = 所有胶囊同一底色）
+GAUGE=on                 # on | off：ctx / 5h / 7d 三个胶囊的底色按已用百分比从左填起（液位）
+MOTION=on                # on | off：动效——告警液面呼吸、百分比跨档时反显几秒（依赖 refreshInterval，见 DECISIONS）
+FLASH_SECS=6             # 跨档提示（百分比反显）持续的秒数
 STATUS_PAGE=off           # on | off：是否定时请求 status.claude.com（off 时零网络请求、不显示服务状态）
 STATUS_TTL=60            # claude 状态页拉取间隔（秒）
 STATUS_STALE=600         # 状态缓存超过此秒数未更新 → 整项隐藏（宁缺勿假）
@@ -212,8 +223,9 @@ LOCK_STALE=30            # 后台刷新锁超过此秒数视为残锁
 CACHE_MAX_AGE=30         # 默认根内 token / skip / git 缓存、残留临时文件与空/仅含 owner 刷新锁目录的保留天数
                          # （会话状态另外要求记录里的 transcript 已不存在；后台每天清一次）
 PRUNE_GAP=86400          # 两次清理的最小间隔（秒）
-PALETTE_V=5              # 色板缓存格式版本：theme.py 新增 / 改名键时 +1，首行不符即重算
+PALETTE_V=6              # 色板缓存格式版本：theme.py 新增 / 改名键时 +1，首行不符即重算
                          # v5：新增 X_*（256 色复核后的备用色号）
+                         # v6：新增 F_* / E_* / B_*（液位胶囊），首行加 gauge 段
 JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
@@ -324,6 +336,8 @@ if [ -f "$SL_CONF" ] && [ -r "$SL_CONF" ]; then
         else CONF_BAD="$CONF_BAD $k"; fi ;;
       theme)  case "$v" in auto|tokyonight|dracula|catppuccin|onedark|nord) THEME=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
       glyphs) case "$v" in nerd|ascii) GLYPHS=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
+      gauge)  case "$v" in on|off) GAUGE=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
+      motion) case "$v" in on|off) MOTION=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
       status_page) case "$v" in on|off) STATUS_PAGE=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
       pill_style) case "$v" in tint|cool|jewel|glass|mono|pastel|tokyo-glass) PILL_STYLE=$v ;; *) CONF_BAD="$CONF_BAD $k" ;; esac ;;
       safe_margin|truncate_length|warn_at|bad_at|ctx_warn|ctx_bad|crit_at|pill_chroma)
@@ -463,7 +477,7 @@ fi
 clean_display PKEY; pathkey "$PKEY"; PKEY=$PK
 THEME_CACHE="${SLT}/claude-sl-theme-${PKEY}.cache"
 # 色板缓存首行应有的样子；带格式版本 v$PALETTE_V，旧版脚本生成的缓存首行不符即重算
-THEME_WANT="THEME=${THEME}/${PILL_CHROMA}/${PILL_STYLE}/v${PALETTE_V}"
+THEME_WANT="THEME=${THEME}/${PILL_CHROMA}/${PILL_STYLE}/${GAUGE}/v${PALETTE_V}"
 
 if [ "$GLYPHS" = ascii ]; then
   GLYPH_BRANCH=""; PL_LCAP=" "; PL_RCAP=" "
@@ -522,6 +536,8 @@ relay_env() {
 }
 # 渲染要用到的全部颜色键：load_palette 判缺键、同步路径改写成 SGR 片段共用这一份。必须写在一行里。
 PAL_KEYS="P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT L_CTX L_QUOTA L_Q7 L_USD T_WARN T_BAD T_MUTED T_DIM"
+# 液位胶囊（gauge=on）另要这九个：已填 F / 未填 E / 呼吸的另一档 B
+[ "$GAUGE" = on ] && PAL_KEYS="$PAL_KEYS F_CTX F_Q5 F_Q7 E_CTX E_Q5 E_Q7 B_CTX B_Q5 B_Q7"
 # 读色板缓存 → P_* / T_* / L_* / W_* / X_*；NC=0 表示本轮可以上色，PAL_OK 是不看终端色深时的结论，
 # CDEPTH 是色深（2 真彩 / 5 256 色 / 0 无色）。同步路径与 --facts 共用这一份判定。
 load_palette() {
@@ -543,7 +559,7 @@ load_palette() {
               { n=$((10#${n:-0})); [ "$n" -ge 16 ] && [ "$n" -le 255 ] &&
                 printf -v "$k" '%s' "$n"; } ;;
           esac ;;
-        P_*|T_*|L_*)                                # 严格三段 R;G;B，防止 256 色算术报错
+        P_*|T_*|L_*|F_*|E_*|B_*)                    # 严格三段 R;G;B，防止 256 色算术报错
           case "$v" in ''|*[!0-9\;]*|*\;\;*|\;*|*\;|*\;*\;*\;*) ;;
             *\;*\;*) printf -v "$k" '%s' "$v" ;; esac ;;
       esac
@@ -555,6 +571,11 @@ load_palette() {
       : "${P_GIT:=$P_NEU}" "${P_MODEL:=$P_NEU}" "${P_CTX:=$P_NEU}" "${P_Q5:=$P_NEU}" "${P_Q7:=$P_NEU}"
       : "${P_USD:=$P_NEU}" "${P_TAIL:=$P_NEU}" "${T_MODEL:=$T_NEU}" "${T_TER:=$T_SEC}" "${T_CRIT:=$T_BAD}"
       : "${L_Q7:=$L_QUOTA}"
+      # 升级前的旧色板（首行不符、等后台重算）没有液位的三色：先按胶囊底色显示，免得闪一次无色
+      if [ "$GAUGE" = on ] && [ "$cache_theme" != "${THEME_WANT#THEME=}" ]; then
+        : "${F_CTX:=$P_CTX}" "${E_CTX:=$P_CTX}" "${B_CTX:=$P_CTX}" "${F_Q5:=$P_Q5}" "${E_Q5:=$P_Q5}" "${B_Q5:=$P_Q5}"
+        : "${F_Q7:=$P_Q7}" "${E_Q7:=$P_Q7}" "${B_Q7:=$P_Q7}"
+      fi
       # 回退之后渲染要用的键还有空的（写了一半 / 手工改过的色板，缺 T_SEC、T_DIM 这类没有旧键可退的）
       # → 整份不用、等后台重算：照用的话缺的那一个同样拼出非法 SGR（12-10）
       NC=0; for k in $PAL_KEYS; do [ -n "${!k}" ] || NC=1; done
@@ -619,6 +640,8 @@ except Exception:
   facts_line theme "$THEME"
   facts_line pill_style "$PILL_STYLE"
   facts_line pill_chroma "$PILL_CHROMA"
+  facts_line gauge "$GAUGE"
+  facts_line motion "$MOTION"
   facts_line status_page "$STATUS_PAGE"
   facts_line slt "$SLT"
   facts_line slt_explicit "$slt_explicit"
@@ -782,7 +805,7 @@ if [ "${1:-}" = "--refresh" ]; then
   [ -n "$fw" ] && [ "$fw" != "$THEME_WANT" ] && ft=0
   # 先检查退避。助手退出后再确认实际写出的色板可以用于当前配置。
   if [ $((now - ft)) -ge "$THEME_TTL" ] && { [ "$tage" -ge "$THEME_TTL" ] || ! palette_current; }; then
-    if python3 -I "${HERE}/statusline-theme.py" "$THEME" "$THEME_CACHE" "$PILL_CHROMA" "$PILL_STYLE" "$PALETTE_V" >/dev/null 2>&1 &&
+    if python3 -I "${HERE}/statusline-theme.py" "$THEME" "$THEME_CACHE" "$PILL_CHROMA" "$PILL_STYLE" "$PALETTE_V" "$GAUGE" >/dev/null 2>&1 &&
        palette_current; then
       rm -f "$failf" 2>/dev/null
     else put "$failf" theme-fail "$now"$'\t'"$THEME_WANT"   # 失败退避：同配置 THEME_TTL 内不再每轮重跑
@@ -885,7 +908,7 @@ if [ "${1:-}" = "--refresh" ]; then
       put "$pstamp" prune "$now"
       find "$SLT" -mindepth 1 -maxdepth 1 -type f \
         \( -name 'claude-sl-tok-*.cache' -o -name 'claude-sl-tok-*.cache.ts' \
-           -o -name 'claude-sl-skip-*' -o -name 'claude-sl-git-*.cache' \
+           -o -name 'claude-sl-skip-*' -o -name 'claude-sl-git-*.cache' -o -name 'claude-sl-seen-*.cache' \
            -o -name '.claude-sl-*' \) \
         -mmin +$((CACHE_MAX_AGE * 24 * 60)) -exec rm -f {} + 2>/dev/null
       # 已结束会话被杀时留下的空刷新锁没人再抢：同一阈值后删掉（只删空目录）。find 判完年龄到删除
@@ -1074,6 +1097,8 @@ sgr() {   # sgr <变量名>：把 "R;G;B" 改写成当前色深的 SGR 片段
 if [ "$NC" = 0 ]; then
   for v in $PAL_KEYS; do sgr "$v"; done
 fi
+# 液位只在有色板时画（无色时端帽已换成空格，没有底色可填）
+GAUGE_ON=0; [ "$GAUGE" = on ] && [ "$NC" = 0 ] && GAUGE_ON=1
 
 # ── 目录归一化 ─────────────────────────────────────────────────────────
 # shellcheck disable=SC2164  # 两个 cd 都失败也要继续渲染（约束 2：静默降级）
@@ -1271,7 +1296,7 @@ money() {
 # MUTED 弱化；底色按组（pcolor）。
 # LB[id] = 标签（写法以它开头时，这段用组标签色 L_*，其余按角色上色）。
 # 取舍顺序见「默认降级序列」（可被配置文件替换）；风险态由调用方置 NODROP。
-declare -A GRP ROLE NODROP NV LV V VW LB
+declare -A GRP ROLE NODROP NV LV V VW LB FLASH
 # 附属项 → 主项：附属项的文字自己不带标签（↺12m、out 3h、$24/h、今日金额），主项不在时看不出它属于谁。
 # 回填时主项仍被丢就不恢复它（见 fit）。后六项的主项（5h / ctx / cache / git）默认序列永不丢弃，
 # 配置里写了 step = drop q5 这类才会被丢。claudem / cachet 与 claude / cache 互斥且自带标签，不列。
@@ -1384,7 +1409,7 @@ fit() {
   [ "${#cols}" -le 9 ] || return    # 防止超大环境值回绕到窄屏宽度
   cols=$((10#${cols:-0})); [ "$cols" -gt 10 ] || return
   budget=$(( cols - SAFE_MARGIN ))
-  calc_width; [ "$W" -le "$budget" ] && return
+  calc_width; WCALC=1; [ "$W" -le "$budget" ] && return
   for st in "${STEPS[@]}"; do
     act=${st%% *}; id=${st#* }
     case "$act" in
@@ -1444,27 +1469,134 @@ pcolor() {
     usd|day) PCV=$P_USD ;; tail) PCV=$P_TAIL ;; *) PCV=$P_NEU ;;
   esac
 }
-# 一项的着色文本 → 全局 PT：标签段用组色、其余用角色色（调用前须已 icolor）
+# 一项的着色文本 → 全局 PT：标签段用组色、其余用角色色（调用前须已 icolor）。
+# 跨档提示（FLASH，见「动效」）：百分比数字与 % 反显，标签与空格不动；反显后底色回到胶囊底色。
 paint() {
-  local l=${LB[$1]:-}
+  local l=${LB[$1]:-} rest
   if [ -n "$l" ] && [ "${2#"$l"}" != "$2" ]; then
-    lcolor "$1"; PT="${E}[22;38;${LCV}m${l}${IC}${2#"$l"}"
+    lcolor "$1"
+    if [ -n "${FLASH[$1]:-}" ]; then
+      rest=${2#"$l"}; FSP=${rest%%[!\ ]*}; flash_colors "$1"
+      PT="${E}[22;38;${LCV}m${l}${IC}${FSP}${E}[1;38;${FT};48;${FB}m${rest#"$FSP"}${E}[48;${PCV}m"
+    else
+      PT="${E}[22;38;${LCV}m${l}${IC}${2#"$l"}"
+    fi
   else
     PT="${IC}$2"
   fi
 }
+# 跨档提示的反显配色 → FB / FT：底 = 该项语义色（角色色），字 = 该组最好读的胶囊底色
+# （液位开着用未填色 E_，否则用胶囊底色 P_）；T_ 对 P_ / E_ 的对比度都 ≥ 4.5，反显同样达标
+flash_colors() {
+  local k
+  case "${ROLE[$1]}" in CRIT) FB=$T_CRIT ;; BAD) FB=$T_BAD ;; WARN) FB=$T_WARN ;; *) FB=$T_NEU ;; esac
+  if [ "$GA" = 1 ]; then k=E_$GK; FT=${!k}; else FT=$PCV; fi
+}
+
+# ── 液位胶囊（GAUGE=on）──────────────────────────────────────────────────
+# ctx / 5h / 7d 三组的底色从左填到已用百分比，总宽（含两端帽）不变：填充列数 = 总宽 × 已用% 四舍五入，
+# 0 < p < 100 时夹在 1..总宽-1（有一点用量就看得见，没满就不填右帽），0 为 0，≥ 100 为全宽。
+# 分界可以落在文字中间，所以文字按「段」输出（gput）：整段在分界一侧就一次输出，只有被分界切开的
+# 那一段才逐字符找切点——宽字符（用尽占 2 列）不拆、也不切开 UTF-8 序列（LC_ALL=C 下按字节处理）。
+# 状态全在全局变量里（约束 8）：GA 本组是否画液位、GW 总宽、GN 已填列数、GX 当前列、GBG 当前底色。
+# gw <串> → GWID：按 UTF-8 序列逐字符量显示宽度，与 locale 无关（dw 在非 UTF-8 locale 下只给字节数）
+gw() {
+  local LC_ALL=C s=$1 t n w
+  t=${s//[$'\x80'-$'\xbf']/}; n=${#t}                     # 去掉续字节 = 字符数
+  s=${s//↑/}; s=${s//↓/}; s=${s//↺/}; s=${s//↻/}; s=${s//…/}; s=${s//⇡/}; s=${s//⇣/}; s=${s//·/}
+  s=${s//$'\xee\x82\xa0'/}                                # 与 dw 同一份窄符号名单
+  t=${s//[$'\xe0'-$'\xef'][$'\x80'-$'\xbf'][$'\x80'-$'\xbf']/}; w=$(( (${#s} - ${#t}) / 3 ))
+  t=${s//[$'\xf0'-$'\xf7'][$'\x80'-$'\xbf'][$'\x80'-$'\xbf'][$'\x80'-$'\xbf']/}; w=$(( w + (${#s} - ${#t}) / 4 ))
+  GWID=$(( n + w ))
+}
+# gauge_begin <组>：算本组是否画液位；画则定总宽 GW、填充列数 GN、已填 / 未填底色 GFC / GEC
+gauge_begin() {
+  local id w=2 n=0 p="" k main
+  GA=0
+  [ "$GAUGE_ON" = 1 ] || return 0
+  case "$1" in ctx) p=$ctx; GK=CTX; main=ctx ;; 5h) p=$q5; GK=Q5; main=q5 ;; 7d) p=$q7; GK=Q7; main=q7 ;; *) return 0 ;; esac
+  [ -n "$p" ] || return 0
+  if [ "$UTF8" = 1 ]; then
+    w=$(( 2 + GS[$1] + (GC[$1] - 1) * ${#JOIN} ))       # fit / calc_width 已按当前写法记好的各组宽度
+  else                                                  # 非 UTF-8 locale：dw 只给字节数，逐项重新量
+    for id in "${ITEMS[@]}"; do
+      [ "${GRP[$id]}" = "$1" ] && [ "${LV[$id]}" -ge 0 ] || continue
+      gw "${V[$id#${LV[$id]}]}"; w=$(( w + n + GWID )); n=${#JOIN}
+    done
+  fi
+  GW=$w
+  if [ "$p" -le 0 ]; then GN=0
+  elif [ "$p" -ge 100 ]; then GN=$w
+  else GN=$(( (w * p * 2 + 100) / 200 )); [ "$GN" -lt 1 ] && GN=1; [ "$GN" -gt $((w - 1)) ] && GN=$((w - 1)); fi
+  k=F_$GK; GFC=${!k}; k=E_$GK; GEC=${!k}
+  # 呼吸：主项为强红（CRIT）时已填色在 F 与 B 间每 2 秒切换一次（无状态，只看 now）
+  if [ "$MOTION" = on ] && [ "${ROLE[$main]:-}" = CRIT ] && [ $(( now / 2 % 2 )) = 1 ]; then k=B_$GK; GFC=${!k}; fi
+  GA=1; GX=0; GBG=""
+}
+gbg() {   # gbg F|E：底色换到已填 / 未填（已经是就不重复输出）
+  [ "$GBG" = "$1" ] && return
+  GBG=$1
+  if [ "$1" = F ]; then out="${out}${E}[48;${GFC}m"; else out="${out}${E}[48;${GEC}m"; fi
+}
+# gsplit：文字 t（宽 w，前景 s）被分界切开：逐字符取够 GN − GX 列放已填侧，其余放未填侧
+gsplit() {
+  if [ "$UTF8" = 1 ] && [ "${#t}" = "$w" ]; then           # UTF-8 locale 且每个字符一列（箭头等窄符号也算）：按字符切
+    out="${out}${s}"; gbg F; out="${out}${t:0:GN - GX}"; gbg E; out="${out}${t:GN - GX}"
+    return 0
+  fi
+  local LC_ALL=C c left="" cx=$GX
+  if [[ $t != *[!\ -~]* ]]; then left=${t:0:GN - GX}; t=${t:GN - GX}    # 纯 ASCII：一列一字节
+  else
+    while [ "$cx" -lt "$GN" ] && [ -n "$t" ]; do
+      utf8_first c "$t"; t=${t#"$c"}; gw "$c"; left="${left}${c}"; cx=$(( cx + GWID ))
+    done
+  fi
+  gbg F; out="${out}${s}${left}"; gbg E; out="${out}${t}"
+}
+# gput <前景 SGR> <文本> <列宽>：按当前列号与分界输出一段文字（整段在分界一侧的常见情形内联，少一次函数调用）
+gput() {
+  local s=$1 t=$2 w=$3
+  [ -n "$t" ] || return 0
+  if [ $(( GX + w )) -le "$GN" ]; then
+    [ "$GBG" = F ] || { GBG=F; out="${out}${E}[48;${GFC}m"; }
+    out="${out}${s}${t}"
+  elif [ "$GX" -ge "$GN" ]; then
+    [ "$GBG" = E ] || { GBG=E; out="${out}${E}[48;${GEC}m"; }
+    out="${out}${s}${t}"
+  else gsplit; fi
+  GX=$(( GX + w ))
+}
+# 一项的着色文本（液位版 paint）：标签段用组色、其余用角色色；跨档提示的反显块自带底色，输出后底色待重设
+gpaint() {
+  local id=$1 t=$2 l=${LB[$1]:-} w rest
+  icolor "$id"
+  if [ "$UTF8" = 1 ]; then w=${VW[$id#${LV[$id]}]}; else gw "$t"; w=$GWID; fi
+  if [ -n "$l" ] && [ "${t#"$l"}" != "$t" ]; then
+    lcolor "$id"; gput "${E}[22;38;${LCV}m" "$l" "${#l}"
+    t=${t#"$l"}; w=$(( w - ${#l} ))
+    if [ -n "${FLASH[$id]:-}" ]; then
+      FSP=${t%%[!\ ]*}; rest=${t#"$FSP"}
+      gput "$IC" "$FSP" "${#FSP}"; flash_colors "$id"
+      out="${out}${E}[1;38;${FT};48;${FB}m${rest}"; GX=$(( GX + ${#rest} )); GBG=""
+      return 0
+    fi
+  fi
+  gput "$IC" "$t" "$w"
+}
 
 # 渲染：胶囊底色按组（pcolor），每一项按自己的角色上色（NEU 中性 / DIR、GIT 点缀 /
-# WARN、BAD 语义色，BAD 加粗；MUTED 弱化）。尾段也包进胶囊。
+# WARN、BAD 语义色，BAD 加粗；MUTED 弱化）。尾段也包进胶囊。ctx / 5h / 7d 三组在 GAUGE_ON 时走液位分支
 render() {
   local id pg="" t j
-  out=""
+  out=""; GA=0
+  [ "$GAUGE_ON" = 1 ] && [ "${WCALC:-0}" != 1 ] && calc_width     # 液位要各组宽度；fit 没算过（宽度未知）时补算
   for id in "${ITEMS[@]}"; do
     [ "${LV[$id]}" -lt 0 ] && continue
     t=${V[$id#${LV[$id]}]}
     if [ "${GRP[$id]}" = "$pg" ]; then                       # 同组续项
       j=$JOIN
       if [ "$NC" = 1 ]; then out="${out}${j}${t}"
+      elif [ "$GA" = 1 ]; then gput "${E}[22;38;${T_DIM}m" "$j" "${#j}"; gpaint "$id" "$t"
       else icolor "$id"; paint "$id" "$t"; out="${out}${E}[22;38;${T_DIM}m${j}${PT}"; fi
       continue
     fi
@@ -1474,7 +1606,15 @@ render() {
     if [ "$NC" = 1 ]; then
       out="${out}${PL_LCAP}${t}"
     else
-      pcolor "$pg"; icolor "$id"; paint "$id" "$t"; out="${out}${E}[${CAPSGR};${PCV}m${PL_LCAP}${E}[48;${PCV}m${PT}"
+      gauge_begin "$pg"
+      if [ "$GA" = 1 ]; then                                  # 左端帽是第 0 列：随分界定色
+        if [ "$GN" -ge 1 ]; then j=$GFC; else j=$GEC; fi
+        out="${out}${E}[${CAPSGR};${j}m${PL_LCAP}"; GX=1
+        [ "$CAPSGR" = 48 ] && { [ "$GN" -ge 1 ] && GBG=F || GBG=E; }   # ascii 端帽用底色填，之后同色不必重设
+        gpaint "$id" "$t"
+      else
+        pcolor "$pg"; icolor "$id"; paint "$id" "$t"; out="${out}${E}[${CAPSGR};${PCV}m${PL_LCAP}${E}[48;${PCV}m${PT}"
+      fi
     fi
   done
   close_group
@@ -1482,6 +1622,10 @@ render() {
 close_group() {
   [ -z "$pg" ] && return
   if [ "$NC" = 1 ]; then out="${out}${PL_RCAP}"; return; fi
+  if [ "$GA" = 1 ]; then                                      # 右端帽是最后一列：只有全满才是已填色
+    if [ "$GN" -ge "$GW" ]; then PCV=$GFC; else PCV=$GEC; fi
+    out="${out}${E}[0m${E}[${CAPSGR};${PCV}m${PL_RCAP}${E}[0m"; return
+  fi
   pcolor "$pg"; out="${out}${E}[0m${E}[${CAPSGR};${PCV}m${PL_RCAP}${E}[0m"
 }
 # 无色模式下端帽一律换成空格（私用区字形在无色时没有意义）
@@ -1696,6 +1840,63 @@ item hit    tail TER "${hit:+${hit_label} ${hit_approx}${hit}%}" "${hit_prefix}$
 item io     tail TER "${t_in:+↑${t_in}${t_out:+ ↓${t_out}}}" "${t_in:+↑${t_in}}"
 item api    tail TER "${apidur:+api ${apidur}}" "$apidur"; LB[api]=api
 item msgs   tail TER "${msgs:+m${msgs}}"
+
+# ── 跨档提示（MOTION=on，需要有色）──────────────────────────────────────────
+# 档位 = 已用百分比落在三道阈值的哪一档（0..3；ctx 用 CTX_WARN / CTX_BAD / CRIT_AT，额度用 WARN_AT /
+# BAD_AT / CRIT_AT）。只看当前百分比、不看预测等级，免得预测来回抖时一直闪。档位与上一帧记录的不同
+# （升、降都算）→ 接下来 FLASH_SECS 秒把该项的百分比数字反显（FLASH[项]=1，由 paint / gpaint 画）。
+# 状态文件 $SLT/claude-sl-seen-<会话键>.cache 一行 6 段、tab 分隔（约束 5）：
+#   ctx 档 \t ctx 跨档时刻 \t 5h 档 \t 5h 时刻 \t 7d 档 \t 7d 时刻
+# 档位 0–3、没有记录是 "-"；会话第一次记录某项时时刻记 0（只记录、不提示）。该项这一帧缺失（如额度还没
+# 下发）就保留它的旧记录。文件内容不可信：cache_ok（本人普通文件、非符号链接）、read -n 限长、逐段校验，
+# 形状不对整行按没有处理；未来时刻按 not_future 归零。只在档位变化（或首次）那一帧写：同目录临时文件
+# （内建 printf + noclobber 即 O_EXCL）+ mv 原子替换，失败静默——这一次 mv 是约束 17 的第二个例外。
+seen_tier() { TR=0; [ "$1" -ge "$2" ] && TR=1; [ "$1" -ge "$3" ] && TR=2; [ "$1" -ge "$4" ] && TR=3; }
+seen_update() {
+  local f="${SLT}/claude-sl-seen-${skey}.cache" i k tmp line changed=0 ok=1
+  local r0="" r1="" r2="" r3="" r4="" r5="" rx=""
+  local -a nm=(ctx q5 q7) val=("$ctx" "$q5" "$q7") ot=("" "" "") ots=(0 0 0) nt nts rec
+  local -a th=("$CTX_WARN $CTX_BAD $CRIT_AT" "$WARN_AT $BAD_AT $CRIT_AT" "$WARN_AT $BAD_AT $CRIT_AT")
+  if cache_ok "$f"; then
+    IFS=$'\t' read -r -n 100 r0 r1 r2 r3 r4 r5 rx < "$f" 2>/dev/null || [ -n "$r0" ]
+    rec=("$r0" "$r1" "$r2" "$r3" "$r4" "$r5")
+    [ -z "$rx" ] || ok=0
+    for i in 0 1 2; do
+      case "${rec[2 * i]}" in
+        -) [ "${rec[2 * i + 1]}" = - ] || ok=0 ;;
+        [0-3]) case "${rec[2 * i + 1]}" in ''|*[!0-9]*|???????????????????*) ok=0 ;; esac ;;
+        *) ok=0 ;;
+      esac
+    done
+    if [ "$ok" = 1 ]; then                     # 形状不对的整行不用（按没有记录处理）
+      for i in 0 1 2; do
+        [ "${rec[2 * i]}" = - ] && continue
+        ot[i]=${rec[2 * i]}; k=$((10#${rec[2 * i + 1]})); not_future "$k" "ots[$i]"
+      done
+    fi
+  fi
+  nt=("${ot[@]}"); nts=("${ots[@]}")
+  for i in 0 1 2; do
+    [ -n "${val[i]}" ] || continue            # 缺失：沿用旧记录
+    # shellcheck disable=SC2086  # 有意拆成三个阈值参数
+    seen_tier "${val[i]}" ${th[i]}
+    if [ -z "${ot[i]}" ]; then nt[i]=$TR; nts[i]=0; changed=1
+    elif [ "${ot[i]}" != "$TR" ]; then nt[i]=$TR; nts[i]=$now; changed=1; fi
+    [ "${nts[i]}" -gt 0 ] && [ $(( now - nts[i] )) -lt "$FLASH_SECS" ] && FLASH[${nm[i]}]=1
+  done
+  [ "$changed" = 1 ] && [ ! -d "$f" ] || return 0
+  for i in 0 1 2; do
+    if [ -n "${nt[i]}" ]; then line="${line:+$line$'\t'}${nt[i]}"$'\t'"${nts[i]}"; else line="${line:+$line$'\t'}-"$'\t'-; fi
+  done
+  tmp="${SLT}/.claude-sl-seen-${skey}.$$.${RANDOM}"
+  set -C
+  { printf '%s\n' "$line" > "$tmp"; } 2>/dev/null && { mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp" 2>/dev/null; }
+  set +C
+  return 0
+}
+if [ "$MOTION" = on ] && [ "$NC" = 0 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && { [ -n "$ctx" ] || [ -n "$q5" ] || [ -n "$q7" ]; }; then
+  seen_update
+fi
 
 fit
 render

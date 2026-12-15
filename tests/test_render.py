@@ -9,10 +9,11 @@ import shutil
 import subprocess
 import tempfile
 import time
+import unicodedata
 import unittest
 
-from _util import (DISPLAY, EXAMPLE_CONF, LOCALE, SCRIPT, STYLES, THEME, Sandbox, color_of, need_system_bash, run_facts,
-                   strip, width)
+from _util import (DISPLAY, EXAMPLE_CONF, LOCALE, RENDERER_FACTS, SCRIPT, STYLES, THEME, Sandbox, color_of,
+                   need_system_bash, run_facts, strip, width)
 
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'golden', 'render.json')
 WIDTHS = (220, 120, 80)
@@ -66,7 +67,7 @@ def each_scenario(sb):
 def render_all():
     out = {}
     for st in STYLES:
-        with Sandbox(style=st) as sb:
+        with Sandbox(style=st, conf_extra='motion = off') as sb:     # 动效随时间变（呼吸）、跨档提示靠状态文件：金样要确定
             for name, d, env in each_scenario(sb):
                 for c in WIDTHS:
                     out[f'{st}|{name}|{c}'] = sb.render(d, c, env=env)
@@ -466,7 +467,7 @@ class Robustness(unittest.TestCase):
         with Sandbox() as sb:
             tc = next(os.path.join(sb.tmp, f) for f in os.listdir(sb.tmp) if f.startswith('claude-sl-theme-'))
             with open(tc, 'w') as f:
-                f.write('THEME=dracula/12/tint/v5\nP_NEU=08;09;10\nP_CTX=40;40;40;40\nT_NEU=250;250;250\nT_DIM=;\n')
+                f.write('THEME=dracula/12/tint/on/v6\nP_NEU=08;09;10\nP_CTX=40;40;40;40\nT_NEU=250;250;250\nT_DIM=;\n')
             # 四段色值必须被拒收：只剩三段才能进 $((10#…))，否则两种色深都报算术错误
             for ct in ('truecolor', ''):
                 r = sb.render(sb.stdin(), cols='080', env={'COLORTERM': ct}, raw=True)
@@ -1667,7 +1668,7 @@ class SyncPathProcesses(unittest.TestCase):
         return n[0], n[1] // 2          # 垫片每次写 "x\n"
 
     def test_sync_render_forks_only_jq(self):
-        with Sandbox() as sb:
+        with Sandbox(conf_extra='motion = on') as sb:
             env = self.counting_env(sb)
             probe = os.path.join(sb.dir, 'probe.sh')
             with open(probe, 'w') as f:
@@ -1680,20 +1681,27 @@ class SyncPathProcesses(unittest.TestCase):
                 sb.write_tok(d['session_id'], **tok)
                 sb.set_status(status)
                 sb.refresh(d['cwd'])        # 约束 17 的唯一例外是目录还没有 git 缓存：先让后台写好
-                for c in (220, 80, 40):
+                for i, c in enumerate((220, 80, 40)):
                     r = sb.render(d, c, env=dict(extra, **env), raw=True)
                     self.assertEqual((r.returncode, r.stderr), (0, ''))
                     self.assertIn('ctx', strip(r.stdout))
-                    self.assertEqual(self.counted(), (1, 1),
-                                     f'{name} C={c}：（子进程数, jq 次数）应当是 (1, 1)')
+                    # 约束 17 的例外二：会话第一次记录跨档状态的那一帧多一个 mv，之后档位没变的帧都不多
+                    self.assertEqual(self.counted(), (2, 1) if i == 0 else (1, 1),
+                                     f'{name} C={c}：（子进程数, jq 次数）应当是 {(2, 1) if i == 0 else (1, 1)}')
             # 长分支名截断、无色、256 色、中转站空缓存这几条分支也不许 fork
             subprocess.run(['git', 'symbolic-ref', 'HEAD', 'refs/heads/功能/超长中文分支名称测试显示宽度截断'],
                            cwd=sb.repo, check=True, timeout=60, env=sb.env)
             sb.refresh(sb.repo)
-            for extra in ({}, {'COLORTERM': ''}, {'COLORTERM': '', 'TERM': 'dumb'}, {'LC_ALL': 'C'}, relay):
+            for i, extra in enumerate(({}, {'COLORTERM': ''}, {'COLORTERM': '', 'TERM': 'dumb'}, {'LC_ALL': 'C'}, relay)):
                 r = sb.render(sb.stdin('none', q5=60, q7=82, cache=360), 60, env=dict(extra, **env), raw=True)
                 self.assertEqual((r.returncode, r.stderr), (0, ''))
-                self.assertEqual(self.counted(), (1, 1), f'{extra}：（子进程数, jq 次数）应当是 (1, 1)')
+                want = (2, 1) if i == 0 else (1, 1)           # 第一帧写跨档状态（多一个 mv）；无色不读不写
+                self.assertEqual(self.counted(), want, f'{extra}：（子进程数, jq 次数）应当是 {want}')
+            # motion = off：任何一帧都不多进程、不写状态
+            with open(os.path.join(sb.cfg, 'claude-statusline.conf'), 'a') as f:
+                f.write('\nmotion = off\n')
+            r = sb.render(sb.stdin('quiet', q5=60, ctx=90), 60, env=env, raw=True)
+            self.assertEqual(self.counted(), (1, 1), 'motion = off 仍多了进程')
 
 
 class OldBash(unittest.TestCase):
@@ -2188,6 +2196,475 @@ class CostKeyDigest(unittest.TestCase):
         with Sandbox() as sb:
             args = self.run_refresh(sb, 'budget_timezone = Asia/Nowhere\ndaily_budget_usd = 20')
             self.assertIn('zone=Asia/Nowhere', args)
+
+
+# ── 液位胶囊与动效 ─────────────────────────────────────────────────────────
+CAP_L, CAP_R = '', ''
+SGR_RE = re.compile(r'\x1b\[([0-9;]*)m')
+
+
+def cells(out):
+    """渲染结果 → 列表 [(字符, 该列的底色 "R;G;B")]，宽字符占两列。底色：胶囊端帽字形是前景色，
+    其余列取背景色（ascii 端帽是带底色的空格，也取背景色）。只认真彩 SGR。"""
+    fg = bg = None
+    res = []
+    pos = 0
+    for m in SGR_RE.finditer(out):
+        res += _text_cells(out[pos:m.start()], fg, bg)
+        pos = m.end()
+        p = m.group(1).split(';') if m.group(1) else ['0']
+        i = 0
+        while i < len(p):
+            if p[i] == '0':
+                fg = bg = None
+            elif p[i] in ('38', '48') and p[i + 1:i + 2] == ['2']:
+                col = ';'.join(p[i + 2:i + 5])
+                if p[i] == '38':
+                    fg = col
+                else:
+                    bg = col
+                i += 4
+            i += 1
+    return res + _text_cells(out[pos:], fg, bg)
+
+
+def _text_cells(text, fg, bg):
+    res = []
+    for ch in text:
+        w = 2 if unicodedata.east_asian_width(ch) in 'WF' else 1
+        res += [(ch, fg if ch in (CAP_L, CAP_R) else bg)] * w
+    return res
+
+
+def pills_of(out):
+    """把一行按胶囊切开：[[(字符, 底色)…], …]，端帽在内。ascii 端帽（空格）不认，用于 nerd 字形。"""
+    cs, res, cur = cells(out), [], None
+    for c in cs:
+        if c[0] == CAP_L:
+            cur = [c]
+        elif cur is not None:
+            cur.append(c)
+            if c[0] == CAP_R:
+                res.append(cur)
+                cur = None
+    return res
+
+
+def pill_with(out, word):
+    for pill in pills_of(out):
+        if word in ''.join(c for c, _ in pill):
+            return pill
+    raise AssertionError(f'没有包含 {word!r} 的胶囊：{strip(out)!r}')
+
+
+def fill_count(pill, color):
+    return sum(1 for _, c in pill if c == color)
+
+
+def expected_fill(width, p):
+    """填充列数 = 总宽 × 已用% 四舍五入（半数进位）；0 < p < 100 夹在 1..总宽-1，0 为 0，≥100 为全宽。"""
+    if p <= 0:
+        return 0
+    if p >= 100:
+        return width
+    return min(max((width * p * 2 + 100) // 200, 1), width - 1)
+
+
+def frozen_at(sb, t, name='frozen.sh'):
+    """BASH_ENV 文件：脚本取时间的那一次调用固定返回 t（比 frozen_now 多一个时刻参数）。"""
+    p = os.path.join(sb.dir, name)
+    with open(p, 'w') as f:
+        f.write('printf() {\n'
+                "  if [ \"$1\" = '-v' ] && [ \"$2\" = 'now' ] && [ \"$3\" = '%(%s)T' ]; then\n"
+                f"    builtin printf -v now '%s' {t}; return 0\n"
+                '  fi\n'
+                '  builtin printf "$@"\n'
+                '}\n')
+    return {'BASH_ENV': p}
+
+
+def rgb_of(th, key):
+    return th[key]
+
+
+class Gauge(unittest.TestCase):
+    """液位胶囊：ctx / 5h / 7d 的底色从左填到已用百分比，总宽不变。"""
+
+    def render(self, sb, **kw):
+        return sb.render(sb.stdin(**kw), 220)
+
+    def test_fill_columns_follow_percent(self):
+        with Sandbox(conf_extra='motion = off') as sb:
+            th = sb.theme()
+            for p in (0, 1, 2, 3, 25, 49, 50, 51, 73, 98, 99, 100):
+                out = self.render(sb, sid=f'g{p}', ctx=p)
+                pill = pill_with(out, 'ctx')
+                width = len(pill)
+                self.assertEqual(fill_count(pill, th['F_CTX']), expected_fill(width, p), f'ctx {p}%（总宽 {width}）')
+                self.assertEqual(fill_count(pill, th['F_CTX']) + fill_count(pill, th['E_CTX']), width,
+                                 f'ctx {p}%：有列既不是已填色也不是未填色')
+
+    def test_fill_for_5h_and_7d_and_caps_follow_position(self):
+        with Sandbox(conf_extra='motion = off') as sb:
+            th = sb.theme()
+            for p in (1, 99, 100):
+                out = self.render(sb, sid=f'h{p}', q5=p, q7=max(p, 50))
+                for word, key, pct in (('5h', 'Q5', p), ('7d', 'Q7', max(p, 50))):
+                    pill = pill_with(out, word)
+                    n = expected_fill(len(pill), pct)
+                    self.assertEqual(fill_count(pill, th['F_' + key]), n, (word, pct))
+                    # 左帽是第 0 列、右帽是最后一列：有一点用量左帽就是已填色，只有全满右帽才是
+                    self.assertEqual(pill[0][1], th['F_' + key])
+                    self.assertEqual(pill[-1][1], th['F_' + key] if pct >= 100 else th['E_' + key])
+
+    def test_zero_percent_leaves_left_cap_empty(self):
+        with Sandbox(conf_extra='motion = off') as sb:
+            th = sb.theme()
+            pill = pill_with(self.render(sb, sid='z', ctx=0), 'ctx')
+            self.assertEqual({c for _, c in pill}, {th['E_CTX']})
+
+    def test_boundary_can_land_inside_text(self):
+        """分界落在文字中间时，一个词里前半截是已填色、后半截是未填色。"""
+        with Sandbox(conf_extra='motion = off') as sb:
+            th = sb.theme()
+            inside = 0
+            for p in range(10, 95, 3):
+                pill = pill_with(self.render(sb, sid=f'in{p}', ctx=p), 'ctx')
+                for a, b in zip(pill[1:-1], pill[2:-1]):
+                    if a[0].strip() and b[0].strip() and a[1] == th['F_CTX'] and b[1] == th['E_CTX']:
+                        inside += 1
+            self.assertGreater(inside, 5, '没有一次分界落在非空白字符之间')
+
+    def test_other_pills_unchanged(self):
+        """只有 ctx / 5h / 7d 三组画液位：其余胶囊每一列都是同一个底色。"""
+        with Sandbox(conf_extra='motion = off') as sb:
+            for pill in pills_of(self.render(sb, ctx=42, q5=60, q7=82, cache=300)):
+                word = ''.join(c for c, _ in pill)
+                if not any(w in word for w in ('ctx', '5h', '7d')):
+                    self.assertEqual(len({c for _, c in pill}), 1, word)
+
+    def test_text_identical_to_gauge_off(self):
+        """去掉 SGR 后的文字与 gauge=off 完全一致（含各场景、各宽度、ascii 字形）。"""
+        for extra in ('', 'glyphs = ascii'):
+            with Sandbox(conf_extra=f'motion = off\n{extra}') as on, Sandbox(conf_extra=f'gauge = off\nmotion = off\n{extra}') as off:
+                for (name, d, env), (_, d2, _) in zip(each_scenario(on), each_scenario(off)):
+                    for c in (220, 100, 70):
+                        self.assertEqual(strip(on.render(d, c, env=env)), strip(off.render(d2, c, env=env)),
+                                         f'{name} C={c} {extra}')
+
+    def test_gauge_off_has_no_fill_and_no_gauge_keys(self):
+        with Sandbox(conf_extra='gauge = off') as sb:
+            th = sb.theme()
+            self.assertFalse([k for k in th if k[:2] in ('F_', 'E_', 'B_')])
+            self.assertTrue(th['THEME'].endswith('/off/v6'), th['THEME'])
+            pill = pill_with(self.render(sb, ctx=42), 'ctx')
+            self.assertEqual(len({c for _, c in pill}), 1)
+
+    def test_no_color_unchanged(self):
+        with Sandbox(conf_extra='motion = off') as sb:
+            o = sb.render(sb.stdin(q5=60, q7=82), env={'TERM': 'dumb', 'COLORTERM': ''})
+            self.assertNotIn('\x1b', o)
+            self.assertIn(' ctx 42% 419k ', o)
+
+    def test_ascii_glyphs_fill(self):
+        """ascii 端帽是带底色的空格：端帽同样随分界上色，宽度不变。"""
+        with Sandbox(conf_extra='motion = off\nglyphs = ascii') as sb, Sandbox(conf_extra='motion = off') as nerd:
+            th = sb.theme()
+            d = sb.stdin(sid='a', ctx=60)
+            cs = cells(sb.render(d, 220))
+            text = ''.join(c for c, _ in cs)
+            i = text.index('ctx 60%')
+            # 向左找到本胶囊的左端帽：紧挨 "ctx" 的前一列（空格，随 60% 的填充是已填色）
+            self.assertEqual(cs[i - 1][1], th['F_CTX'])
+            j = text.index('419k') + 4
+            self.assertEqual(cs[j][1], th['E_CTX'], '右端帽（最后一列）在没满时是未填色')
+            # 同一数据 nerd 字形的胶囊总宽与 ascii 相同
+            n = pill_with(nerd.render(nerd.stdin(sid='a', ctx=60), 220), 'ctx')
+            width_ascii = j + 1 - (i - 1)
+            self.assertEqual(len(n), width_ascii)
+            self.assertEqual(fill_count(n, nerd.theme()['F_CTX']), expected_fill(len(n), 60))
+
+    def test_256_colour_uses_distinct_cells_for_f_and_e(self):
+        with Sandbox(conf_extra='motion = off') as sb:
+            o = sb.render(sb.stdin(sid='x', ctx=50), 220, env={'COLORTERM': ''})
+            self.assertNotRegex(o, r'\x1b\[[0-9;]*;m')
+            th = sb.theme()
+            xf, xe = th.get('X_F_CTX'), th.get('X_E_CTX')
+            f = int(xf) if xf else x256(*map(int, th['F_CTX'].split(';')))
+            e = int(xe) if xe else x256(*map(int, th['E_CTX'].split(';')))
+            self.assertNotEqual(f, e)
+            nums = [int(n) for n in re.findall(r'48;5;(\d+)', o)]
+            self.assertIn(f, nums)
+            self.assertIn(e, nums)
+
+    def test_utf8_valid_in_c_locale_for_every_boundary(self):
+        """LC_ALL=C 下分界按字节切会落进多字节字符（↻ 三个字节）里：每个百分比的输出都必须是合法 UTF-8，
+        文字与 UTF-8 locale 下相同。"""
+        with Sandbox(conf_extra='motion = off') as sb:
+            sb.write_tok('c1', comp='3', q5lv='ok', q5out='1h42m', **{'in': '30.1M'}, out='290k')
+            for p in range(2, 100, 7):
+                d = sb.stdin('c1', ctx=p, q5=60, q7=82, cache=300)
+                r = subprocess.run(['bash', SCRIPT], input=json.dumps(d).encode(), capture_output=True,
+                                   env=dict(sb.env, COLUMNS='220', LC_ALL='C', LANG='C'), timeout=60)
+                self.assertEqual((r.returncode, r.stderr), (0, b''))
+                text = r.stdout.decode('utf-8')                 # 非法序列会在这里抛 UnicodeDecodeError
+                self.assertIn('↻3', strip(text), p)
+                self.assertEqual(strip(text), strip(sb.render(d, 220)), f'ctx {p}%：C locale 与 UTF-8 的文字不同')
+
+    def test_wide_characters_are_never_split(self):
+        """gput 单测：分界落在「用尽」中间时，宽字符整个归已填一侧，输出仍是合法 UTF-8（C 与 UTF-8 两种 locale）。"""
+        with open(SCRIPT) as f:
+            src = f.read()
+        funcs = ''.join(re.search(rf'^{n}\(\) \{{.*?^\}}\n', src, re.M | re.S).group(0)
+                        for n in ('utf8_first', 'gw', 'gbg', 'gsplit', 'gput'))
+        for loc in ('C', LOCALE):
+            for gn in range(0, 7):
+                prog = (funcs + "E=$'\\033'; GFC='2;1;1;1'; GEC='2;2;2;2'; GX=0; GBG=''; out=''\n"
+                        f'GN={gn}\ngput "" "用尽 1" 6\nprintf "%s" "$out"\n')
+                r = subprocess.run(['bash', '--noprofile', '--norc', '-c', prog], capture_output=True,
+                                   env=dict(os.environ, LC_ALL=loc), timeout=60)
+                self.assertEqual((r.returncode, r.stderr), (0, b''), (loc, gn))
+                out = r.stdout.decode('utf-8')
+                cs = cells(out)
+                self.assertEqual(''.join(c for c, _ in cs[::1]).replace('用用', '用').replace('尽尽', '尽'), '用尽 1', (loc, gn))
+                filled = fill_count(cs, '1;1;1')
+                # 宽字符按起始列归属：起始列 < GN 的字符整个已填
+                want = {0: 0, 1: 2, 2: 2, 3: 4, 4: 4, 5: 5, 6: 6}[gn]
+                self.assertEqual(filled, want, (loc, gn, out))
+
+
+class Motion(unittest.TestCase):
+    """动效：呼吸（强红时液面在 F 与 B 间切换）与跨档提示（档位变化后 6 秒反显百分比数字）。"""
+
+    @staticmethod
+    def reverse(th, fg_key, bg_key):
+        """反显块的 SGR：粗体 + 字色 + 底色。"""
+        return f'\x1b[1;38;2;{th[fg_key]};48;2;{th[bg_key]}m'
+
+    def frame(self, sb, t, sid='m1', **kw):
+        """在时刻 t（脚本看到的 now）渲染一帧。"""
+        return sb.render(sb.stdin(sid, **kw), 220, env=frozen_at(sb, t))
+
+    def seen(self, sb, sid='m1'):
+        p = os.path.join(sb.tmp, f'claude-sl-seen-{sid}.cache')
+        if not os.path.exists(p):
+            return None
+        with open(p) as f:
+            return f.read()
+
+    # ── 呼吸 ─────────────────────────────────────────────────────────────
+    def test_breathing_alternates_every_two_seconds_when_critical(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            th = sb.theme()
+            base = sb.now - sb.now % 4              # (t/2)%2：t 为 4 的倍数 → 0（F），+2 → 1（B）
+            for t, key in ((base, 'F_Q5'), (base + 1, 'F_Q5'), (base + 2, 'B_Q5'), (base + 3, 'B_Q5'), (base + 4, 'F_Q5')):
+                pill = pill_with(self.frame(sb, t, q5=97, sid=f'b{t}'), '5h')
+                self.assertEqual(fill_count(pill, th[key]), expected_fill(len(pill), 97), (t, key))
+                self.assertEqual(fill_count(pill, th['E_Q5']), len(pill) - expected_fill(len(pill), 97), t)
+
+    def test_no_breathing_below_critical_or_when_motion_off(self):
+        with Sandbox(conf_extra='motion = on') as sb, Sandbox(conf_extra='motion = off') as off:
+            base = sb.now - sb.now % 4
+            for t in (base, base + 2):
+                pill = pill_with(self.frame(sb, t, q5=90, sid=f'n{t}'), '5h')       # BAD 档，非 CRIT
+                self.assertEqual(fill_count(pill, sb.theme()['F_Q5']), expected_fill(len(pill), 90), t)
+                pill = pill_with(self.frame(off, t, q5=97, sid=f'o{t}'), '5h')      # motion = off
+                self.assertEqual(fill_count(pill, off.theme()['F_Q5']), expected_fill(len(pill), 97), t)
+
+    def test_breathing_covers_ctx_and_7d_and_needs_gauge(self):
+        with Sandbox(conf_extra='motion = on') as sb, Sandbox(conf_extra='motion = on\ngauge = off') as nog:
+            th = sb.theme()
+            t = sb.now - sb.now % 4 + 2
+            out = self.frame(sb, t, ctx=97, q7=98, sid='c')
+            for word, key, p in (('ctx', 'B_CTX', 97), ('7d', 'B_Q7', 98)):
+                pill = pill_with(out, word)
+                self.assertEqual(fill_count(pill, th[key]), expected_fill(len(pill), p), word)
+            pill = pill_with(self.frame(nog, t, ctx=97, sid='c'), 'ctx')
+            self.assertEqual(len({c for _, c in pill}), 1, 'gauge = off 时没有液面可呼吸')
+
+    # ── 跨档提示 ─────────────────────────────────────────────────────────
+    def test_first_frame_records_without_flash(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            th = sb.theme()
+            out = self.frame(sb, sb.now, ctx=75, q5=60, sid='f1')
+            self.assertNotIn('\x1b[1;38;2;' + th['E_CTX'], out)
+            self.assertEqual(self.seen(sb, 'f1'), '1\t0\t1\t0\t-\t-\n')       # ctx 75 ≥ CTX_WARN(70)、5h 60 ≥ WARN_AT(50)；7d 没有
+
+    def test_crossing_flashes_for_six_seconds_then_stops(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            th = sb.theme()
+            t0 = sb.now
+            self.frame(sb, t0, ctx=50, sid='x1')                               # 记录：ctx 档 0
+            out = self.frame(sb, t0 + 10, ctx=75, sid='x1')                    # 升到 WARN 档
+            self.assertIn(self.reverse(th, 'E_CTX', 'T_WARN') + '75%', out)
+            self.assertEqual(self.seen(sb, 'x1'), f'1\t{t0 + 10}\t-\t-\t-\t-\n')
+            for dt, want in ((0, True), (3, True), (5, True), (6, False), (20, False)):   # 跨档那一帧在 t0 + 10
+                out = self.frame(sb, t0 + 10 + dt, ctx=75, sid='x1')
+                self.assertEqual(self.reverse(th, 'E_CTX', 'T_WARN') in out, want, f'跨档后 +{dt}s')
+            # 反显只盖数字与 %，标签与空格不动，去掉 SGR 后文字不变
+            out = self.frame(sb, t0 + 11, ctx=75, sid='x1')
+            seq = self.reverse(th, 'E_CTX', 'T_WARN')
+            before, after = out.split(seq)
+            self.assertTrue(before.endswith(' ') or strip(before).endswith('ctx '), repr(before[-40:]))
+            self.assertTrue(after.startswith('75%'))
+            self.assertIn('ctx 75% 419k', strip(out))
+
+    def test_downward_crossing_also_flashes(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            th = sb.theme()
+            self.frame(sb, sb.now, q5=85, sid='d1')
+            out = self.frame(sb, sb.now + 1, q5=40, sid='d1')                  # 降到 0 档，角色回到 PRI：底 = T_NEU
+            self.assertIn(self.reverse(th, 'E_Q5', 'T_NEU') + '40%', out)
+
+    def test_flash_colours_follow_the_role(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            th = sb.theme()
+            # (前一帧, 这一帧, ctx 的角色色, 5h 的角色色)：ctx ≥ 70 黄、≥ 90 红、≥ 95 强红；额度 ≥ 80 红、≥ 95 强红，其余常态
+            for p0, p, ctx_role, q5_role in ((50, 85, 'T_WARN', 'T_BAD'), (85, 97, 'T_CRIT', 'T_CRIT'),
+                                             (40, 75, 'T_WARN', 'T_NEU'), (85, 40, 'T_NEU', 'T_NEU')):
+                sid = f'r{p0}-{p}'
+                self.frame(sb, sb.now, ctx=p0, q5=p0, sid=sid)
+                out = self.frame(sb, sb.now + 1, ctx=p, q5=p, sid=sid)
+                self.assertIn(self.reverse(th, 'E_Q5', q5_role) + f'{p}%', out, (p0, p, '5h'))
+                self.assertIn(self.reverse(th, 'E_CTX', ctx_role) + f'{p}%', out, (p0, p, 'ctx'))
+
+    def test_same_tier_does_not_flash_or_rewrite(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            th = sb.theme()
+            self.frame(sb, sb.now, ctx=30, sid='s1')
+            path = os.path.join(sb.tmp, 'claude-sl-seen-s1.cache')
+            os.utime(path, (1, 1))
+            out = self.frame(sb, sb.now + 1, ctx=60, sid='s1')                 # 同在 0 档
+            self.assertNotIn('\x1b[1;38;2;' + th['E_CTX'], out)
+            self.assertEqual(os.stat(path).st_mtime, 1, '档位没变也重写了状态文件')
+
+    def test_flash_also_works_with_gauge_off(self):
+        with Sandbox(conf_extra='motion = on\ngauge = off') as sb:
+            th = sb.theme()
+            self.frame(sb, sb.now, ctx=50, sid='go')
+            out = self.frame(sb, sb.now + 1, ctx=75, sid='go')
+            self.assertIn(self.reverse(th, 'P_CTX', 'T_WARN') + '75%', out)    # 字 = 胶囊底色 P_
+            pill = pill_with(out, 'ctx')
+            tail = out.split(self.reverse(th, 'P_CTX', 'T_WARN'))[1]
+            self.assertTrue(tail.startswith('75%\x1b[48;2;' + th['P_CTX'] + 'm'), '反显之后底色没有回到胶囊底色')
+            self.assertEqual(len({c for _, c in pill} - {th['T_WARN']}), 1)
+
+    def test_missing_item_keeps_old_record(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            self.frame(sb, sb.now, ctx=30, q5=60, sid='k1')
+            self.assertEqual(self.seen(sb, 'k1'), '0\t0\t1\t0\t-\t-\n')
+            self.frame(sb, sb.now + 5, ctx=75, sid='k1')                       # 5h 这一帧缺失
+            self.assertEqual(self.seen(sb, 'k1'), f'1\t{sb.now + 5}\t1\t0\t-\t-\n')
+            th = sb.theme()
+            out = self.frame(sb, sb.now + 6, ctx=75, q5=85, sid='k1')          # 5h 回来：旧记录是 1，现在 2 → 提示
+            self.assertIn(self.reverse(th, 'E_Q5', 'T_BAD') + '85%', out)
+            self.assertEqual(self.seen(sb, 'k1'), f'1\t{sb.now + 5}\t2\t{sb.now + 6}\t-\t-\n')
+
+    def test_tiers_use_the_right_thresholds(self):
+        with Sandbox(conf_extra='motion = on\nctx_warn = 20\nctx_bad = 40\nwarn_at = 10\nbad_at = 30\ncrit_at = 50') as sb:
+            for ctx, tier in ((19, 0), (20, 1), (39, 1), (40, 2), (49, 2), (50, 3), (100, 3)):
+                self.frame(sb, sb.now, ctx=ctx, sid=f'th{ctx}')
+                self.assertTrue(self.seen(sb, f'th{ctx}').startswith(f'{tier}\t'), (ctx, self.seen(sb, f'th{ctx}')))
+            for q5, tier in ((9, 0), (10, 1), (29, 1), (30, 2), (49, 2), (50, 3)):
+                d = sb.stdin(f'tq{q5}', q5=q5)
+                sb.render(d, 220, env=frozen_at(sb, sb.now))
+                self.assertIn(f'\t{tier}\t0\t', self.seen(sb, f'tq{q5}'), (q5, self.seen(sb, f'tq{q5}')))
+
+    # ── 状态文件不可信 ────────────────────────────────────────────────────
+    def test_bad_state_files_are_treated_as_absent(self):
+        bad = ('garbage', '', '9\t0\t-\t-\t-\t-', '1\tx\t-\t-\t-\t-', '1\t0\t-\t-\t-', '1\t0\t-\t-\t-\t-\textra',
+               '1\t0\t-\t-\t-\t-' + ' ' * 200, '1\t' + '9' * 19 + '\t-\t-\t-\t-', '1\t5\t0\t-\t-\t-', '\t\t\t\t\t')
+        with Sandbox(conf_extra='motion = on') as sb:
+            th = sb.theme()
+            for i, content in enumerate(bad):
+                sid = f'bad{i}'
+                with open(os.path.join(sb.tmp, f'claude-sl-seen-{sid}.cache'), 'w') as f:
+                    f.write(content + '\n')
+                r = sb.render(sb.stdin(sid, ctx=75), 220, env=frozen_at(sb, sb.now), raw=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''), content)
+                self.assertNotIn('\x1b[1;38;2;' + th['E_CTX'], r.stdout, f'坏状态文件触发了提示：{content!r}')
+                self.assertEqual(self.seen(sb, sid), '1\t0\t-\t-\t-\t-\n', f'坏状态文件没有被重写：{content!r}')
+
+    def test_symlinked_state_file_is_not_followed(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            th = sb.theme()
+            target = os.path.join(sb.dir, 'target')
+            with open(target, 'w') as f:
+                f.write(f'0\t{sb.now}\t-\t-\t-\t-\n')                 # 若被读取：ctx 档 0、刚刚记录 → 75% 时会提示
+            os.symlink(target, os.path.join(sb.tmp, 'claude-sl-seen-sl.cache'))
+            r = sb.render(sb.stdin('sl', ctx=75), 220, env=frozen_at(sb, sb.now), raw=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertNotIn('\x1b[1;38;2;' + th['E_CTX'], r.stdout, '跟随了符号链接里的记录')
+            with open(target) as f:
+                self.assertEqual(f.read(), f'0\t{sb.now}\t-\t-\t-\t-\n', '符号链接的目标被改写了')
+
+    def test_future_timestamp_counts_as_old(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            th = sb.theme()
+            with open(os.path.join(sb.tmp, 'claude-sl-seen-fu.cache'), 'w') as f:
+                f.write(f'1\t{sb.now + 100000}\t-\t-\t-\t-\n')
+            out = self.frame(sb, sb.now, ctx=75, sid='fu')                   # 档位相同，时刻在未来 → 按 0 算 → 不提示
+            self.assertNotIn('\x1b[1;38;2;' + th['E_CTX'], out)
+
+    def test_unwritable_or_directory_state_path_is_silent(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            os.mkdir(os.path.join(sb.tmp, 'claude-sl-seen-dr.cache'))
+            r = sb.render(sb.stdin('dr', ctx=75), 220, raw=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertIn('ctx 75%', strip(r.stdout))
+            self.assertEqual(os.listdir(os.path.join(sb.tmp, 'claude-sl-seen-dr.cache')), [], '写进了同名目录')
+
+    # ── 开关与前提 ────────────────────────────────────────────────────────
+    def test_motion_off_is_static_and_writes_nothing(self):
+        with Sandbox(conf_extra='motion = off') as sb:
+            th = sb.theme()
+            base = sb.now - sb.now % 4
+            outs = []
+            for t in (base, base + 2, base + 4):
+                outs.append(self.frame(sb, t, ctx=50, q5=97, sid='mo'))
+                outs.append(self.frame(sb, t, ctx=75, q5=60, sid='mo'))
+            self.assertEqual(outs[0::2][0], outs[0::2][1], '呼吸没有关掉')
+            self.assertEqual(outs[0::2][0], outs[0::2][2])
+            for o in outs:
+                self.assertNotIn('\x1b[1;38;2;' + th['E_CTX'], o, '跨档提示没有关掉')
+            self.assertEqual([f for f in os.listdir(sb.tmp) if f.startswith(('claude-sl-seen-', '.claude-sl-seen-'))], [])
+
+    def test_no_session_id_or_no_cache_root_skips_state(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            d = sb.stdin('x', ctx=75)
+            del d['session_id']
+            r = sb.render(d, 220, raw=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            r = sb.render(sb.stdin('nr', ctx=75), 220, env={'CLAUDE_SL_TMP': os.path.join(sb.dir, 'nonexistent')}, raw=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertEqual([f for f in os.listdir(sb.tmp) if 'seen' in f], [])
+            self.assertFalse(os.path.exists(os.path.join(sb.dir, 'nonexistent')))
+
+    def test_no_colour_skips_state(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            sb.render(sb.stdin('nc', ctx=75), 220, env={'TERM': 'dumb', 'COLORTERM': ''})
+            self.assertIsNone(self.seen(sb, 'nc'))
+
+    def test_state_file_is_private_and_leaves_no_temp_files(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            self.frame(sb, sb.now, ctx=75, sid='pv')
+            st = os.stat(os.path.join(sb.tmp, 'claude-sl-seen-pv.cache'))
+            self.assertEqual(st.st_mode & 0o777, 0o600)
+            self.assertEqual([f for f in os.listdir(sb.tmp) if f.startswith('.claude-sl-seen-')], [])
+
+    def test_config_and_facts(self):
+        with Sandbox(conf_extra='gauge = off\nmotion = off') as sb:
+            f = facts(sb)[0]
+            self.assertEqual((f['gauge'], f['motion'], f['conf_bad']), ('off', 'off', ''))
+        with Sandbox(conf_extra='motion = on\ngauge = on') as sb:
+            f = facts(sb)[0]
+            self.assertEqual((f['gauge'], f['motion'], f['conf_bad']), ('on', 'on', ''))
+        with Sandbox(conf_extra='gauge = maybe\nmotion = 1') as sb:        # 非法值：忽略（沿用此前的值）并报给诊断
+            f = facts(sb)[0]
+            self.assertEqual((f['gauge'], f['motion'], f['conf_bad']), ('on', 'off', 'gauge motion'))
+        # 没有配置文件时两者都默认开（RENDERER_FACTS 在不存在的配置目录下取自述）
+        self.assertEqual((RENDERER_FACTS['gauge'], RENDERER_FACTS['motion']), ('on', 'on'))
+        self.assertTrue(RENDERER_FACTS['theme_want'].endswith('/on/v6'), RENDERER_FACTS['theme_want'])
 
 
 if __name__ == '__main__':

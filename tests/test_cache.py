@@ -23,7 +23,7 @@ from _util import THEME as theme
 _PALETTE = []
 
 
-def palette(*lines, first='THEME=dracula/12/tint/v5'):
+def palette(*lines, first='THEME=dracula/12/tint/on/v6'):
     """一份完整的色板（真实助手按 dracula / tint 算出的全部颜色键）后接要测的那几行；后写的同名键
     覆盖前面的。缺键的色板整份不可用（12-10），只写两三个键的色板到不了被测的那段代码。
     不带 W_* / X_*：字重与 256 色备用色号由用例自己给，才看得出「没有时的回落」。"""
@@ -31,10 +31,10 @@ def palette(*lines, first='THEME=dracula/12/tint/v5'):
         d = tempfile.mkdtemp(prefix='ccpills-palette-')
         try:
             out = os.path.join(d, 'p')
-            subprocess.run([sys.executable, theme.__file__, 'dracula', out, '12', 'tint', '5'],
+            subprocess.run([sys.executable, theme.__file__, 'dracula', out, '12', 'tint', '6'],
                            check=True, timeout=60)
             with open(out) as f:
-                _PALETTE.extend(l for l in f.read().splitlines() if l[:2] in ('P_', 'T_', 'L_'))
+                _PALETTE.extend(l for l in f.read().splitlines() if l[:2] in ('P_', 'T_', 'L_', 'F_', 'E_', 'B_'))
         finally:
             shutil.rmtree(d, ignore_errors=True)
     return '\n'.join([first] + _PALETTE + list(lines)) + '\n'
@@ -325,7 +325,7 @@ class ContentSafety(CacheBase):
         slt = os.path.join(self.d, 'slt')
         os.makedirs(slt, mode=0o700)
         with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-            f.write('THEME=dracula/12/tint/v5\n'
+            f.write('THEME=dracula/12/tint/on/v6\n'
                     'P_NEU=40;40;40\nP_CTX=x\x1b]0;pwn\x07\nT_NEU=230;230;230\n')
         out = self.render('th', {'CLAUDE_SL_TMP': slt})
         self.assertNotIn('\x1b]0;', out, '色板缓存里的非数值被拼进了 SGR')
@@ -401,7 +401,8 @@ class ContentSafety(CacheBase):
                          'X_T_MODEL 缺失时借用了 X_T_NEU（T_MODEL 应按自身量化）')
         self.assertIn(f'38;5;{theme.q256([120, 30, 40])}mOpus', r.stdout,
                       'T_MODEL 有值但没有 X_ 时没有按自身量化')
-        self.assertIn('38;5;123m 42%', r.stdout, 'T_NEU 自己的 X_ 没有生效')
+        # 液位的分界恰好落在 42% 中间（已填 / 未填换底色），所以只认到第一个字符
+        self.assertIn('38;5;123m 4', r.stdout, 'T_NEU 自己的 X_ 没有生效')
 
     def test_theme_cache_key_cannot_run_commands(self):
         """printf -v 的目标名来自缓存：数组下标里的 $(…) 会被求值，键必须先按字符集校验。"""
@@ -409,7 +410,7 @@ class ContentSafety(CacheBase):
         os.makedirs(slt, mode=0o700)
         marker = os.path.join(self.d, 'pwned')
         with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-            f.write('THEME=dracula/12/tint/v5\nP_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\n'
+            f.write('THEME=dracula/12/tint/on/v6\nP_NEU=40;40;40\nP_CTX=40;40;40\nT_NEU=230;230;230\n'
                     f'P_x[$(touch {marker})]=1;2;3\n')
         out = self.render('thk', {'CLAUDE_SL_TMP': slt})
         self.assertFalse(os.path.exists(marker), '色板缓存的键触发了命令执行')
@@ -423,7 +424,7 @@ class ContentSafety(CacheBase):
         color = re.compile(r'\x1b\[[0-9;]*[34]8;2;')
         for theme, colored in (('nord', False), ('dracula', True)):
             with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-                f.write(palette(first=f'THEME={theme}/12/tint/v5'))
+                f.write(palette(first=f'THEME={theme}/12/tint/on/v6'))
             out = self.render('thm', {'CLAUDE_SL_TMP': slt})
             self.assertIn('42%', strip(out))
             self.assertEqual(bool(color.search(out)), colored,
@@ -621,9 +622,9 @@ class Lifecycle(CacheBase):
         os.makedirs(p, mode=0o700)
         files = {n: os.path.join(p, n) for n in (
             'claude-sl-tok-old.cache', 'claude-sl-tok-old.cache.ts',
-            'claude-sl-skip-old', 'claude-sl-git-k.cache',
+            'claude-sl-skip-old', 'claude-sl-git-k.cache', 'claude-sl-seen-old.cache',
             'claude-statusline-old.json',
-            'claude-sl-tok-live.cache', 'claude-sl-tok-live.cache.ts')}
+            'claude-sl-tok-live.cache', 'claude-sl-tok-live.cache.ts', 'claude-sl-seen-live.cache')}
         for n, f in files.items():
             with open(f, 'w') as fh:
                 fh.write('x\n')
@@ -635,11 +636,11 @@ class Lifecycle(CacheBase):
             fh.write('not json\n')
         self.old(corrupt)
         for n in ('claude-sl-tok-old.cache', 'claude-sl-tok-old.cache.ts',
-                  'claude-sl-skip-old', 'claude-sl-git-k.cache',
+                  'claude-sl-skip-old', 'claude-sl-git-k.cache', 'claude-sl-seen-old.cache',
                   'claude-statusline-old.json'):
             self.old(files[n])
         # 不在清理名单里的东西即使很旧也不能删
-        keep = {'claude-sl-theme-term-other.cache': 'THEME=dracula/12/tint/v5\n',
+        keep = {'claude-sl-theme-term-other.cache': 'THEME=dracula/12/tint/on/v6\n',
                 'claude-sl-status.cache': '1\tnone\n',
                 'claude-subagent-sl-%d.json' % os.getuid(): '{"t":{}}\n'}
         for n, body in keep.items():
@@ -648,10 +649,10 @@ class Lifecycle(CacheBase):
             self.old(os.path.join(p, n))
         self.refresh(self.env)
         for n in ('claude-sl-tok-old.cache', 'claude-sl-tok-old.cache.ts',
-                  'claude-sl-skip-old', 'claude-sl-git-k.cache',
+                  'claude-sl-skip-old', 'claude-sl-git-k.cache', 'claude-sl-seen-old.cache',
                   'claude-statusline-old.json'):
             self.assertFalse(os.path.exists(files[n]), f'{n} 已超 30 天但没有被清理')
-        for n in ('claude-sl-tok-live.cache', 'claude-sl-tok-live.cache.ts') + tuple(keep):
+        for n in ('claude-sl-tok-live.cache', 'claude-sl-tok-live.cache.ts', 'claude-sl-seen-live.cache') + tuple(keep):
             self.assertTrue(os.path.exists(os.path.join(p, n)), f'{n} 不该被清理')
         self.assertTrue(os.path.exists(corrupt), '读不出的会话状态被误删（无法确认 transcript 已消失）')
 
@@ -1512,7 +1513,7 @@ exec "$TEST_MKDIR" "$@"
         with open(tc, 'w') as f:
             f.write('THEME=bogus\n')
         with open(tc + '.fail', 'w') as f:
-            f.write(f'{self.now - 5}\tTHEME=dracula/12/tint/v5\n')
+            f.write(f'{self.now - 5}\tTHEME=dracula/12/tint/on/v6\n')
         with open(os.path.join(self.sb.cfg, 'claude-statusline.conf'), 'w') as f:
             f.write('theme = nord\nstatus_page = off\n')
         env, marker = self.fake_python('exit 1')

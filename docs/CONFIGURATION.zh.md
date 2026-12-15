@@ -10,6 +10,8 @@
 | `theme` | `auto`（读 iTerm profile）或 `tokyonight` / `dracula` / `catppuccin` / `onedark` / `nord` |
 | `pill_style`、`pill_chroma` | 胶囊风格与淡染彩度（`pill_chroma` 取 0–40，建议 ≤ 20） |
 | `glyphs` | `nerd` 或 `ascii` |
+| `gauge` | `on`（默认）或 `off`。`ctx`、`5h`、`7d` 三个胶囊的底色从左填到已用百分比，总宽不变，其余胶囊不变 |
+| `motion` | `on`（默认）或 `off`。百分比进入强红（≥ `crit_at`）时已填部分缓慢呼吸；百分比跨过阈值（升降都算）时该数字反显 6 秒，并为每个会话多写一个很小的状态文件。`off` 完全静止、不写文件。反显和呼吸要靠之后再刷新一帧才会收尾，所以依赖下面的 `refreshInterval`，没设时停在最后一帧 |
 | `warn_at`、`bad_at`、`ctx_warn`、`ctx_bad`、`crit_at` | 已用百分比阈值 |
 | `safe_margin` | 预留给 Claude Code 自身边距的列数（默认 4） |
 | `truncate_length` | 目录保留的末尾段数（默认 3） |
@@ -39,7 +41,7 @@
 在 iTerm 里并排预览：
 
 ```bash
-bash tools/preview.sh                 # 默认四种
+bash tools/preview.sh                 # 默认五种（预览固定关闭动效）
 bash tools/preview.sh tint tokyo-glass
 ```
 

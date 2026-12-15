@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 状态栏风格并排预览：用真实的 statusline-command.sh 渲染，须在 iTerm 等真彩终端里直接运行
 # （Claude Code 的 `!` 前缀不渲染颜色）。
-#   用法：bash tools/preview.sh [风格 ...]      默认 cool jewel glass tokyo-glass
+#   用法：bash tools/preview.sh [风格 ...]      默认 tint cool jewel glass tokyo-glass（动效固定关闭）
 #   环境：PREVIEW_COLS="160 100 70"（逐个宽度渲染）
 #         CC_PILLS_SRC=<目录>（要渲染的脚本所在目录；默认本仓库的 src/，即未安装的开发版）
 # 隔离：设 CLAUDE_SL_TMP 为临时目录，色板 /
@@ -15,7 +15,7 @@ unset CLAUDE_CONFIG_DIR                # 预览用隔离缓存根；外层自定
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=${CC_PILLS_SRC:-$HERE/../src}
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf"
-STYLES=("$@"); [ ${#STYLES[@]} -eq 0 ] && STYLES=(cool jewel glass tokyo-glass)
+STYLES=("$@"); [ ${#STYLES[@]} -eq 0 ] && STYLES=(tint cool jewel glass tokyo-glass)
 for st in "${STYLES[@]}"; do
   case "$st" in
     tint|cool|jewel|glass|mono|pastel|tokyo-glass) ;;
@@ -64,7 +64,7 @@ for st in "${STYLES[@]}"; do
   mkdir -p "$work/$st"
   {
     if [ -f "$CONF" ] && [ -r "$CONF" ]; then cat "$CONF" || exit 1; fi
-    printf '\npill_style = %s\nstatus_page = off\n' "$st"
+    printf '\npill_style = %s\nstatus_page = off\nmotion = off\n' "$st"
   } > "$work/$st/claude-statusline.conf" || exit 1
   CLAUDE_SL_TMP="$work/$st" XDG_CONFIG_HOME="$work/$st" "$BASH" "$RENDERER" --refresh "$PWD" - "slpv-init" sub || exit 1
   printf 'status_page = on\n' >> "$work/$st/claude-statusline.conf" || exit 1

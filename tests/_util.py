@@ -144,7 +144,9 @@ class Sandbox:
         conf = '\n'.join(l for l in conf.split('\n')
                          if not re.match(r'\s*(pill_style|theme|status_page)\s*=', l))
         with open(os.path.join(self.cfg, 'claude-statusline.conf'), 'w') as f:
-            f.write(conf + f'\nstatus_page = on\ntheme = dracula\npill_style = {self.style}\n{self.conf_extra}\n')
+            # motion = off：动效随时间与帧历史变（呼吸、跨档提示靠状态文件），颜色断言要确定；
+            # 要测动效的用例在 conf_extra 里写 motion = on（后写的覆盖先写的）
+            f.write(conf + f'\nstatus_page = on\ntheme = dracula\npill_style = {self.style}\nmotion = off\n{self.conf_extra}\n')
         self.now = int(time.time())
         self.set_status(self.status)
         self.env = {k: v for k, v in sandbox_git_env(os.environ).items()

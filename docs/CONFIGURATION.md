@@ -10,6 +10,8 @@
 | `theme` | `auto` (read the iTerm profile) or `tokyonight` / `dracula` / `catppuccin` / `onedark` / `nord` |
 | `pill_style`, `pill_chroma` | pill style and tint chroma (`pill_chroma` 0–40, ≤ 20 recommended) |
 | `glyphs` | `nerd` or `ascii` |
+| `gauge` | `on` (default) or `off`. The `ctx`, `5h` and `7d` pills fill from the left up to the percentage used; width does not change, other pills are unchanged |
+| `motion` | `on` (default) or `off`. A critical percentage (`crit_at` and above) breathes slowly on the filled part; a percentage crossing a threshold (up or down) is shown inverted for 6 seconds. It also writes a small per-session state file. `off` is fully static and writes nothing. The highlight and breathing end on a later frame, so they depend on `refreshInterval` below; without it the last frame stays |
 | `warn_at`, `bad_at`, `ctx_warn`, `ctx_bad`, `crit_at` | thresholds (percent used) |
 | `safe_margin` | columns reserved for Claude Code's own padding (default 4) |
 | `truncate_length` | trailing path segments kept for the directory (default 3) |
@@ -42,7 +44,7 @@ The status-page request and Python helpers run in the background refresh.
 Preview styles side by side inside iTerm:
 
 ```bash
-bash tools/preview.sh                 # default four styles
+bash tools/preview.sh                 # default five styles (motion is always off in the preview)
 bash tools/preview.sh tint tokyo-glass
 ```
 

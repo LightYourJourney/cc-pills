@@ -74,7 +74,7 @@ def make_home(bg, fg):
     return home
 
 
-def palette(home, style, theme_name='auto', ver='5'):
+def palette(home, style, theme_name='auto', ver='6'):
     out = os.path.join(home, f'{theme_name}-{style}.cache')
     env = dict(os.environ, HOME=home, TERM_PROGRAM='iTerm.app', ITERM_PROFILE='P')
     subprocess.run([sys.executable, PATH, theme_name, out, '12', style, ver],
@@ -87,6 +87,12 @@ def palette(home, style, theme_name='auto', ver='5'):
         if TRIPLE.match(v.strip()):
             kv[k] = v.strip()
     return kv, lines
+
+
+def quantized_pills(out):
+    """256 色终端上实际显示的全部胶囊底色：P_ 与液位的 F_ / E_ / B_（有 X_ 备用色号的取备用的）。"""
+    xs = {k[2:]: v for k, v in out if k.startswith('X_')}
+    return [theme.xterm_rgb(xs.get(k, theme.q256(c))) for k, c in out if k[:2] in ('P_', 'F_', 'E_', 'B_')]
 
 
 def comp(h):
@@ -110,7 +116,7 @@ def run_theme(home, profile='P'):
     env = dict(os.environ, HOME=home, TERM_PROGRAM='iTerm.app')
     if profile is not None:
         env['ITERM_PROFILE'] = profile
-    subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '5'],
+    subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '6'],
                    env=env, capture_output=True, check=False, timeout=60)
     if not os.path.exists(out):
         return None
@@ -125,7 +131,7 @@ class ContrastMatrix(unittest.TestCase):
             home = make_home(bg, fg)
             for st in STYLES:
                 kv, _ = palette(home, st)
-                pills = {k: level(v) for k, v in kv.items() if k.startswith('P_')}
+                pills = {k: level(v) for k, v in kv.items() if k[:2] in ('P_', 'F_', 'E_', 'B_')}
                 self.assertIn('T_DIM', kv, f'{bg}/{st}: 色板缺少 T_DIM，多半是生成中途异常被静默吞掉')
                 for k, v in kv.items():
                     if k[:2] not in ('T_', 'L_'):
@@ -197,7 +203,7 @@ class ContrastMatrix(unittest.TestCase):
         for t in THEMES:
             for st in ('tint', 'tokyo-glass'):
                 kv, lines = palette(home, st, theme_name=t)
-                self.assertEqual(lines[0], f'THEME={t}/12/{st}/v5')
+                self.assertEqual(lines[0], f'THEME={t}/12/{st}/on/v6')
                 self.assertIn(f'NAME={t}', lines)
                 self.assertGreaterEqual(min(theme.contrast(level(v), level(kv['P_NEU']))
                                             for k, v in kv.items() if k.startswith('T_')), MIN_DIM)
@@ -270,6 +276,163 @@ class BackgroundScan(unittest.TestCase):
             de = min(math.dist(theme.lab(p), theme.lab(b)) for p in pills for b in (bg, tb))
             self.assertGreaterEqual(de, theme.TG_MIN_DE,
                                     f'gray {g}: 胶囊与背景 ΔE {de:.2f} < {theme.TG_MIN_DE}')
+
+
+class TintHues(unittest.TestCase):
+    """tint 去棕色（12-16）：git 固定蓝、7d 固定粉紫，五套主题一致；其余组仍跟主题。"""
+
+    @staticmethod
+    def hue(c):
+        _, a, b = theme.lab(c)
+        return math.degrees(math.atan2(b, a))
+
+    def kv(self, name, **kw):
+        return dict(theme.style_tokens(rgb(theme.THEMES[name]['bg']), rgb(theme.THEMES[name]['model']),
+                                       theme.THEMES[name], name, theme.STYLES['tint'], 12, **kw))
+
+    def test_git_blue_and_q7_orchid_on_every_theme(self):
+        want = {'P_GIT': self.hue(rgb(theme.HUES['blue'])), 'P_Q7': self.hue(rgb(theme.HUES['orchid']))}
+        seen = {k: [] for k in want}
+        for name in THEMES:
+            kv = self.kv(name)
+            for k, h in want.items():
+                d = theme.hue_diff(self.hue(kv[k]), h)
+                self.assertLessEqual(d, 12, f'{name} {k} 色相 {self.hue(kv[k]):.0f}° 偏离固定色相 {h:.0f}°')
+                seen[k].append(self.hue(kv[k]))
+        for k, hs in seen.items():
+            self.assertLessEqual(max(hs) - min(hs), 20, f'{k} 在五套主题间色相不一致：{hs}')
+
+    def test_q7_hue_apart_from_5h_purple(self):
+        """粉紫与 5h 的紫要分得开（nord 的 5h 本就偏粉、低彩度，除外）。"""
+        for name in THEMES:
+            if name == 'nord':
+                continue
+            kv = self.kv(name)
+            self.assertGreaterEqual(theme.hue_diff(self.hue(kv['P_Q7']), self.hue(kv['P_Q5'])), 12, name)
+
+    def test_other_groups_keep_theme_colours(self):
+        """ctx / 5h 仍取主题色（HUES 里没有对应项），usd 同理；只有 git / 7d 换了来源。"""
+        for name in ('dracula', 'catppuccin'):
+            kv = self.kv(name)
+            for k, key in (('P_CTX', 'ctx'), ('P_Q5', 'q5'), ('P_USD', 'usd')):
+                self.assertLessEqual(theme.hue_diff(self.hue(kv[k]), self.hue(rgb(theme.THEMES[name][key]))), 12,
+                                     (name, k))
+
+
+class GaugePalette(unittest.TestCase):
+    """液位胶囊的色板：F_（已填）/ E_（未填）/ B_（呼吸的另一档）。硬指标：E 与终端背景 ΔE ≥ 6、
+    F 与 E 的 ΔE ≥ GAUGE_FE_DE、全部 T_/L_ 对 P_/F_/E_/B_ 对比度达标、256 色量化后 F 与 E 不同号。"""
+
+    GRAYS = (0x0b, 0x1e, 0x3a, 0x58, 0x80, 0xc8, 0xf5, 0xff)
+
+    def palette(self, name, st, bg, neu, gauge=True):
+        th = theme.THEMES[name]
+        if theme.STYLES[st].get('tokens'):
+            out = []
+            theme.glass_tokens([bg, rgb(th['bg'])], lambda k, c: out.append((k, c)), gauge)
+            return out
+        return theme.style_tokens(bg, neu, th, name, theme.STYLES[st], 12, gauge)
+
+    def cases(self):
+        for name in THEMES:
+            theme_bg = rgb(theme.THEMES[name]['bg'])
+            for st in STYLES:
+                for bg in [theme_bg] + [[g, g, g] for g in self.GRAYS]:
+                    yield name, st, bg, ([230] * 3 if theme.lum(bg) < 0.3 else [30] * 3)
+
+    def test_constants(self):
+        self.assertEqual((theme.GAUGE_BG_DE, theme.GAUGE_FE_DE), (6, 10))
+
+    def test_hard_targets_everywhere(self):
+        bad, n = [], 0
+        for name, st, bg, neu in self.cases():
+            out = self.palette(name, st, bg, neu)
+            kv = dict(out)
+            n += 1
+            # 实际终端背景；浅色终端上 tokyo-glass 只对实际背景验收（与胶囊同口径）
+            bgs = [bg] if theme.STYLES[st].get('tokens') and theme.is_light(bg) else [bg, rgb(theme.THEMES[name]['bg'])]
+            pills = {k: v for k, v in out if k[:2] in ('P_', 'F_', 'E_', 'B_')}
+            for g in ('CTX', 'Q5', 'Q7'):
+                f, e = kv['F_' + g], kv['E_' + g]
+                if math.dist(theme.lab(f), theme.lab(e)) < theme.GAUGE_FE_DE:
+                    bad.append(f'{name}/{st} #{bg[0]:02x} {g}: F/E ΔE {math.dist(theme.lab(f), theme.lab(e)):.1f}')
+                for b in bgs:
+                    if math.dist(theme.lab(e), theme.lab(b)) < theme.GAUGE_BG_DE:
+                        bad.append(f'{name}/{st} #{bg[0]:02x} {g}: E 与背景 ΔE {math.dist(theme.lab(e), theme.lab(b)):.1f}')
+            for k, v in out:
+                if k[:2] not in ('T_', 'L_'):
+                    continue
+                floor = MIN_DIM if k == 'T_DIM' else MIN_TEXT
+                pk = min(pills, key=lambda p: theme.contrast(v, pills[p]))
+                if theme.contrast(v, pills[pk]) < floor:
+                    bad.append(f'{name}/{st} #{bg[0]:02x} {k} on {pk} = {theme.contrast(v, pills[pk]):.2f}')
+            xs = {k[2:]: v for k, v in out if k.startswith('X_')}
+            for g in ('CTX', 'Q5', 'Q7'):
+                if xs.get('F_' + g, theme.q256(kv['F_' + g])) == xs.get('E_' + g, theme.q256(kv['E_' + g])):
+                    bad.append(f'{name}/{st} #{bg[0]:02x} {g}: 256 色下 F 与 E 同号')
+        self.assertGreater(n, 250)
+        self.assertFalse(bad, f'{len(bad)} 处不达标：\n' + '\n'.join(bad[:12]))
+
+    def test_b_lies_between_f_and_e(self):
+        for name, st, bg, neu in list(self.cases())[::7]:
+            kv = dict(self.palette(name, st, bg, neu))
+            for g in ('CTX', 'Q5', 'Q7'):
+                for i in range(3):
+                    lo, hi = sorted((kv['F_' + g][i], kv['E_' + g][i]))
+                    self.assertTrue(lo <= kv['B_' + g][i] <= hi, (name, st, g, i))
+
+    def test_f_more_colourful_and_same_lightness_as_p(self):
+        """F 明度尽量与 P 相同、彩度更高：这样文字色基本不必变（T_BAD 不能因此更粉）。"""
+        for name in THEMES:
+            for st in ('tint', 'cool', 'jewel'):
+                kv = dict(self.palette(name, st, rgb(theme.THEMES[name]['bg']), rgb(theme.THEMES[name]['model'])))
+                for g in ('CTX', 'Q5', 'Q7'):
+                    p, f, e = kv['P_' + g], kv['F_' + g], kv['E_' + g]
+                    self.assertGreater(theme.chroma(f), theme.chroma(p), (name, st, g))
+                    self.assertLess(theme.chroma(e), theme.chroma(f), (name, st, g))
+                    self.assertLessEqual(abs(theme.lab(f)[0] - theme.lab(p)[0]), 3, (name, st, g))
+
+    def test_text_colours_do_not_change_with_gauge(self):
+        """文字色先定、F / E / B 照着它取：同一放法下开关液位，T_ / L_ 逐字节相同。"""
+        n = 0
+        for name, st, bg, neu in list(self.cases())[::3]:
+            on, off = dict(self.palette(name, st, bg, neu)), dict(self.palette(name, st, bg, neu, gauge=False))
+            if any(on[k] != off[k] for k in off if k.startswith('P_')):
+                continue                         # 液位的 ΔE 要求换了放法：不在此列
+            n += 1
+            self.assertEqual({k: v for k, v in on.items() if k[:2] in ('T_', 'L_')},
+                             {k: v for k, v in off.items() if k[:2] in ('T_', 'L_')}, (name, st, bg))
+        self.assertGreater(n, 100)
+
+    def test_tokyo_glass_e_stays_near_p_and_f_leaves_the_background(self):
+        for name in THEMES:
+            bg = rgb(theme.THEMES[name]['bg'])
+            kv = dict(self.palette(name, 'tokyo-glass', bg, bg))
+            for g in ('CTX', 'Q5', 'Q7'):
+                p, f, e = kv['P_' + g], kv['F_' + g], kv['E_' + g]
+                self.assertLessEqual(math.dist(theme.lab(e), theme.lab(p)), 6, (name, g))
+                self.assertGreater(math.dist(theme.lab(f), theme.lab(bg)), math.dist(theme.lab(e), theme.lab(bg)), (name, g))
+
+    def test_gauge_off_outputs_no_gauge_keys_and_equals_pre_gauge(self):
+        """gauge=off：不出 F_/E_/B_（也不出它们的 X_），其余键与「没有液位这段代码」逐字节相同。"""
+        for name, st, bg, neu in list(self.cases())[::5]:
+            off = self.palette(name, st, bg, neu, gauge=False)
+            self.assertFalse([k for k, _ in off if k[:2] in ('F_', 'E_', 'B_') or k[:4] in ('X_F_', 'X_E_', 'X_B_')])
+            with mock.patch.object(theme, 'gauge_colors', lambda *a, **k: []):
+                pre = self.palette(name, st, bg, neu, gauge=True)
+            self.assertEqual(off, pre, (name, st, bg))
+
+    def test_cache_file_gauge_argument_and_header(self):
+        home = make_home('#1e1f29', '#e6e6e6')
+        for arg, want in (('on', 'on'), ('off', 'off'), (None, 'on'), ('bogus', 'on')):
+            out = os.path.join(home, f'g-{arg}.cache')
+            argv = [sys.executable, PATH, 'dracula', out, '12', 'tint', '6'] + ([arg] if arg else [])
+            subprocess.run(argv, env=dict(os.environ, HOME=home), capture_output=True, check=True, timeout=60)
+            with open(out) as f:
+                lines = f.read().splitlines()
+            self.assertEqual(lines[0], f'THEME=dracula/12/tint/{want}/v6', arg)
+            keys = {l.split('=', 1)[0] for l in lines if '=' in l}
+            self.assertEqual({'F_CTX', 'E_Q5', 'B_Q7'} <= keys, want == 'on', arg)
 
 
 class OtherStylesGrayScan(unittest.TestCase):
@@ -410,12 +573,12 @@ class Quantization256Coverage(unittest.TestCase):
         bad, total = [], 0
         for name, st, bg, neu in self.cases():
             out = self.palette(name, st, bg, neu)
-            pills = [theme.xterm_rgb(theme.q256(c)) for k, c in out if k.startswith('P_')]
-            self.assertEqual(len(pills), 8, f'{name}/{st}: 胶囊数不对')
+            self.assertEqual(sum(k.startswith('P_') for k, _ in out), 8, f'{name}/{st}: 胶囊数不对')
             xs = {k[2:]: v for k, v in out if k.startswith('X_')}
+            pills = quantized_pills(out)
             for k, v in out:
                 if k.startswith('X_'):
-                    self.assertIn(k[2:4], ('T_', 'L_'))      # X_ 只给文字键
+                    self.assertIn(k[2:4], ('T_', 'L_', 'F_', 'E_', 'B_'))      # X_ 给文字键，以及液位三色（量化后撞色 / 文字不达标）
                     self.assertIsInstance(v, int)
                     self.assertTrue(16 <= v <= 255, f'{k}={v} 不是合法色号')
                     continue
@@ -452,7 +615,7 @@ class Quantization256Coverage(unittest.TestCase):
         out = self.palette('tokyonight', 'tint', [0xf0, 0xf0, 0xf0], [30, 30, 30])
         kv = dict(out)
         xs = {k[2:]: v for k, v in out if k.startswith('X_')}
-        pills = [theme.xterm_rgb(theme.q256(c)) for k, c in out if k.startswith('P_')]
+        pills = quantized_pills(out)
         for key in ('T_DIR', 'T_GIT', 'T_SEC'):
             self.assertIn(key, xs, f'{key} 应因量化后不达标而带 X_')
             want = theme.lab(kv[key])
@@ -487,7 +650,7 @@ class Quantization256Coverage(unittest.TestCase):
         kv = dict(out)
         xs = {k[2:]: v for k, v in out if k.startswith('X_')}
         self.assertIn('T_WARN', xs, '该组合的 T_WARN 量化后应不达标（前提）')
-        pills = [theme.xterm_rgb(theme.q256(c)) for k, c in out if k.startswith('P_')]
+        pills = quantized_pills(out)
         want_hue = math.degrees(math.atan2(theme.lab(kv['T_WARN'])[2], theme.lab(kv['T_WARN'])[1]))
         cands = []
         for i in range(16, 256):
@@ -509,14 +672,14 @@ class Quantization256Coverage(unittest.TestCase):
         bg = [0x54, 0x54, 0x54]
         out = theme.style_tokens(bg, [230, 230, 230], theme.THEMES['onedark'], 'onedark',
                                  theme.STYLES['tint'], 12)
-        pills = [theme.xterm_rgb(theme.q256(c)) for k, c in out if k.startswith('P_')]
+        xs = {k[2:]: v for k, v in out if k.startswith('X_')}
+        pills = quantized_pills(out)
         best = None
         for i in range(16, 256):
             worst = min(theme.contrast(theme.xterm_rgb(i), p) for p in pills)
             if best is None or worst > best[0]:      # 与 x256_overrides 同规则：平局保留较小色号
                 best = (worst, i)
         self.assertLess(best[0], MIN_TEXT, '该组合本应量化后无解，说明量化实现或色板变了')
-        xs = {k[2:]: v for k, v in out if k.startswith('X_')}
         self.assertEqual(xs['T_NEU'], best[1], '无解时没有取最差对比度最高的色号')
 
 
@@ -556,8 +719,8 @@ class DefaultPlacementUnchanged(unittest.TestCase):
                         if any(math.dist(theme.lab(dict(want)['P_NEU']), theme.lab(b)) < MIN_PILL_DE
                                for b in (bg, theme_bg)):
                             continue  # 旧表面色不可辨，应保住可辨距离
-                    if theme._style_worst(want) < 0:
-                        continue                     # 默认放法不达标：本来就该换放法
+                    if theme._style_worst(want) < 0 or theme._gauge_worst(want, (bg, theme_bg)) < 0:
+                        continue                     # 默认放法不达标（含液位的 ΔE）：本来就该换放法
                     checked += 1
                     for k, c in want:
                         if kv.get(k) != c:
@@ -595,7 +758,7 @@ class AutoDetect(unittest.TestCase):
                            'Background Color': comp('#101010'), 'Foreground Color': comp('#e0e0e0')})
         lines = run_theme(home)
         self.assertIsNotNone(lines, 'plist 损坏时没写出色板（异常逃出了回落分支）')
-        self.assertEqual(lines[0], 'THEME=auto/12/tint/v5')
+        self.assertEqual(lines[0], 'THEME=auto/12/tint/on/v6')
         self.assertIn('NAME=tokyonight', lines)
         self.assertIn('P_NEU', dict(l.split('=', 1) for l in lines if '=' in l))
 
@@ -620,7 +783,7 @@ class AutoDetect(unittest.TestCase):
             env.pop('LC_TERMINAL', None)              # 外层终端的 LC_TERMINAL 会漏进来
             if lc_terminal:
                 env['LC_TERMINAL'] = lc_terminal
-            subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '5'],
+            subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '6'],
                            env=env, capture_output=True, check=False, timeout=60)
             with open(out) as f:
                 lines = f.read().split('\n')
@@ -643,7 +806,7 @@ class AutoDetect(unittest.TestCase):
                 f.write('#!/bin/sh\necho ' + ('Dark' if want_dark else 'Light') + '\n')
             os.chmod(os.path.join(fake, 'defaults'), 0o755)
             out = os.path.join(home, 'auto-tint.cache')
-            subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '5'],
+            subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '6'],
                            env=dict(os.environ, HOME=home, TERM_PROGRAM='iTerm.app', ITERM_PROFILE='Split',
                                     PATH=fake + os.pathsep + os.environ['PATH']),
                            capture_output=True, check=False, timeout=60)
@@ -657,12 +820,12 @@ class AutoDetect(unittest.TestCase):
         prof['Foreground Color'] = {'Red Component': -0.05, 'Green Component': 1.08, 'Blue Component': 0.8}
         home = iterm_home(prof, guid='G-P3')
         out = os.path.join(home, 'p3.cache')
-        subprocess.run([sys.executable, PATH, 'auto', out, 'notanint', 'tint', '5'],
+        subprocess.run([sys.executable, PATH, 'auto', out, 'notanint', 'tint', '6'],
                        env=dict(os.environ, HOME=home, TERM_PROGRAM='iTerm.app', ITERM_PROFILE='P3'),
                        capture_output=True, check=False, timeout=60)
         with open(out) as f:
             lines = f.read().splitlines()
-        self.assertTrue(lines[0].startswith('THEME=auto/12/tint/v5'))
+        self.assertTrue(lines[0].startswith('THEME=auto/12/tint/on/v6'))
         for l in lines:
             k, _, v = l.partition('=')
             if k[:2] in ('P_', 'T_', 'L_'):
@@ -683,12 +846,12 @@ class Encoding(unittest.TestCase):
         env = dict(os.environ, HOME=home, LC_ALL='C', PYTHONCOERCECLOCALE='0', PYTHONUTF8='0')
         for k in ('TERM_PROGRAM', 'LC_TERMINAL', 'PYTHONIOENCODING'):
             env.pop(k, None)
-        r = subprocess.run([sys.executable, PATH, '主题', out, '12', 'tint', '5'],
+        r = subprocess.run([sys.executable, PATH, '主题', out, '12', 'tint', '6'],
                            env=env, capture_output=True, timeout=60)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b'', b''))
         with open(out, 'rb') as f:
             lines = f.read().split(b'\n')
-        self.assertEqual(lines[:2], [b'THEME=' + os.fsencode('主题') + b'/12/tint/v5', b'NAME=tokyonight'])
+        self.assertEqual(lines[:2], [b'THEME=' + os.fsencode('主题') + b'/12/tint/on/v6', b'NAME=tokyonight'])
         self.assertTrue(all(l.isascii() for l in lines[1:]), '首行之外出现了非 ASCII 内容')
 
 

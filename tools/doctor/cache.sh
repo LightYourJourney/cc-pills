@@ -79,7 +79,8 @@ else
   line=${line//[[:cntrl:]]/}                       # 与渲染侧约束 16 一致：别把控制字符打上屏
   want=$F_theme_want
   # 装着旧副本（COPY_OLD）时色板是它按自己的格式版本写的：只比主题 / 彩度 / 风格
-  [ "$COPY_OLD" = 1 ] && { line=${line%/v*}; want=${want%/v*}; }
+  # （首行的 gauge 段在版本号前面：旧副本没有这一段，一并剥掉再比）
+  [ "$COPY_OLD" = 1 ] && { line=${line%/v*}; want=${want%/v*}; line=${line%/on}; line=${line%/off}; want=${want%/on}; want=${want%/off}; }
   if [ "$line" != "$want" ]; then
     if [ "$COLOUR_OK" = 1 ]; then
       res WARN 缓存/色板 "首行是「${line}」，与当前配置不符（期望 ${want}）；仍按旧色板上色，后台会重算" \
@@ -457,7 +458,7 @@ if [ "$SLT_OK" = 1 ]; then
       res WARN 缓存/退避 "色板生成上次失败（$(( NOW - ft ))s 前）；当前色板缓存有效，渲染不受影响，后台按 THEME_TTL 重试"
     else
       res WARN 缓存/退避 "色板生成上次失败（$(( NOW - ft ))s 前），且没有可用色板：整行无色，后台按 THEME_TTL 重试" \
-        "手工重跑看报错：python3 \"$DEST/statusline-theme.py\" $C_THEME /tmp/palette.txt $C_CHROMA $C_STYLE ${F_theme_want##*/v}"
+        "手工重跑看报错：python3 \"$DEST/statusline-theme.py\" $C_THEME /tmp/palette.txt $C_CHROMA $C_STYLE ${F_theme_want##*/v} ${F_gauge:-on}"
     fi
   fi
 fi
