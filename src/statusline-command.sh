@@ -715,8 +715,16 @@ if [ "${1:-}" = "--refresh" ]; then
     if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -d "$lock" ]; }; then
       rm -f "$lock" 2>/dev/null
     else
-      lt=$(mtime "$lock"); [ -n "$lt" ] || lt=$now; not_future "$lt" lt
-      [ $((now - lt)) -lt "$LOCK_STALE" ] && exit 0
+      lt=$(mtime "$lock")
+      [ -n "$lt" ] || exit 0   # 锁可能刚被释放，留给下一轮
+      # 争锁可能跨秒，不能拿本轮开头的 now 判断刚建的锁。近未来也当新锁，
+      # 只有明显的时钟回拨才走原先的超时恢复。
+      printf -v lock_now '%(%s)T' -1
+      if [ "$lt" -gt "$lock_now" ]; then
+        [ $((lt - lock_now)) -le 2 ] && exit 0
+        lt=0
+      fi
+      [ $((lock_now - lt)) -lt "$LOCK_STALE" ] && exit 0
       rm -f "$lock/owner" 2>/dev/null; rmdir "$lock" 2>/dev/null
     fi
     mkdir "$lock" 2>/dev/null || exit 0
