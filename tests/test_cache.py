@@ -1830,6 +1830,48 @@ class ProfileIsolation(unittest.TestCase):
             self.assertEqual(os.listdir(os.path.join(target, os.path.basename(nested))), [],
                              '刷新把缓存写进了符号链接目标')
 
+    def test_private_dir_is_created_only_where_allowed(self):
+        """refresh 与 --history 共用一套建目录规则：显式根且 scoped 时父根不安全（符号链接）就不建；
+        显式根且不 scoped 时绝不建（--history 以 1 退出）；默认根缺失则刷新建成 0700，--history 不建也不退出。"""
+        with Sandbox() as sb:
+            cfg = os.path.join(sb.home, 'profile')
+            os.makedirs(cfg)
+            target = os.path.join(sb.dir, 'target')
+            os.makedirs(target, mode=0o700)
+            link = os.path.join(sb.dir, 'linkroot')
+            os.symlink(target, link)
+            base = {k: v for k, v in sb.env.items() if k not in ('CLAUDE_SL_TMP', 'CLAUDE_CONFIG_DIR')}
+            run = lambda env, *args: subprocess.run(['bash', SCRIPT, *args], env=env, capture_output=True,
+                                                    text=True, timeout=30)
+            # 显式 + scoped + 父根是符号链接：刷新与 --history 都不在目标里建 profile 子目录
+            env = dict(base, CLAUDE_SL_TMP=link, CLAUDE_CONFIG_DIR=cfg)
+            for args in (('--refresh', sb.repo, '-', 'same'), ('--history', 'prices')):
+                r = run(env, *args)
+                self.assertEqual(os.listdir(target), [], f'{args[0]} 在不安全的父根下建了目录')
+            self.assertEqual(r.returncode, 1)
+            # 显式 + scoped + 父根安全：两者都建 0700
+            safe = os.path.join(sb.dir, 'safe')
+            os.makedirs(safe, mode=0o700)
+            env = dict(base, CLAUDE_SL_TMP=safe, CLAUDE_CONFIG_DIR=cfg)
+            self.assertEqual(run(env, '--history', 'prices').returncode, 0)
+            (child,) = os.listdir(safe)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(safe, child)).st_mode), 0o700)
+            # 显式 + 不 scoped：目录不存在就不建
+            gone = os.path.join(sb.dir, 'gone')
+            env = dict(base, CLAUDE_SL_TMP=gone, HOME=sb.home)
+            self.assertEqual(run(env, '--refresh', sb.repo, '-', 'same').returncode, 0)
+            self.assertEqual(run(env, '--history', 'prices').returncode, 1)
+            self.assertFalse(os.path.exists(gone))
+            # 默认根缺失：刷新建成 0700，--history 不建也不退出
+            tmp = os.path.join(sb.dir, 'tmpdir')
+            os.makedirs(tmp, mode=0o700)
+            env = dict(base, TMPDIR=tmp, HOME=sb.home)
+            root = os.path.join(tmp, f'claude-sl-{os.getuid()}')
+            self.assertEqual(run(env, '--history', 'prices').returncode, 0)
+            self.assertFalse(os.path.exists(root))
+            self.assertEqual(run(env, '--refresh', sb.repo, '-', 'same').returncode, 0)
+            self.assertEqual(stat.S_IMODE(os.stat(root).st_mode), 0o700)
+
     def test_explicit_cache_history_works_before_profile_directory_exists(self):
         """自定义配置目录 + 显式 CLAUDE_SL_TMP：profile 子目录尚未被刷新创建时，
         --history 也要能读/清本地记录，而不是静默以 1 退出。"""

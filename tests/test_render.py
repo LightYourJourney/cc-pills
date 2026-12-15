@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import unittest
 
@@ -1899,6 +1900,249 @@ class Facts(unittest.TestCase):
             self.assertIn('pill_chroma', f_['conf_bad'])
             self.assertIn('ctx_bad', f_['conf_bad'])
             self.assertEqual(f_['pill_chroma'], '12')
+
+
+RELAY = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+
+
+class RelayDayColour(unittest.TestCase):
+    """日预算 / 供应商日限额：颜色看当前已用百分比（r_today / r_limit），不只靠后台缓存的等级。"""
+
+    def paint(self, sb, text, today='17', limit='20', cols=220, extra_env=None, **tok):
+        sb.write_tok('d', rcost='4.20', rtoday=today, rlimit=limit, **tok)
+        return color_of(sb.render(sb.stdin('d'), cols, env=dict(RELAY, **(extra_env or {}))), text)
+
+    def test_used_at_bad_at_stays_red_whatever_the_cached_level(self):
+        with Sandbox() as sb:
+            bad, plain = sb.theme()['T_BAD'], sb.theme()['T_NEU']
+            for name, tok in (('high', dict(dlv='high')),
+                              ('偏快', dict(dlv='warn', dout='risk')),
+                              ('预测过期', dict(dlv='high', dout='3h10m', deta=str(sb.now - 10))),
+                              ('无等级', {})):
+                self.assertEqual(self.paint(sb, '$17.00/$20.00', **tok), bad, name)
+            self.assertEqual(self.paint(sb, '$5.00/$20.00', today='5', dlv='ok'), plain)
+            self.assertEqual(self.paint(sb, '$5.00/$20.00', today='5', dlv='warn', dout='risk'), plain,
+                             '低于 bad_at 时「偏快」只让 out 变黄，百分比保持原色')
+
+    def test_percentage_is_floored_and_follows_bad_at_and_crit_at(self):
+        with Sandbox(conf_extra='bad_at = 50\ncrit_at = 90') as sb:
+            t = sb.theme()
+            for today, limit, want in (('10', '20', t['T_BAD']), ('9.9999', '20', t['T_NEU']),
+                                       ('19', '20', t['T_CRIT']), ('25', '20', t['T_CRIT'])):
+                self.assertEqual(self.paint(sb, f'/${float(limit):.2f}', today=today, limit=limit), want,
+                                 f'{today}/{limit}')
+
+    def test_unusable_amounts_keep_the_old_behaviour(self):
+        with Sandbox() as sb:
+            plain = sb.theme()['T_NEU']
+            # 限额为 0、金额格式不对、位数过长：不猜百分比，按缓存等级（这里无等级 → 普通色）
+            for today, limit in (('17', '0'), ('17', '0.0000'), ('1e+1', '20'), ('1.2.3', '20'),
+                                 ('9' * 13, '20')):
+                sb.write_tok('d', rcost='4.20', rtoday=today, rlimit=limit)
+                out = sb.render(sb.stdin('d'), env=RELAY)
+                self.assertNotIn('Traceback', out)
+                for seg in re.findall(r'\$[0-9.]+/\$[0-9.]+', strip(out)):
+                    self.assertEqual(color_of(out, seg), plain, f'{today}/{limit}')
+
+    def test_red_day_limit_is_never_dropped_at_narrow_widths(self):
+        with Sandbox() as sb:
+            def shown(cols, today, **kw):
+                sb.write_tok('d', rcost='4.20', rtoday=today, rlimit='20', **kw)
+                return '/$20.00' in strip(sb.render(sb.stdin('d'), cols, env=RELAY))
+            squeezed = [c for c in range(30, 140) if not shown(c, '5', dlv='ok')]
+            self.assertTrue(squeezed, '前提：普通状态下窄宽度会丢掉日限额')
+            for c in squeezed:
+                for name, kw in (('high', dict(dlv='high')), ('偏快', dict(dlv='warn', dout='risk')),
+                                 ('无等级', {})):
+                    self.assertTrue(shown(c, '17', **kw), f'{name} C={c} 红色日限额被丢弃')
+
+
+def zoneinfo_works(name='Asia/Taipei'):
+    r = subprocess.run(['python3', '-I', '-c', 'import sys, zoneinfo; zoneinfo.ZoneInfo(sys.argv[1])', name],
+                       capture_output=True, timeout=30)
+    return r.returncode == 0
+
+
+class PriceConfigValues(unittest.TestCase):
+    """model_price_at 的时间与 budget_timezone 要真实存在：外形对但日期 / 时区不存在的值进 conf_bad，
+    否则诊断报 PASS，而计价助手会因它整体报错。"""
+    GOOD_TS = ('2028-02-29T00:00:00Z', '2000-02-29T12:00:00Z', '2026-12-31T23:59:59+23:59',
+               '2026-01-01T00:00:00-05:30', '1970-01-01T00:00:00Z', '2026-04-30T00:00:00Z')
+    BAD_TS = ('2026-02-30T00:00:00Z', '2027-02-29T00:00:00Z', '2100-02-29T00:00:00Z', '2026-13-01T00:00:00Z',
+              '2026-00-10T00:00:00Z', '2026-01-00T00:00:00Z', '2026-04-31T00:00:00Z', '2026-01-32T00:00:00Z',
+              '2026-01-01T24:00:00Z', '2026-01-01T23:60:00Z', '2026-01-01T23:59:60Z',
+              '2026-01-01T00:00:00+24:00', '2026-01-01T00:00:00-00:60', '1969-12-31T23:59:59Z',
+              '2026-11-31T00:00:00Z')
+
+    def conf_facts(self, sb, text, env=None):
+        with open(os.path.join(sb.cfg, 'claude-statusline.conf'), 'a') as f:
+            f.write('\n' + text + '\n')
+        return facts(sb, env)[0]
+
+    def test_calendar_and_clock_checks_for_price_dates(self):
+        with Sandbox() as sb:
+            conf = os.path.join(sb.cfg, 'claude-statusline.conf')
+            with open(conf) as f:
+                base = f.read()
+            for ts in self.GOOD_TS + self.BAD_TS:
+                with open(conf, 'w') as f:
+                    f.write(base + f'\nmodel_price_at = {ts},m1,1,2,3,4,5\n')
+                got = facts(sb)[0]['conf_bad']
+                self.assertEqual(got, '' if ts in self.GOOD_TS else 'model_price_at', ts)
+
+    def test_leading_zero_fields_are_decimal(self):
+        """08 / 09 不能当八进制：月 08、日 09、时 08 都是合法的十进制。"""
+        with Sandbox() as sb:
+            got = self.conf_facts(sb, 'model_price_at = 2026-08-09T08:09:08+08:09,m1,1,2,3,4,5')
+            self.assertEqual(got['conf_bad'], '')
+
+    def test_bad_timezone_is_reported_in_facts_but_rendering_keeps_it(self):
+        if not zoneinfo_works():
+            self.skipTest('本机 python3 没有 zoneinfo 或时区库')
+        with Sandbox() as sb:
+            self.assertEqual(self.conf_facts(sb, 'budget_timezone = Asia/Taipei')['conf_bad'], '')
+        with Sandbox() as sb:
+            self.assertEqual(self.conf_facts(sb, 'budget_timezone = Asia/Nowhere')['conf_bad'], 'budget_timezone')
+        with Sandbox() as sb:        # 外形本来就不合法时不重复记
+            got = self.conf_facts(sb, 'budget_timezone = Asia/Nowhere\nbudget_timezone = bad zone!')
+            self.assertEqual(got['conf_bad'].split(), ['budget_timezone'])
+
+    def test_timezone_is_not_judged_without_python(self):
+        with Sandbox() as sb:
+            with open(os.path.join(sb.cfg, 'claude-statusline.conf'), 'a') as f:
+                f.write('\nbudget_timezone = Asia/Nowhere\n')
+            empty = os.path.join(sb.dir, 'empty-path')
+            os.makedirs(empty)
+            bash = shutil.which('bash')
+            f_, r = run_facts(SCRIPT, dict(sb.env, PATH=empty), bash)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(f_['conf_bad'], '')
+
+
+class CostKeyDigest(unittest.TestCase):
+    """cost_key 把价格 / 预算 / 时区配置摘要成缓存键：任何字段变化都要换键，渲染与刷新两侧必须同键。
+    用桩替换 token 助手，直接读到刷新传给它的 local=<键>。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp(prefix='ccpills-key-')
+        cls.src = os.path.join(cls.root, 'src')
+        shutil.copytree(os.path.dirname(SCRIPT), cls.src)
+        with open(os.path.join(cls.src, 'statusline-tokens.py'), 'w') as f:
+            f.write("import os, sys\n"
+                    "args = sys.argv[3:]\n"
+                    "key = next(a[6:] for a in args if a.startswith('local='))\n"
+                    "open(os.path.join(os.environ['CLAUDE_SL_TMP'], 'args.txt'), 'w').write('\\n'.join(args))\n"
+                    "print('TOK=' + next(a[4:] for a in args if a.startswith('fmt=')))\n"
+                    "print('rcost=5')\nprint('rsource=' + key)\nprint('tp=x')\n")
+        cls.script = os.path.join(cls.src, os.path.basename(SCRIPT))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def run_refresh(self, sb, conf):
+        """把 conf 追加进配置并跑一次刷新，返回助手拿到的参数。"""
+        with open(os.path.join(sb.cfg, 'claude-statusline.conf'), 'a') as f:
+            f.write('\n' + conf + '\n')
+        for name in os.listdir(sb.tmp):
+            if name.startswith(('claude-sl-skip-', 'claude-sl-tok-', 'args.txt')):
+                os.remove(os.path.join(sb.tmp, name))
+        tp = os.path.join(sb.dir, 'transcript.jsonl')
+        open(tp, 'w').close()
+        env = dict(sb.env, ANTHROPIC_BASE_URL='https://relay.example')
+        r = subprocess.run(['bash', self.script, '--refresh', sb.repo, tp, 'k1', 'relay'], env=env,
+                           capture_output=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(sb.tmp, 'args.txt')) as f:
+            args = f.read().split('\n')
+        return args
+
+    def key_of(self, conf):
+        with Sandbox() as sb:
+            args = self.run_refresh(sb, conf)
+            return next(a[6:] for a in args if a.startswith('local='))
+
+    def test_key_shape_and_default(self):
+        k = self.key_of('model_price = m1,1,2,3,4,5')
+        self.assertRegex(k, r'^local[0-9a-f]{16}$')
+        self.assertEqual(self.key_of(''), 'local')
+
+    def test_every_field_and_ordering_changes_the_key(self):
+        base = ('model_price = m1,1,2,3,4,5\nmodel_price = m2,5,4,3,2,1\n'
+                'model_price_at = 2026-01-01T00:00:00Z,m1,9,9,9,9,9\ndaily_budget_usd = 20\n'
+                'budget_timezone = Asia/Taipei\n')
+        keys = {'base': self.key_of(base)}
+        variants = {
+            'name': base.replace('m1,1,2', 'm3,1,2'), 'price digit': base.replace('1,2,3,4,5', '1,2,3,4,6'),
+            'swap rows': base.replace('model_price = m1,1,2,3,4,5\nmodel_price = m2,5,4,3,2,1\n',
+                                      'model_price = m2,5,4,3,2,1\nmodel_price = m1,1,2,3,4,5\n'),
+            'date': base.replace('2026-01-01', '2026-01-02'), 'dated price': base.replace('9,9,9,9,9', '9,9,9,9,8'),
+            'budget': base.replace('= 20', '= 21'), 'zone': base.replace('Taipei', 'Tokyo'),
+            'drop one': base.replace('model_price = m2,5,4,3,2,1\n', ''),
+            'at sign in name': base.replace('m1,1,2', 'm@1,1,2'), 'dot in name': base.replace('m1,1,2', 'm.1,1,2'),
+            'move across fields': base.replace('daily_budget_usd = 20\n', '').replace('Asia/Taipei', 'Asia/Taipei2')
+        }
+        for name, conf in variants.items():
+            keys[name] = self.key_of(conf)
+        self.assertEqual(len(set(keys.values())), len(keys), keys)
+
+    def test_leading_and_trailing_zeros_are_distinct(self):
+        ks = {self.key_of(f'model_price = m1,{x},2,3,4,5') for x in ('1', '01', '1.0', '001', '1.00', '10')}
+        self.assertEqual(len(ks), 6)
+        ks = {self.key_of(f'daily_budget_usd = {x}') for x in ('1', '1.0', '1.00', '10', '100', '0.10')}
+        self.assertEqual(len(ks), 6)
+
+    def test_escaped_characters_cannot_impersonate_each_other(self):
+        """转义是单射的：某字符及其转义写法（. → @1、- → @5 …）、不同标点之间都不能得到同一个键。"""
+        names = ['m' + c for c in './:+-@'] + ['m@0', 'm@1', 'm@2', 'm@3', 'm@4', 'm@5', 'm@@1', 'm@01']
+        keys = {n: self.key_of(f'model_price = {n},1,2,3,4,5') for n in names}
+        self.assertEqual(len(set(keys.values())), len(names), keys)
+
+    def test_trailing_block_leading_zero_does_not_collide(self):
+        """末块 'Z' 与 '0Z' 按 base-64 取值相等，要靠混入长度区分。"""
+        self.assertNotEqual(self.key_of('budget_timezone = aaaaZ'), self.key_of('budget_timezone = aaaa0Z'))
+
+    def test_long_configs_stay_distinct_in_every_block_position(self):
+        rows = ''.join(f'model_price = model-{i:03d}-x,1,2,3,4,5\n' for i in range(100))
+        base = self.key_of(rows)
+        seen = {base}
+        for pos in (0, 9, 10, 11, 49, 50, 99):
+            # 改某一行里的一位数字
+            lines = rows.splitlines()
+            lines[pos] = lines[pos].replace(',1,2', ',1,3')
+            seen.add(self.key_of('\n'.join(lines) + '\n'))
+        self.assertEqual(len(seen), 8)
+
+    def test_render_and_refresh_agree_on_the_key(self):
+        conf = ('model_price = m1,1,2,3,4,5\nmodel_price_at = 2026-01-01T00:00:00Z,m1,9,9,9,9,9\n'
+                'daily_budget_usd = 20\nbudget_timezone = Asia/Taipei\n')
+        with Sandbox() as sb:
+            self.run_refresh(sb, conf)
+            out = strip(subprocess.run(['bash', self.script], input=json.dumps(sb.stdin('k1')), text=True,
+                                       capture_output=True, timeout=60, env=dict(
+                                           sb.env, COLUMNS='220', ANTHROPIC_BASE_URL='https://relay.example')).stdout)
+            self.assertIn('$5.00', out)
+        with Sandbox() as sb:       # 对照：配置变了，旧缓存不再沿用
+            self.run_refresh(sb, conf)
+            with open(os.path.join(sb.cfg, 'claude-statusline.conf'), 'a') as f:
+                f.write('daily_budget_usd = 21\n')
+            out = strip(subprocess.run(['bash', self.script], input=json.dumps(sb.stdin('k1')), text=True,
+                                       capture_output=True, timeout=60, env=dict(
+                                           sb.env, COLUMNS='220', ANTHROPIC_BASE_URL='https://relay.example')).stdout)
+            self.assertNotIn('$5.00', out)
+
+    def test_bad_date_line_is_ignored_and_other_prices_still_apply(self):
+        good = 'model_price_at = 2026-01-01T00:00:00Z,m1,9,9,9,9,9\nmodel_price = m2,1,2,3,4,5\n'
+        bad = 'model_price_at = 2026-02-30T00:00:00Z,m3,1,1,1,1,1\n'
+        self.assertEqual(self.key_of(bad + good), self.key_of(good))
+        self.assertNotEqual(self.key_of(good), self.key_of(''))
+
+    def test_bad_timezone_still_reaches_the_pricing_helper(self):
+        """渲染不把错误时区悄悄忽略（那样日界会静默换成别的）：照旧交给助手，由诊断提示。"""
+        with Sandbox() as sb:
+            args = self.run_refresh(sb, 'budget_timezone = Asia/Nowhere\ndaily_budget_usd = 20')
+            self.assertIn('zone=Asia/Nowhere', args)
 
 
 if __name__ == '__main__':

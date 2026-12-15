@@ -245,6 +245,23 @@ DATED_PRICES=""
 BUDGET_ZONE=""
 PRICE_RE='^[A-Za-z0-9_./:@+-]+(,[0-9]{1,6}(\.[0-9]{1,9})?){5}$'
 BUDGET_RE='^[0-9]{1,6}(\.[0-9]{1,2})?$'
+# 价格生效时间必须是真实时刻（只查外形会放过 2026-02-30，计价助手遇到它整体报错）：
+# 年 ≥ 1970、日不超过当月天数（含闰年）、时 ≤ 23、分秒 ≤ 59、UTC 偏移 ≤ 23:59。纯内建，bash 3.2 可跑。
+valid_ts() {
+  local re='^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(Z|[+-]([0-9]{2}):([0-9]{2}))$'
+  local y mo d dim
+  [[ $1 =~ $re ]] || return 1
+  y=$((10#${BASH_REMATCH[1]})); mo=$((10#${BASH_REMATCH[2]})); d=$((10#${BASH_REMATCH[3]}))
+  [ "$y" -ge 1970 ] && [ "$mo" -ge 1 ] && [ "$mo" -le 12 ] || return 1
+  case $mo in
+    2) dim=28; (( y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) )) && dim=29 ;;
+    4|6|9|11) dim=30 ;;
+    *) dim=31 ;;
+  esac
+  [ "$d" -ge 1 ] && [ "$d" -le "$dim" ] || return 1
+  [ $((10#${BASH_REMATCH[4]})) -le 23 ] && [ $((10#${BASH_REMATCH[5]})) -le 59 ] && [ $((10#${BASH_REMATCH[6]})) -le 59 ] || return 1
+  [ -z "${BASH_REMATCH[8]}" ] || { [ $((10#${BASH_REMATCH[8]})) -le 23 ] && [ $((10#${BASH_REMATCH[9]})) -le 59 ]; }
+}
 
 # ── 默认降级序列（逐项裁定去留的产物，见 docs/DECISIONS.md）────────────────
 # 宽度不够时从前往后逐步执行，放得下即停。每步一个动作：
@@ -284,7 +301,7 @@ if [ -f "$SL_CONF" ] && [ -r "$SL_CONF" ]; then
       budget_timezone)
         if [[ $v =~ ^[a-zA-Z0-9_+/.-]+$ && $v != /* && $v != *..* ]]; then BUDGET_ZONE=$v; else CONF_BAD="$CONF_BAD $k"; fi ;;
       model_price_at)
-        if [[ ${v%%,*} =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$ && ${v#*,} =~ $PRICE_RE ]] && [ "${#v}" -le 1140 ] && [ "${#DATED_PRICES}" -lt 32000 ]; then
+        if valid_ts "${v%%,*}" && [[ ${v#*,} =~ $PRICE_RE ]] && [ "${#v}" -le 1140 ] && [ "${#DATED_PRICES}" -lt 32000 ]; then
           DATED_PRICES="${DATED_PRICES}${v};"
         else CONF_BAD="$CONF_BAD $k"; fi ;;
       model_price)
@@ -348,15 +365,23 @@ if [ "$scope" != "$HOME/.claude" ]; then
   if [ -z "${CLAUDE_SL_TMP:-}" ] || [ "$base_safe" = 1 ]; then root_ok "$SLT" && SLT_OK=1; fi
 fi
 
+# 缺失的私有根（默认根 / profile 子目录）按需创建（0700）。显式 CLAUDE_SL_TMP 且 scoped 时，父根必须先过
+# root_ok，免得借嵌套 profile 目录绕过检查；显式且不 scoped 时绝不创建（那是调用方自己的目录）。
+ensure_slt_dir() {
+  [ "$SLT_OK" = 1 ] && return 0
+  if [ -n "${CLAUDE_SL_TMP:-}" ]; then
+    [ "$scoped" = 1 ] && root_ok "${SLT%/*}" || return 0
+  fi
+  mkdir -m 700 "$SLT" 2>/dev/null
+  root_ok "$SLT" && SLT_OK=1
+}
+
 DATA_ROOT="$scope/.cc-pills"
 if [ -n "${CLAUDE_SL_TMP:-}" ]; then DATA_ROOT="$SLT/usage"; fi
 if [ "${1:-}" = --history ]; then
   if [ -n "${CLAUDE_SL_TMP:-}" ]; then
     # profile 子目录由刷新按需创建；--history 首次调用（尚未刷新）同样创建，而不是静默退出
-    if [ "$SLT_OK" != 1 ] && [ "$scoped" = 1 ] && root_ok "${SLT%/*}"; then
-      mkdir -m 700 "$SLT" 2>/dev/null
-      root_ok "$SLT" && SLT_OK=1
-    fi
+    ensure_slt_dir
     [ "$SLT_OK" = 1 ] || exit 1
   fi
   exec python3 -I "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" "${2:-prices}"
@@ -562,6 +587,19 @@ if [ "${1:-}" = --facts ]; then
   facts_line jq_min "$JQ_MIN"
   facts_line conf "$SL_CONF"
   facts_line conf_readable "$CONF_READ"
+  # 时区名外形合法不等于存在：只在这里核实（渲染路径不增加进程）。没有 python3 或 zoneinfo 时不判
+  if [ -n "$BUDGET_ZONE" ] && [[ " $CONF_BAD " != *" budget_timezone "* ]] && command -v python3 >/dev/null 2>&1; then
+    python3 -I -c 'import sys
+try:
+    import zoneinfo
+except ImportError:
+    sys.exit(0)
+try:
+    zoneinfo.ZoneInfo(sys.argv[1])
+except Exception:
+    sys.exit(3)' "$BUDGET_ZONE" >/dev/null 2>&1
+    [ $? -eq 3 ] && CONF_BAD="$CONF_BAD budget_timezone"
+  fi
   facts_line conf_unknown "${CONF_UNKNOWN# }"
   facts_line conf_bad "${CONF_BAD# }"
   facts_line theme "$THEME"
@@ -629,11 +667,31 @@ git_data() {
   printf '%s\t%s\t%s' "${root:--}" "${branch:--}" "${status:--}"
 }
 
+# cost_key 专用的按块摘要：单价配置多时 fnv64 逐字符每帧要上百毫秒。
+# 配置字符只有 . / : + - , ; |（配置正则保证）；把它们与 @ 单射地转义成 @0..@8（@ 后恒跟一位数字），
+# 剩下的全是 base-64 数字集 0-9a-zA-Z@_，每 10 个字符 = 60 位，用 64# 取一个整数混进状态
+# （异或再乘 FNV 素数），最后混入长度，免得末块的前导零有歧义。结果写入 PK（16 位十六进制）。
+cost_digest() {
+  local LC_ALL=C s=$1 h=-3750763034362895579 i j n seg
+  s=${s//"@"/@0}; s=${s//"."/@1}; s=${s//"/"/@2}; s=${s//":"/@3}; s=${s//"+"/@4}
+  s=${s//"-"/@5}; s=${s//","/@6}; s=${s//";"/@7}; s=${s//"|"/@8}
+  if [[ $s == *[!0-9a-zA-Z@_]* ]]; then fnv64 "$1"; return; fi   # 不该出现；出现了也不把它当算术表达式
+  n=${#s}
+  for (( j = 0; j < n; j += 500 )); do      # ${s:i:10} 对长串是 O(n)：先切 500 字符的段，段内再按块取
+    seg=${s:j:500}
+    for (( i = 0; i < ${#seg}; i += 10 )); do
+      h=$(( (h ^ 64#${seg:i:10}) * 1099511628211 ))
+    done
+  done
+  h=$(( (h ^ n) * 1099511628211 ))
+  printf -v PK '%016x' "$h"
+}
+
 # 跨来源或调价时不沿用上次的金额与预测。默认配置不需要计算摘要。
 cost_key() {
   COST_KEY=$COST_SOURCE
   if [ "$COST_SOURCE" = local ] && [ -n "$MODEL_PRICES$DAILY_BUDGET$DATED_PRICES$BUDGET_ZONE" ]; then
-    fnv64 "$MODEL_PRICES|$DAILY_BUDGET|$DATED_PRICES|$BUDGET_ZONE"
+    cost_digest "$MODEL_PRICES|$DAILY_BUDGET|$DATED_PRICES|$BUDGET_ZONE"
     COST_KEY=local$PK
   fi
 }
@@ -645,11 +703,7 @@ if [ "${1:-}" = "--refresh" ]; then
   session_key "$sid"
   # 私有缓存目录：默认位置不存在则创建（0700）；已存在但不是我们的就整轮放弃写缓存。
   # 显式 CLAUDE_SL_TMP 也要求目录存在且属于本人（预览 / 测试会自己建好）。
-  if [ -n "$SLT" ] && [ "$SLT_OK" != 1 ] && { [ "$scoped" = 1 ] || [ -z "${CLAUDE_SL_TMP:-}" ]; } \
-     && { [ "$scoped" = 0 ] || [ -z "${CLAUDE_SL_TMP:-}" ] || root_ok "${SLT%/*}"; }; then
-    mkdir -m 700 "$SLT" 2>/dev/null
-    root_ok "$SLT" && SLT_OK=1
-  fi
+  ensure_slt_dir
   [ "$SLT_OK" = 1 ] || exit 0
   [ -z "${CLAUDE_SL_TMP:-}" ] && chmod 700 "$SLT" 2>/dev/null
   # 约束 9：同会话刷新互斥；残锁（被杀进程遗留）超时后清除再抢
@@ -1425,6 +1479,18 @@ pl() {
   else R=PRI; fi
 }
 al() { [ "$1" = bad ] && R=CRIT || R=WARN; }
+# day_pct <已用> <限额> → 全局 DPCT：当前已用百分比（向下取整）；日预算 / 日限额没有 stdin 百分比，
+# 只能由助手写出的十进制金额自算。统一成 4 位小数的整数再乘除（整数部分 ≤ 12 位，×100 不溢出 64 位）；
+# 格式不对或限额为 0 留空，颜色退回按缓存等级
+day_pct() {
+  local re='^([0-9]{1,12})(\.([0-9]{1,9}))?$' a b f
+  DPCT=""
+  [[ $1 =~ $re ]] || return 0
+  f=${BASH_REMATCH[3]}0000; a=$((10#${BASH_REMATCH[1]} * 10000 + 10#${f:0:4}))
+  [[ $2 =~ $re ]] || return 0
+  f=${BASH_REMATCH[3]}0000; b=$((10#${BASH_REMATCH[1]} * 10000 + 10#${f:0:4}))
+  [ "$b" -gt 0 ] && DPCT=$((a * 100 / b))
+}
 # risky <等级> [已用%]：有风险（会提前用完 / 已用 ≥ BAD_AT / 很快用完）→ 真
 risky() { case "$1" in warn|high|bad) return 0 ;; esac; [ -n "${2:-}" ] && [ "$2" -ge "$BAD_AT" ]; }
 # outtxt <用完倒计时> → 全局 OT：「用尽」原样，其余加 out 前缀
@@ -1511,9 +1577,10 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
     t1=$MONEY; money "$r_limit"
     if [ -n "$t1" ] && [ "$r_gest" = estimate ] && [[ $r_source == local* ]]; then t1="~$t1"; fi
     if [ -n "$t1" ] && [ -n "$MONEY" ] && { [ -z "$sp" ] || [[ $r_source == local* ]]; }; then
-      pl "$dlv"; item day day "$R" "${t1}/${MONEY}"
+      day_pct "$r_today" "$r_limit"
+      pl "$dlv" "$DPCT"; item day day "$R" "${t1}/${MONEY}"
       al "$dlv"; outtxt "$dout"; item dout day "$R" "$OT" "!"
-      risky "$dlv" && NODROP[day]=1
+      risky "$dlv" "$DPCT" && NODROP[day]=1
     else
       if [[ $r_source == local* ]]; then
         [ -n "$t1" ] && { [ "$r_partial" = day ] || [ "$r_partial" = both ]; } && t1="$t1?"
