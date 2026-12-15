@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import runpy
 import random
+import re
 import sqlite3
 import sys
 import tempfile
@@ -222,6 +223,20 @@ class Accounting(fixtures.Base):
         self.assertEqual(out['rcost'], '20.0000')
         self.assertEqual(out['rate'], '$0.00/h')
 
+    def test_streaming_completion_after_a_refresh_counts_toward_ledger_rate(self):
+        first = json.loads(self.row('s', age=400, input_tokens=0, output_tokens=1))
+        first['message']['stop_reason'] = None
+        self.write('a.jsonl', [json.dumps(first)])
+        self.read()
+        st = self.state('sess')
+        st['trk']['cost'].update(t0=st['trk']['cost']['t0']-200, lt=st['trk']['cost']['lt']-200)
+        with open(os.path.join(self.d, 'claude-statusline-sess.json'), 'w') as f:
+            json.dump(st, f)
+        self.append(self.row('s', age=100, input_tokens=0, output_tokens=400000))
+        out = self.read()
+        amount = float(re.fullmatch(r'\$([0-9.]+)/h', out['rate']).group(1))
+        self.assertGreater(amount, 50)
+
     def test_rotating_history_and_duplicate_across_files(self):
         self.write('a.jsonl', [self.row('one'), ' '*300000, self.row('two')])
         self.assertEqual(self.read()['msgs'], '2')
@@ -361,8 +376,8 @@ class LocalAccounting(fixtures.Base):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(self.env, CLAUDE_SL_TMP=tmp):
             self.assertEqual(self.local('budget=20'), warm)
 
-    def run_in_process(self):
-        argv = [fixtures.PATH, self.tp, 'test', 'local=local', 'budget=15']
+    def run_in_process(self, *extra):
+        argv = [fixtures.PATH, self.tp, 'test', 'local=local', 'budget=15', *extra]
         with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, 'argv', argv), \
                 mock.patch.object(self.t, 'emit') as emit:
             self.t.main()
@@ -468,21 +483,176 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(result['runcertain'], '1')
         self.assertNotIn('cost', self.state('test')['trk'])
 
+    def quote(self, row, spec=''):
+        """走生产用的 History.rates 计价；每次用独立目录，互不沾染价格事件。"""
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        root = Path(tempfile.mkdtemp(dir=self.d))
+        with module['exclusive'](root):
+            prices = module['History'](root, self.now, 'UTC', self.t.custom_prices(spec), '',
+                                       {**self.t.LOCAL_PRICES, 'claude-haiku-5-5:long': self.t.HAIKU_LONG},
+                                       self.t.LOCAL_PRICES_DATE)
+            return self.t.local_quote(row, prices)[0]
+
     def test_local_price_units_and_strict_model_matching(self):
         row = ['claude-sonnet-4-5-20250929', 1000000, 1000000, 1000000, 2000000, 1000000, self.now, 0]
-        self.assertEqual(self.t.local_estimate(row, {}), Decimal('28.05'))
-        prices = self.t.custom_prices('custom,1,2,3,4,5;custom,10,20,30,40,50;')
+        self.assertEqual(self.quote(row), Decimal('28.05'))
+        spec = 'custom,1,2,3,4,5;custom,10,20,30,40,50;'
         row[0] = 'custom'
-        self.assertEqual(self.t.local_estimate(row, prices), Decimal('150'))
+        self.assertEqual(self.quote(row, spec), Decimal('150'))
         for model in ('unknown', 'other/claude-opus-5-5', 'claude-opus-5-50'):
             row[0] = model
-            self.assertIsNone(self.t.local_estimate(row, prices))
+            self.assertIsNone(self.quote(row, spec))
 
     def test_long_context_uses_individual_prompt_including_cache(self):
         row = ['claude-haiku-5-5', 1, 0, 99999, 0, 0, self.now, 0]
-        self.assertEqual(self.t.local_estimate(row, {}), Decimal('0.00100009'))
+        self.assertEqual(self.quote(row), Decimal('0.00100009'))
         row[self.t.U_CW] = 1
-        self.assertEqual(self.t.local_estimate(row, {}), Decimal('0.005001075'))
+        self.assertEqual(self.quote(row), Decimal('0.005001075'))
+
+    def history(self, root, now, zone, overrides, dated):
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        return module, module['History'](root, now, zone, overrides, dated, self.t.LOCAL_PRICES,
+                                         self.t.LOCAL_PRICES_DATE)
+
+    def test_removed_undated_price_falls_back_to_configured_dated_price(self):
+        root = Path(self.d) / 'rates-dated'
+        model = 'claude-opus-5-5'
+        dated = f'{iso_utc(self.now - 1000)},{model},2,2,2,2,2'
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        with module['exclusive'](root):
+            self.history(root, self.now, 'UTC', {model: (2,)*5}, '')
+            _, later = self.history(root, self.now + 60, '', {}, dated)
+            # 删掉 undated 行后写入的 None 事件晚于 dated 事件，仍应按配置里的 dated 价
+            self.assertEqual(later.rates(model, model, self.now - 1, False), ((2,)*5, False))
+            self.assertEqual(later.rates(model, model, self.now + 120, False), ((2,)*5, False))
+            self.assertEqual(self.t.local_quote(
+                [model, 1000000, 0, 0, 0, 0, self.now + 120, 0], later)[0], Decimal(2))
+            # 已经落盘的坏 None 事件同样自愈；dated 也删掉后回到内置价
+            _, healed = self.history(root, self.now + 90, '', {}, dated)
+            self.assertEqual(healed.rates(model, model, self.now + 120, False)[0], (2,)*5)
+            # 同一生效秒写了两条：以最后一条为准，与没有 None 事件时一致
+            twice = f'{iso_utc(self.now - 1000)},{model},9,9,9,9,9;{dated}'
+            _, last = self.history(root, self.now + 95, '', {}, twice)
+            self.assertEqual(last.rates(model, model, self.now + 120, False)[0], (2,)*5)
+            _, plain = self.history(root, self.now + 100, '', {}, '')
+            self.assertEqual(plain.rates(model, model, self.now + 120, False),
+                             (self.t.LOCAL_PRICES[model], False))
+
+    def test_removed_undated_price_keeps_configured_dated_price_end_to_end(self):
+        if self.start + 86400 - self.now < 300:
+            self.skipTest('太靠近日界')
+        stamp = self.now + 30
+        self.write('cfg/projects/a/main.jsonl', [self.row('a', 'my-model', stamp)])
+        self.assertEqual(self.local('prices=my-model,3,0,0,0,0')['rcost'], '3.0000')
+        with open(self.tp, 'a') as f:
+            f.write(self.row('b', 'my-model', stamp) + '\n')
+        result = self.local('dated=2020-01-01T00:00:00Z,my-model,3,0,0,0,0')
+        self.assertEqual((result['rcost'], result['runpriced']), ('6.0000', '0'))
+        self.assertNotIn('rpartial', result)
+
+    def streaming_pair(self, first_stamp, last_stamp):
+        first = json.loads(fixtures.line('s', 0, 1, None, iso_utc(first_stamp)))
+        last = json.loads(fixtures.line('s', 0, 400000, 'end_turn', iso_utc(last_stamp)))
+        return json.dumps(first), json.dumps(last)
+
+    def shift_cost_tracker(self, seconds):
+        st = self.state('test')
+        st['trk']['cost']['lt'] -= seconds
+        st['trk']['cost']['t0'] -= seconds
+        self.t.save(os.path.join(self.d, 'claude-statusline-test.json'), st)
+
+    def test_streaming_completion_after_a_refresh_still_counts_toward_rate(self):
+        first, last = self.streaming_pair(self.now - 400, self.now - 100)
+        self.write('cfg/projects/a/main.jsonl', [first])
+        self.local()
+        self.shift_cost_tracker(200)
+        with open(self.tp, 'a') as f:
+            f.write(last + '\n')
+        result = self.local()
+        self.assertEqual(result['rcost'], '8.0000')
+        amount = float(re.fullmatch(r'\$([0-9.]+)/h', result['rate']).group(1))
+        self.assertGreater(amount, 50)           # 约 $8 / 200s = $144/h，不是 $0.00/h
+        self.assertNotIn('s', self.state('test').get('touched', {}))
+
+    def test_late_backfill_of_an_old_message_is_still_not_spend(self):
+        first, last = self.streaming_pair(self.now - 4000, self.now - 3900)
+        self.write('cfg/projects/a/main.jsonl', [first])
+        self.local()
+        self.shift_cost_tracker(200)
+        with open(self.tp, 'a') as f:
+            f.write(last + '\n')
+        self.assertEqual(self.local()['rate'], '$0.00/h')
+
+    def test_touched_marks_are_kept_until_settled_and_validated(self):
+        first, last = self.streaming_pair(self.now - 400, self.now - 100)
+        self.write('cfg/projects/a/main.jsonl', [first])
+        self.local()
+        with open(self.tp, 'a') as f:
+            f.write(last + '\n')
+        argv = [fixtures.PATH, self.tp, 'test', 'local=local', 'budget=15']
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(self.t, 'local_accounting', side_effect=OSError), \
+                mock.patch.object(self.t, 'emit'):
+            self.t.main()
+        self.assertEqual(self.state('test')['touched'], {'s': self.now - 100})
+        base = self.state('test')
+        self.assertTrue(self.t.valid_state(base))
+        for bad in ({'s': 1.5}, {'s': -1}, {1: 2}, [], {'s': True}):
+            self.assertFalse(self.t.valid_state(dict(base, touched=bad)), bad)
+        self.local()
+        self.assertEqual(self.state('test').get('touched', {}), {})
+
+    def test_zone_switch_with_unfinished_first_scan_keeps_transition_flag(self):
+        self.write('cfg/projects/b/other.jsonl', [self.row('b')])
+        self.assertNotIn('rpartial', self.local('zone=Asia/Taipei'))
+        self.write('cfg/projects/b/extra.jsonl', [self.row('c')])
+        with mock.patch.object(self.t, 'TIME_BUDGET', 0):
+            first = self.run_in_process('zone=America/New_York')
+        self.assertNotIn('rtoday', first)
+        for _ in range(2):
+            result = self.local('zone=America/New_York')
+            self.assertEqual(result['rpartial'], 'day')
+            self.assertNotIn('rlimit', result)
+            self.assertNotIn('dout', result)
+        # 次日（时区没变）恢复正常
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        root = Path(self.d) / 'usage'
+        with module['exclusive'](root):
+            _, tomorrow = self.history(root, self.now + 2 * 86400, '', {}, '')
+            self.assertFalse(tomorrow.changed_zone)
+
+    def test_zone_switch_with_same_day_bounds_keeps_flag_until_scan_settles(self):
+        root = Path(self.d) / 'rates-same-day'
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        with module['exclusive'](root):
+            first = self.history(root, self.now, 'UTC', {}, '')[1]
+            first.retain({}, set())
+            for _ in range(2):                  # 没有 retain（扫描未追平）的轮次不会丢标记
+                self.assertTrue(self.history(root, self.now, 'Etc/UTC', {}, '')[1].changed_zone)
+
+    def delete_complete_copy(self, complete, partial):
+        full = fixtures.line('x', 0, 1000000, 'end_turn', iso_utc(self.now))
+        stub = fixtures.line('x', 0, 10, None, iso_utc(self.now))
+        a = self.write(complete, [full])
+        self.write(partial, [stub])
+        before = self.local()['rtoday']
+        os.remove(a)
+        self.assertEqual(self.local()['rtoday'], before)
+        self.write(complete, [full])
+        self.assertEqual(self.local()['rtoday'], before)
+        self.assertEqual(before, '24.0000')
+
+    def test_deleting_the_complete_fork_keeps_its_amount(self):
+        self.delete_complete_copy('cfg/projects/b/full.jsonl', 'cfg/projects/c/stub.jsonl')
+
+    def test_deleting_the_complete_fork_keeps_its_amount_with_paths_swapped(self):
+        self.delete_complete_copy('cfg/projects/c/full.jsonl', 'cfg/projects/b/stub.jsonl')
+
+    def test_shrinking_a_live_copy_still_takes_the_new_reading(self):
+        path = self.write('cfg/projects/b/other.jsonl', [self.row('b', count=3000000)])
+        self.assertEqual(self.local()['rtoday'], '16.0000')
+        self.write('cfg/projects/b/other.jsonl', [self.row('b', count=1000000)])
+        self.assertEqual(self.local()['rtoday'], '8.0000')
 
     def test_all_projects_active_subagents_forks_and_midnight(self):
         self.write('cfg/projects/a/main/subagents/sub.jsonl', [self.row('a')])
@@ -546,8 +716,8 @@ class LocalAccounting(fixtures.Base):
         module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
         root = Path(self.d) / 'rates'
         with module['exclusive'](root):
-            first = module['History'](root, self.now, 'Asia/Taipei', {'x': (2,)*5}, '', {})
-            last = module['History'](root, self.now+60, '', {'x': (3,)*5}, '', {})
+            first = module['History'](root, self.now, 'Asia/Taipei', {'x': (2,)*5}, '', {}, self.t.LOCAL_PRICES_DATE)
+            last = module['History'](root, self.now+60, '', {'x': (3,)*5}, '', {}, self.t.LOCAL_PRICES_DATE)
             self.assertEqual(first.day, module['bounds'](self.now, 'Asia/Taipei'))
             self.assertEqual(last.rates('x', 'x', self.now-1, False), ((2,)*5, True))
             self.assertEqual(last.rates('x', 'x', self.now, False), ((2,)*5, False))
@@ -563,7 +733,8 @@ class LocalAccounting(fixtures.Base):
         root = Path(self.d) / 'rates-catalog'
         model = 'claude-opus-5-5'
         with module['exclusive'](root):
-            history = module['History'](root, self.now, 'Asia/Taipei', {model: (2,)*5}, '', self.t.LOCAL_PRICES)
+            history = module['History'](root, self.now, 'Asia/Taipei', {model: (2,)*5}, '', self.t.LOCAL_PRICES,
+                                       self.t.LOCAL_PRICES_DATE)
             self.assertEqual(history.rates(model, model, self.now - 1, False),
                              (self.t.LOCAL_PRICES[model], False))
             self.assertEqual(history.rates(model, model, self.now, False), ((2,)*5, False))

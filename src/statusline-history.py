@@ -124,7 +124,7 @@ def rate_values(values):
 class History:
     """Call under exclusive(). Price events are independent of session checkpoints."""
 
-    def __init__(self, root, now, zone, overrides, dated, standard):
+    def __init__(self, root, now, zone, overrides, dated, standard, standard_date):
         self.root = root
         path = root / 'prices.json'
         state = read(path) or dict(version=1, events={}, active={}, zone=system_zone(now))
@@ -145,14 +145,17 @@ class History:
                 events.setdefault(model, {})[str(int(now))] = [active.get(model), 'observed']
         state['active'] = active
         # A dated correction overrides a previously observed change at the same instant.
+        # 本次配置里的 dated 价另存一份：删掉 undated 行写入的 None 事件不能盖住仍在配置里的 dated 价。
+        configured = {}
         for item in filter(None, dated.split(';')):
             date, model, *values = item.split(',')
             stamp = str(parse_date(date))
-            rate_values(values)
+            configured.setdefault(model.lower(), {})[int(stamp)] = rate_values(values)
             events.setdefault(model.lower(), {})[stamp] = [values, 'explicit']
+        self.configured = {k: sorted(v.items()) for k, v in configured.items()}
         # Keep each built-in schedule with its verification date, including the long tier.
         catalog = state.setdefault('catalog', {})
-        catalog['2026-12-14'] = {k: list(map(str, v)) for k, v in standard.items()}
+        catalog[standard_date] = {k: list(map(str, v)) for k, v in standard.items()}
         parsed_catalog = []
         for day, table in catalog.items():
             if not isinstance(day, str) or not isinstance(table, dict):
@@ -184,11 +187,20 @@ class History:
         self.zone = state['zone']
         self.sweep = not prior or prior['day'] != list(self.day)
         if prior is None or self.sweep:
+            # 时区变化使旧日界作废时留下空记录：本轮没扫完，「过渡日不完整」标记也不能丢。
+            carry = bool(prior and self.changed_zone)
             try:
                 self.daily.unlink(missing_ok=True)
             except OSError:
                 pass
             prior = None
+            if carry:
+                prior = dict(version=1, zone=self.zone, day=list(self.day), rows={},
+                             changed_zone=True, deleted=[])
+                try:
+                    write(self.daily, prior)
+                except OSError:
+                    pass
         self.previous = prior
         if prior:
             self.changed_zone |= prior.get('changed_zone', False)
@@ -203,6 +215,10 @@ class History:
                 if start <= stamp:
                     if values is not None:
                         return values, False
+                    # 删掉 undated 行留下的空事件：仍在配置里的 dated 价照常生效。
+                    for at, dated in reversed(self.configured.get(key, ())):
+                        if at <= stamp:
+                            return dated, False
                     break
             else:
                 # A future price is not proof of an earlier price; it is only a fallback.
@@ -225,9 +241,16 @@ class History:
                 if not daily_record_ok(key, item, self.day):
                     raise ValueError('invalid daily record')
                 source, row, conflict = item
-                if key not in rows and item[0] not in sources:
-                    rows[key] = item
-                    removed.add(source)
+                if source in sources:
+                    continue
+                if key in rows:
+                    # 提供读数的副本被删后，不能退回更不完整的分叉副本。
+                    # 列：row[2] 输出，row[7] 不完整标记（对应 statusline-tokens.py 的 U_OUT / U_INCOMPLETE）
+                    new = rows[key][1]
+                    if not (row[2] > new[2] or (row[2] == new[2] and not row[7] and new[7])):
+                        continue
+                rows[key] = item
+                removed.add(source)
             self.sweep |= removed != set(self.previous.get('deleted', []))
         data = dict(version=1, zone=self.zone, day=list(self.day), rows=rows,
                     changed_zone=self.changed_zone, deleted=sorted({v[0] for v in rows.values() if v[0] not in sources}))

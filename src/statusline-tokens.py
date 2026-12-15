@@ -516,6 +516,10 @@ def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
             event = merge_usage(old_event, event)
             if event == old_event:
                 continue
+            if track_unl and day is None and stamp is not None and stamp >= 0:
+                # 流式消息的后续块：记下本行自己的时间，$/h 靠它认出这次刷新之间的真实增量。
+                touched = st.setdefault('touched', {})
+                touched[mid] = max(touched.get(mid, -1), stamp)
         vals, missing, row = usage_fields(event, track_unl)
         if prior:
             old = prior[0]
@@ -600,6 +604,7 @@ LOCAL_PRICES = {
     ) for model in models.split()
 }
 HAIKU_LONG = standard_price('0.50', '0.05')
+LOCAL_PRICES_DATE = '2026-12-14'   # 上表的核对日期，随表一起改
 
 
 def custom_prices(spec):
@@ -619,20 +624,12 @@ def local_quote(row, prices):
     base = re.sub(r'-20[0-9]{6}$', '', model)
     inp, out, read, write, hour = row[U_IN:U_CW1+1]
     long_context = base == 'claude-haiku-5-5' and inp + read + write > 100000
-    if isinstance(prices, dict):
-        rates = prices.get(model) or prices.get(base) or (HAIKU_LONG if long_context else LOCAL_PRICES.get(base))
-        uncertain = False
-    else:
-        rates, uncertain = prices.rates(model, base, row[U_TS], long_context)
+    rates, uncertain = prices.rates(model, base, row[U_TS], long_context)
     if rates is None:
         return None, True
     pi, po, pr, pw, ph = rates
     hour = min(hour, write)
     return (inp*pi + out*po + read*pr + (write-hour)*pw + hour*ph) / 1_000_000, uncertain
-
-
-def local_estimate(row, prices):
-    return local_quote(row, prices)[0]
 
 
 def project_logs(root, midnight):
@@ -754,14 +751,14 @@ def daily_file(path, info, day, deadline, rotation):
 def fork_usage(mid, copies):
     """按稳定顺序合并各分叉的同一消息，平级优先选计费细节完整的副本。"""
     def priority(copy):
-        record, mask, row = copy
+        record, mask, row, _ = copy
         return (record[1], row[U_OUT], not row[U_INCOMPLETE], bool(row[U_MODEL]),
                 not (mask & NO_HOUR), row, mask)
 
     copies.sort(key=priority)
     event = None
     conflict = False
-    for record, mask, row in copies:
+    for record, mask, row, _ in copies:
         candidate = stored_event(mid, record, mask, row)
         if event is None:
             event = candidate
@@ -782,7 +779,7 @@ def local_today(st, day, prices, deadline):
     rotation = st.get('day_verify', 0)
     st['day_verify'] = rotation + 1
     seen_files = {tuple(fs['file_id']) for fs in st['files'].values()}
-    rows, sources, origins = {}, set(), {}
+    rows, sources = {}, set()
     partial = prices.changed_zone
 
     def collect(state):
@@ -792,8 +789,7 @@ def local_today(st, day, prices, deadline):
         pending = dict(state['pend'])
         for mid, row in state['unl'].items():
             record = pending.get(mid) or state['history'][mid]
-            rows.setdefault(mid, []).append((record, state['missing'].get(mid, 0), row))
-            origins[mid] = min(origins.get(mid, 'z'), state['origins'][mid])
+            rows.setdefault(mid, []).append((record, state['missing'].get(mid, 0), row, state['origins'][mid]))
 
     collect(st)
     for path, info in sorted(project_logs(root, day[0])):
@@ -811,6 +807,7 @@ def local_today(st, day, prices, deadline):
     retained = {}
     for mid, copies in rows.items():
         row, conflict = (copies[0][2], False) if len(copies) == 1 else fork_usage(mid, copies)
+        winner = copies[-1][3]                     # fork_usage 已按优先级排序，最后一个提供读数
         stamps = [copy[2][U_TS] for copy in copies if copy[2][U_TS] >= 0]
         if not stamps:
             partial = True
@@ -819,7 +816,7 @@ def local_today(st, day, prices, deadline):
         if day[0] <= first < day[1]:
             row = list(row)
             row[U_TS] = first
-            retained[hashlib.sha256(mid.encode()).hexdigest()] = [origins[mid], row, conflict]
+            retained[hashlib.sha256(mid.encode()).hexdigest()] = [winner, row, conflict]
     total = reliable = Decimal(0)
     priced = False
     for _, row, conflict in prices.retain(retained, sources):
@@ -834,12 +831,18 @@ def local_today(st, day, prices, deadline):
     return (None if partial and not priced else total), partial, reliable
 
 
+def fresh_row(st, mid, stamp, last, now):
+    """首个事件或最近一次修正落在上次刷新之后：这笔金额的变化属于新发生的花费。"""
+    touched = st.get('touched', {}).get(mid)
+    return last <= stamp <= now or (touched is not None and last <= touched <= now)
+
+
 def local_ledger(st, now, day, prices, budget, deadline):
     last = int(st.get('trk', {}).get('cost', {}).get('lt', now))
     total = fresh = Decimal(0)
     unpriced, known = st['anonymous'], 0
     uncertain = False
-    for row in st['unl'].values():
+    for mid, row in st['unl'].items():
         amount, estimated_price = local_quote(row, prices)
         uncertain |= bool(row[U_INCOMPLETE]) or row[U_TS] < 0
         if amount is None:
@@ -848,7 +851,7 @@ def local_ledger(st, now, day, prices, budget, deadline):
         uncertain |= estimated_price
         known += 1
         total += amount
-        if last <= row[U_TS] <= now:
+        if fresh_row(st, mid, row[U_TS], last, now):
             fresh += amount
     try:
         today, partial, reliable = local_today(st, day, prices, deadline)
@@ -874,7 +877,8 @@ def local_accounting(st, now, kv, deadline):
     root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
     with module['exclusive'](root):
         prices = module['History'](root, now, kv.get('zone'), custom_prices(kv.get('prices', '')),
-                                   kv.get('dated', ''), {**LOCAL_PRICES, 'claude-haiku-5-5:long': HAIKU_LONG})
+                                   kv.get('dated', ''), {**LOCAL_PRICES, 'claude-haiku-5-5:long': HAIKU_LONG},
+                                   LOCAL_PRICES_DATE)
         result = local_ledger(st, now, prices.day, prices, _limit_usd(kv.get('budget')), deadline)
         if prices.sweep:
             module['purge_checkpoints'](Path(TMP), prices.day)
@@ -989,7 +993,7 @@ def provider_limit(row):
 
 def ro_uri(db):
     """只读 URI：路径里的 % # ? 要百分号编码，否则 # / ? 会截断 mode=ro，SQLite 改以读写方式
-    打开截断后的路径。不用 pathlib.as_uri：每轮刷新都起这个进程，少一次 import。
+    打开截断后的路径。
     绝对路径写成 file:// + 路径：「file:」直接接 //x（HOME=/ 时）会被当成 URI 的主机名。"""
     enc = db.replace('%', '%25').replace('#', '%23').replace('?', '%3F')
     return ('file://' if enc.startswith('/') else 'file:') + enc + '?mode=ro'
@@ -1227,14 +1231,14 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
             unpriced += 1
     tail_today = Decimal(0)
     has_estimate = False
-    for e in unl.values():
+    for mid, e in unl.items():
         c = ledger.estimate(e)
         if c is None:
             unpriced += 1
             continue
         cost += c
         has_estimate = True
-        if last <= e[U_TS] <= now:
+        if fresh_row(st, mid, e[U_TS], last, now):
             fresh += c
         if midnight <= e[U_TS] < next_midnight:
             tail_today += c
@@ -1403,6 +1407,10 @@ def valid_state(d):
     if not isinstance(d, dict) or d.get('v') != STATE_V or not EMPTY.keys() <= d.keys():
         return False
     if not nn_int(d.get('day_verify', 0)):
+        return False
+    touched = d.get('touched', {})
+    if not isinstance(touched, dict) or any(
+            not (isinstance(k, str) and nn_int(v) and v < TOK_MAX) for k, v in touched.items()):
         return False
     if d.get('ledger_db') is not None and not isinstance(d.get('ledger_db'), str):
         return False
@@ -1587,6 +1595,9 @@ def main():
             track(st, 'cost', float(relay['cost']), now, epoch=epoch)
         if local and relay['partial']:
             st['trk'].pop('day', None)
+        # 本轮已追平并计入追踪器：早于本轮的修正时刻不会再落进下一轮的区间
+        if 'touched' in st:
+            st['touched'] = {k: v for k, v in st['touched'].items() if v >= now}
         if relay['limit'] is not None and relay['today_cur'] is not None:
             # 供应商切换 = 新窗口：epoch 带上 provider_id，避免把两家的速率混在一起
             track(st, 'day', float(relay['today_cur']), now,
