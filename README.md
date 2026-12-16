@@ -107,9 +107,13 @@ or to keep the legacy bash panel, run `bash install.sh --with-subagent` and also
 ### The replacement: `cc-pills-agent-row` (a mod)
 
 `mods/agent-row` is the same panel as a mod, drawn at the engine's `AgentRow` render point: one
-row per subagent, same content (description · model · effort · tokens with a measured rate ·
+row per subagent, same content (description · model and effort · tokens with a measured rate ·
 context left · duration), fed straight from the engine's `AgentInfo` — no transcript parsing, no
-shared state, no lock. Needs Claude Code ≥ 2.1.330 (earlier builds were not checked for `AgentRow`).
+shared state, no lock. The row is coloured in layers with the terminal's own 16 colours and dim
+(so it works on dark and light themes): the description stays plain and brightest, the rest is
+dimmer, the rate is cyan, `ctx` is green, context left turns yellow below 30% and red below 10%
+(the `⚠` below 20% stays), and a `[failed]` / `[error]` tag is red, `[waiting]` / `[pending]` yellow.
+The bash panel stays uncoloured. Needs Claude Code ≥ 2.1.330 (earlier builds were not checked for `AgentRow`).
 
 Both panels shorten the description on narrow terminals, then drop less important metrics if the remaining text still does not fit. Context warnings and task status stay visible whenever there is room.
 

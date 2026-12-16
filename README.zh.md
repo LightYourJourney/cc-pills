@@ -95,8 +95,11 @@ subagent 面板请装下面的 `cc-pills-agent-row` mod。只有 Claude Code < 2
 ### 面板的替代品：`cc-pills-agent-row`（mod）
 
 仓库里的 `mods/agent-row` 是同一套面板的 mod 版本，用引擎的 `AgentRow` 渲染点：每个
-subagent 一行，内容不变（描述 · 模型 · effort · tok 与实测增速 · ctx 剩余 · 时长），
-数据直接来自引擎的 `AgentInfo`，不再解析 transcript、不再有共享状态与锁。需要
+subagent 一行，内容不变（描述 · 模型与 effort · tok 与实测增速 · ctx 剩余 · 时长），
+数据直接来自引擎的 `AgentInfo`，不再解析 transcript、不再有共享状态与锁。这一行分层上色，只用
+终端自己的 16 色与 dim（深色浅色主题都能用）：描述不加色、最醒目，其余次一级或弱化，增速青色、
+`ctx` 标签绿色，剩余低于 30% 黄、低于 10% 红加粗（低于 20% 的 `⚠` 照旧），`[failed]` / `[error]` 标签红、
+`[waiting]` / `[pending]` 黄。bash 面板不加色。需要
 Claude Code ≥ 2.1.330（更早的版本没核实过有没有 `AgentRow`）。
 
 两个面板都会按列宽缩减描述。尾段自身超宽时也会逐步隐藏较次要的指标，优先保留上下文警告和任务状态。

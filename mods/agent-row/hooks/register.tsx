@@ -3,6 +3,12 @@
 // 一行 = 描述 + 模型 / effort / tok（与实测增速）/ ctx 剩余 / 时长 + 非运行态的状态标签。
 // 数据全部来自引擎的 AgentInfo，不再解析 transcript、不再有共享状态与锁。
 //
+// 分层上色（12-16 用户裁定，并排多行时先看描述和异常）：描述不加色最醒目；模型 / effort / 数值次一级（dim）；
+// 标签、时长、分隔符弱化（亮黑）；增速青、ctx 标签绿、剩余 <30% 黄、<10% 红加粗；状态标签 failed / error 红，
+// waiting / pending 黄，其余弱化。mod 拿不到主栏色板，用户终端深浅都有，所以只用终端自己的 16 色与属性。
+// 颜色只来自下面的常量；外部文本里的 ESC 在 oneLine 已剔除。宽度、截断与逐级降级一律按去色文本算：
+// 先把各段（文字, 样式）算好，最后才 paint 成转义序列，dw / cut 从不看到转义。
+//
 // 宽度按显示宽度算（1、2 字节 UTF-8 字符各占 1 列，3/4 字节占 2 列，已知按 1 列显示的
 // 3 字节符号除外）——与 statusline-command.sh 的 dw() 同一模型。`columns` 由面板实测。
 //
@@ -14,6 +20,39 @@
 
 import { adaptAgentInfo } from './agent-info.ts'
 import type { Register } from 'claude-code'
+
+type Style = '' | 'sub' | 'weak' | 'green' | 'yellow' | 'red' | 'redBold' | 'cyan'
+type Span = readonly [text: string, style: Style]
+
+// 每种样式独立开关：开的只有自己设的属性，关的只关自己开的（22 关粗体 / dim，39 关前景色），
+// 不用 0 全复位，免得清掉引擎在整行上设的样式。粗体与颜色各发一条，免得解析器不认 1;31 这种合写。
+const SGR: Record<Exclude<Style, ''>, readonly [open: string, close: string]> = {
+  sub: ['\x1b[2m', '\x1b[22m'],
+  weak: ['\x1b[90m', '\x1b[39m'],
+  green: ['\x1b[32m', '\x1b[39m'],
+  yellow: ['\x1b[33m', '\x1b[39m'],
+  red: ['\x1b[31m', '\x1b[39m'],
+  redBold: ['\x1b[1m\x1b[31m', '\x1b[22m\x1b[39m'],
+  cyan: ['\x1b[36m', '\x1b[39m'],
+}
+
+const plain = (spans: readonly Span[]) => spans.map(([t]) => t).join('')
+
+// 相邻同样式的段合并成一对转义；没有样式或文字为空的段原样输出。每个着色段自己开自己关。
+function paint(spans: readonly Span[]): string {
+  const merged: Span[] = []
+  for (const [t, st] of spans) {
+    if (!t) continue
+    const last = merged[merged.length - 1]
+    if (last && last[1] === st) merged[merged.length - 1] = [last[0] + t, st]
+    else merged.push([t, st])
+  }
+
+  return merged.map(([t, st]) => st ? SGR[st][0] + t + SGR[st][1] : t).join('')
+}
+
+const FAILED = new Set(['failed', 'error'])
+const WAITING = new Set(['waiting', 'pending'])
 
 const NARROW = new Set([0x2026, 0x2191, 0x2193, 0x21ba, 0x21bb, 0x21e1, 0x21e3])
 
@@ -123,46 +162,65 @@ export const register: Register = on => {
 
     const shortModel = model.replace(/^claude-/, '').replace(/\[1m\]$/, '')
     // token 为 0 = 还没读到第一次用量，不显示「tok 0」或「ctx 剩100%」
-    const tok = tokens !== null && tokens > 0 ? `tok ${kfmt(tokens)}` : ''
+    const tokCount = tokens !== null && tokens > 0 ? kfmt(tokens) : ''
+    const tok: Span[] = tokCount ? [['tok ', 'weak'], [tokCount, 'sub']] : []
     let rateText = ''
-    if (tok && rate !== null && rate >= 1) {
+    if (tokCount && rate !== null && rate >= 1) {
       // 999.5 起就走 k 格式（四舍五入到 0.1k）：否则 999.7 会被 round 成四位的 ↑1000/s
       rateText = rate >= 999.5
-        ? ` ↑${(Math.round(rate / 100) / 10).toFixed(1)}k/s`
-        : ` ↑${Math.round(rate)}/s`
+        ? `↑${(Math.round(rate / 100) / 10).toFixed(1)}k/s`
+        : `↑${Math.round(rate)}/s`
     }
-    let ctx = ''
+    let ctx: Span[] = []
     if (tokens !== null && tokens > 0 && windowSize !== null && windowSize > 0) {
       const left = Math.max(0, Math.min(100, Math.floor(((windowSize - tokens) * 100) / windowSize)))
-      ctx = `ctx 剩${left}%${left < 20 ? '⚠' : ''}`
+      // 不只靠颜色传达：< 20% 仍带 ⚠
+      ctx = [['ctx ', 'green'], [`剩${left}%${left < 20 ? '⚠' : ''}`, left < 10 ? 'redBold' : left < 30 ? 'yellow' : 'sub']]
     }
-    const duration = live && started !== null && started > 1e12 ? dfmt((now - started) / 1000) : ''
+    const duration: Span[] = live && started !== null && started > 1e12 ? [[dfmt((now - started) / 1000), 'weak']] : []
 
     // 只有 running / 空状态不加标签，pending / waiting 仍为活跃态但带状态。
-    let tag = st !== '' && st !== 'running' ? `[${st}]` : ''
-    if (dw(tag) > cols) {
+    let tagText = st !== '' && st !== 'running' ? `[${st}]` : ''
+    if (dw(tagText) > cols) {
       // 上游可能增加任意长度的状态名。先尽可能保留括号，不让仅有状态的行超宽。
-      tag = cols >= 4 ? `[${cut(st, cols - 2) || '…'}]` : cut(st, cols) || (cols >= 1 ? '…' : '')
+      tagText = cols >= 4 ? `[${cut(st, cols - 2) || '…'}]` : cut(st, cols) || (cols >= 1 ? '…' : '')
     }
-    const tagSpace = tag ? dw(tag) + 1 : 0
-    const parts = [shortModel, effort, tok + rateText, ctx, duration]
-    const join = () => parts.filter(Boolean).join(' · ')
+    // 颜色按原状态名定（截断只改显示）；未知状态名弱化
+    const tag: Span[] = tagText ? [[tagText, FAILED.has(st) ? 'red' : WAITING.has(st) ? 'yellow' : 'weak']] : []
+    const tagSpace = tagText ? dw(tagText) + 1 : 0
+    const withRate: Span[] = rateText ? [...tok, [' ', 'sub'], [rateText, 'cyan']] : tok
+    // 模型与 effort 是同一件事，之间用空格；其余段之间用「 · 」
+    const parts: Span[][] = [
+      shortModel ? [[shortModel, 'sub']] : [], effort ? [[effort, 'sub']] : [], withRate, ctx, duration,
+    ]
+    const join = (): Span[] => {
+      const out: Span[] = []
+      let prev = -1
+      parts.forEach((p, i) => {
+        if (!p.length) return
+        if (prev >= 0) out.push(prev === 0 && i === 1 ? [' ', 'sub'] : [' · ', 'weak'])
+        out.push(...p)
+        prev = i
+      })
+
+      return out
+    }
     let tail = join()
     // 即使完全不画描述，尾段本身也可能超宽。按 bash 面板同样的顺序逐级降级，
     // 尽量保留 ctx 警告和状态标签；只改变显示，不影响上面的速率采样。
-    for (const [i, v] of [[2, tok], [1, ''], [0, ''], [4, ''], [2, ''], [3, '']] as const) {
-      if (dw(tail) + tagSpace <= cols) break
-      parts[i] = v
+    for (const [i, v] of [[2, tok], [1, []], [0, []], [4, []], [2, []], [3, []]] as const) {
+      if (dw(plain(tail)) + tagSpace <= cols) break
+      parts[i] = [...v]
       tail = join()
     }
 
     // ── 描述按剩余显示宽度截断 ──
-    const sepTail = tail ? `  — ${tail}` : ''
+    const sepTail: Span[] = tail.length ? [['  — ', 'weak'], ...tail] : []
     // 预算不足 4 列就不放描述（与 bash 面板同阈值）：剩 2–3 列只能挤出「r…」这样的残片
-    const budget = cols - dw(sepTail) - tagSpace
+    const budget = cols - dw(plain(sepTail)) - tagSpace
     const desc2 = desc && budget >= 4 ? cut(desc, budget) : ''
-    const base = desc2 ? desc2 + sepTail : tail
-    const body = [base, tag].filter(Boolean).join(' ')
+    const base: Span[] = desc2 ? [[desc2, ''], ...sepTail] : tail
+    const body = paint(base.length && tag.length ? [...base, [' ', ''], ...tag] : [...base, ...tag])
 
     // body 为空串等于「隐藏该行」：什么都没有可显示时原样放行，让引擎画自己的行
     if (!body) return next(e)

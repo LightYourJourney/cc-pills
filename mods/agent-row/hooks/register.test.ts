@@ -28,30 +28,41 @@ function row(over: Record<string, unknown> = {}) {
   } as const
 }
 
-// 引擎那一层在测试里由下面这个钩子代替：它把 mod 写进行内容的 body 原样画成一格文字。
-// 返回的是整个 body 字符串，断言按显示宽度看的就是它。
+// body 里的 SGR 是引擎自己解析的；测试里代替引擎的钩子把 body 画成一格 Text，而 Text 的文字子节点
+// 引擎不收转义（「a text child holds a control character」），所以钩子先去掉 SGR 再画。
+// 断言因此按去色文本比对；颜色另外按原始 body（raw）断言。
+// eslint-disable-next-line no-control-regex
+const SGR = /\x1b\[[0-9;]*m/g
+const strip = (s: string) => s.replace(SGR, '')
+
+// 引擎那一层在测试里由下面这个钩子代替：它把 mod 写进行内容的 body 去色后画成一格文字。
+// 返回的是去色后的 body 字符串，断言按显示宽度看的就是它；渲染函数的 raw 是最近一次的原始 body。
 function harness($: any, on: any) {
   // on() 只能在第一次用到 $ 之前注册：一次注册，多次挂载
+  let raw = ''
   on('clock.now', () => ({ value: Date.now() }))
   on('ui.render', ($: any, e: any) => {
     const { Text } = $.ui.resolve(e)
+    raw = String(e.props.body ?? '')
 
-    return Text({ children: String(e.props.body ?? '') })
+    return Text({ children: strip(raw) })
   })
 
-  return async (over: Record<string, unknown> = {}) => {
+  const render = async (over: Record<string, unknown> = {}) => {
     const ui = await $.ui.mount({ ...row(over), surface: 'terminal' })
     const text = (await ui.find({ type: 'Text' }))?.text ?? ''
     await ui.unmount()
 
     return text
   }
+
+  return Object.assign(render, { raw: () => raw })
 }
 
 test('a running row carries model, tokens, context left and duration', async ($, on) => {
   const text = await harness($, on)()
 
-  expect(text).toContain('opus-5-5 · high · tok 250k')
+  expect(text).toContain('opus-5-5 high · tok 250k')
   expect(text).toContain('ctx 剩75%')
   expect(text).toMatch(/2m0\ds/)
   expect(text).not.toContain('[running]')
@@ -137,7 +148,7 @@ test('measured token rate appears after >=1s and warns when context < 20%', asyn
   on('ui.render', ($: any, e: any) => {
     const { Text } = $.ui.resolve(e)
 
-    return Text({ children: String(e.props.body ?? '') })
+    return Text({ children: strip(String(e.props.body ?? '')) })
   })
   const render = async (over: Record<string, unknown>) => {
     const ui = await $.ui.mount({ ...row(over), surface: 'terminal' })
@@ -184,7 +195,8 @@ test('oversized counts are hidden and Unicode separators stay on one line', asyn
 })
 
 test('zero tokenCount hides context even with windowSize, strips controls and handles bad effort', async ($, on) => {
-  const text = await harness($, on)({
+  const render = harness($, on)
+  const text = await render({
     tokenCount: 0,
     contextWindowSize: 1_000_000,
     description: 'clean\x1b[31m\u009btext\nline2',
@@ -192,7 +204,7 @@ test('zero tokenCount hides context even with windowSize, strips controls and ha
   })
   expect(text).not.toContain('tok')
   expect(text).not.toContain('ctx')
-  expect(text).not.toContain('\x1b')
+  expect(render.raw().startsWith('clean[31mtext line2')).toBe(true)   // 描述里的 ESC 已剔除，描述段本身不着色
   expect(text).not.toContain('[object Object]')
   expect(text).toContain('clean[31mtext line2')
 })
@@ -203,7 +215,7 @@ test('clock rollback resets rate baseline and narrow CJK cut emits no bare ellip
   on('ui.render', ($: any, e: any) => {
     const { Text } = $.ui.resolve(e)
 
-    return Text({ children: String(e.props.body ?? '') })
+    return Text({ children: strip(String(e.props.body ?? '')) })
   })
   const render = async (over: Record<string, unknown>) => {
     const ui = await $.ui.mount({ ...row(over), surface: 'terminal' })
@@ -243,7 +255,7 @@ test('waiting status is treated as live and durations >=24h format as XdYh', asy
   on('ui.render', ($: any, e: any) => {
     const { Text } = $.ui.resolve(e)
 
-    return Text({ children: String(e.props.body ?? '') })
+    return Text({ children: strip(String(e.props.body ?? '')) })
   })
   const render = async (over: Record<string, unknown>) => {
     const ui = await $.ui.mount({ ...row(over), surface: 'terminal' })
@@ -273,7 +285,7 @@ function clocked($: any, on: any, start: number) {
   on('ui.render', ($: any, e: any) => {
     const { Text } = $.ui.resolve(e)
 
-    return Text({ children: String(e.props.body ?? '') })
+    return Text({ children: strip(String(e.props.body ?? '')) })
   })
   const render = async (over: Record<string, unknown>) => {
     const ui = await $.ui.mount({ ...row(over), surface: 'terminal' })
@@ -293,14 +305,20 @@ function direct(start: number) {
   let now = start
   let handler: any
   register(((_name: string, _filter: unknown, h: unknown) => { handler = h }) as any)
-  const render = async (over: Record<string, unknown> = {}) => {
+  const renderRaw = async (over: Record<string, unknown> = {}) => {
     const e = { props: { ...row(over).props } }
     const out = await handler({ clock: { now: async () => now } }, e, (x: unknown) => x)
 
     return out === e ? null : (out.props.body as string)
   }
+  // 绝大多数用例只看文字：去色后比对。颜色用 renderRaw 断言
+  const render = async (over: Record<string, unknown> = {}) => {
+    const raw = await renderRaw(over)
 
-  return [(ms: number) => { now += ms }, render] as const
+    return raw === null ? null : strip(raw)
+  }
+
+  return [(ms: number) => { now += ms }, render, renderRaw] as const
 }
 
 test('a narrow row preserves context warnings and status without overflowing', async () => {
@@ -454,7 +472,7 @@ test('the label wins over the description and is cleared on its way to the engin
     label = e.props.label
     const { Text } = $.ui.resolve(e)
 
-    return Text({ children: String(e.props.body ?? '') })
+    return Text({ children: strip(String(e.props.body ?? '')) })
   })
   const ui = await $.ui.mount({
     ...row({ label: '第 3 步：跑测试', description: '审查并发写' }),
@@ -507,7 +525,7 @@ test('a pending row is live: it keeps its rate and its duration', async ($, on) 
   expect(await render({
     id: 'pd', status: 'pending', description: 'work', tokenCount: 104_000,
     startTime: start + 2000 - 125_000,
-  })).toBe('work  — opus-5-5 · high · tok 104k ↑2.0k/s · ctx 剩89% · 2m05s [pending]')
+  })).toBe('work  — opus-5-5 high · tok 104k ↑2.0k/s · ctx 剩89% · 2m05s [pending]')
 })
 
 test('a rate under one token per second is not shown', async ($, on) => {
@@ -569,28 +587,28 @@ test('wrong-typed fields are treated as absent, one field at a time', async () =
     description: 'work', model: 'm', effort: 'high', tokenCount: 250_000,
     contextWindowSize: 1_000_000, startTime: start - 125_000,
   }
-  const full = 'work  — m · high · tok 250k · ctx 剩75% · 2m05s'
+  const full = 'work  — m high · tok 250k · ctx 剩75% · 2m05s'
   expect(await render(base)).toBe(full)
   for (const status of [5, true, {}, ['running']]) expect(await render({ ...base, status })).toBe(full)
   for (const effort of [true, {}, { level: 'high' }, ['high']]) {
     expect(await render({ ...base, effort })).toBe('work  — m · tok 250k · ctx 剩75% · 2m05s')
   }
   for (const tokenCount of ['5', true, {}, [1]]) {
-    expect(await render({ ...base, tokenCount })).toBe('work  — m · high · 2m05s')
+    expect(await render({ ...base, tokenCount })).toBe('work  — m high · 2m05s')
   }
   for (const contextWindowSize of ['5', true, {}, [1]]) {
-    expect(await render({ ...base, contextWindowSize })).toBe('work  — m · high · tok 250k · 2m05s')
+    expect(await render({ ...base, contextWindowSize })).toBe('work  — m high · tok 250k · 2m05s')
   }
   for (const model of [5, true, {}, ['m']]) {
     expect(await render({ ...base, model })).toBe('work  — high · tok 250k · ctx 剩75% · 2m05s')
   }
   for (const description of [5, true, {}, ['work']]) {
-    expect(await render({ ...base, description })).toBe('m · high · tok 250k · ctx 剩75% · 2m05s')
+    expect(await render({ ...base, description })).toBe('m high · tok 250k · ctx 剩75% · 2m05s')
   }
   // label 经引擎测不了（它不接受把非字符串的 label 改写成 ''，真实引擎只给字符串或不给），这里直接驱动
   for (const label of [5, true, {}, ['x']]) expect(await render({ ...base, label })).toBe(full)
   for (const startTime of ['5', true, {}, [1]]) {
-    expect(await render({ ...base, startTime })).toBe('work  — m · high · tok 250k · ctx 剩75%')
+    expect(await render({ ...base, startTime })).toBe('work  — m high · tok 250k · ctx 剩75%')
   }
 })
 
@@ -681,4 +699,149 @@ test('AgentInfo 兼容缺字段和新增字段，缺失的计数不变成零', (
   expect(b.windowSize).toBe(null)
   expect(b.live).toBe(false)
   expect(b.model).toBe('')
+})
+
+// ── 分层上色（12-16 用户裁定） ──
+// 期望值里的转义序列手写：常量改了这里要跟着红，免得测试照抄实现。
+const DIM = (t: string) => `\x1b[2m${t}\x1b[22m`
+const GREY = (t: string) => `\x1b[90m${t}\x1b[39m`
+const GREEN = (t: string) => `\x1b[32m${t}\x1b[39m`
+const YELLOW = (t: string) => `\x1b[33m${t}\x1b[39m`
+const CYAN = (t: string) => `\x1b[36m${t}\x1b[39m`
+const RED = (t: string) => `\x1b[31m${t}\x1b[39m`
+const RED_BOLD = (t: string) => `\x1b[1m\x1b[31m${t}\x1b[22m\x1b[39m`
+const SEP = GREY('  — ')
+const DOT = GREY(' · ')
+
+// 按 SGR 码走一遍：返回结尾时仍未关闭的属性，以及是否出现过「在已开状态上再开同类属性」（漏色）
+function sgrAudit(raw: string) {
+  let intensity: string | null = null
+  let fg: string | null = null
+  let overlaps = 0
+  for (const m of raw.matchAll(/\x1b\[([0-9;]*)m/g)) {
+    for (const code of (m[1] || '0').split(';')) {
+      if (code === '0') { intensity = null; fg = null }
+      else if (code === '1' || code === '2') { if (intensity) overlaps++; intensity = code }
+      else if (code === '22') intensity = null
+      else if (code === '39') fg = null
+      else if (/^(3[0-7]|9[0-7])$/.test(code)) { if (fg) overlaps++; fg = code }
+      else throw new Error(`unexpected SGR ${code}`)
+    }
+  }
+
+  return { open: [intensity, fg].filter(Boolean), overlaps }
+}
+
+test('a running row is coloured in layers and its plain text is unchanged', async () => {
+  const start = 1_700_002_100_000
+  const [tick, render, raw] = direct(start)
+  const base = { id: 'col', description: 'work', startTime: start - 125_000 }
+  await render({ ...base, tokenCount: 100_000 })
+  tick(2000)
+  const over = { ...base, startTime: start + 2000 - 125_000, tokenCount: 104_000 }
+  expect(await raw(over)).toBe(
+    'work' + SEP + DIM('opus-5-5 high') + GREY(' · tok ') + DIM('104k ') + CYAN('↑2.0k/s') + DOT
+    + GREEN('ctx ') + DIM('剩89%') + GREY(' · 2m05s'))
+  expect(await render(over)).toBe('work  — opus-5-5 high · tok 104k ↑2.0k/s · ctx 剩89% · 2m05s')
+})
+
+test('context left turns yellow below 30 percent and red bold below 10, the warning sign stays below 20', async () => {
+  const [, render, raw] = direct(1_700_002_200_000)
+  const bare = { description: 'w', model: 'm', effort: undefined, startTime: undefined, contextWindowSize: 1_000_000 }
+  const left = (n: number) => raw({ ...bare, tokenCount: (100 - n) * 10_000 })
+  const tail = (n: number, pct: string) =>
+    'w' + SEP + DIM('m') + GREY(' · tok ') + DIM(kfmt((100 - n) * 10_000)) + DOT + GREEN('ctx ') + pct
+  expect(await left(31)).toBe(tail(31, DIM('剩31%')))
+  expect(await left(30)).toBe(tail(30, DIM('剩30%')))
+  expect(await left(29)).toBe(tail(29, YELLOW('剩29%')))
+  expect(await left(20)).toBe(tail(20, YELLOW('剩20%')))
+  expect(await left(19)).toBe(tail(19, YELLOW('剩19%⚠')))
+  expect(await left(10)).toBe(tail(10, YELLOW('剩10%⚠')))
+  expect(await left(9)).toBe(tail(9, RED_BOLD('剩9%⚠')))
+  expect(await left(0)).toBe(tail(0, RED_BOLD('剩0%⚠')))
+  expect(await render({ ...bare, tokenCount: 1_250_000 })).toContain('ctx 剩0%⚠')
+})
+
+test('the status tag is red for failures, yellow for waiting states, grey for the rest', async () => {
+  const [, , raw] = direct(1_700_002_300_000)
+  const bare = { description: 'w', model: 'm', effort: undefined, tokenCount: 0, startTime: undefined }
+  const tagOf = async (status: string) => (await raw({ ...bare, status }))!.slice(('w' + SEP + DIM('m')).length + 1)
+  expect(await tagOf('failed')).toBe(RED('[failed]'))
+  expect(await tagOf('error')).toBe(RED('[error]'))
+  expect(await tagOf('waiting')).toBe(YELLOW('[waiting]'))
+  expect(await tagOf('pending')).toBe(YELLOW('[pending]'))
+  expect(await tagOf('completed')).toBe(GREY('[completed]'))
+  expect(await tagOf('killed')).toBe(GREY('[killed]'))
+  expect(await tagOf('something-new')).toBe(GREY('[something-new]'))   // 未知状态名：弱化，不猜颜色
+  // running 与空状态不加标签
+  expect(await raw({ ...bare, status: 'running' })).toBe('w' + SEP + DIM('m'))
+  // 仅有状态的行：没有前导空格；超长状态名截断后仍按原状态着色
+  expect(await raw({ description: '', model: '', effort: undefined, tokenCount: 0, startTime: undefined,
+    status: 'failed' })).toBe(RED('[failed]'))
+  expect(await raw({ description: '', model: '', effort: undefined, tokenCount: 0, startTime: undefined,
+    status: '上游自定义状态'.repeat(3), columns: 8 })).toBe(GREY('[上游…]'))
+})
+
+test('colour never changes widths: the plain text fits every column count', async () => {
+  const start = 1_700_002_400_000
+  const [tick, render, raw] = direct(start)
+  const base = {
+    id: 'wid', status: 'waiting', effort: 'xhigh', tokenCount: 900_000,
+    startTime: start - 895_000, description: '审查并发写'.repeat(7),
+  }
+  await render(base)
+  tick(5000)
+  for (let columns = 1; columns <= 130; columns++) {
+    const over = { ...base, columns, tokenCount: 905_000 }
+    const body = await raw(over)
+    if (body === null) continue
+    expect(dw(strip(body))).toBeLessThanOrEqual(columns)
+    expect(strip(body)).toBe(await render(over))
+    // 着色只发生在我们切好的段上：转义序列从不进 dw / cut，也不会被截断在半截里
+    expect(body).not.toMatch(/\x1b(?!\[(?:1|2|22|31|32|33|36|39|90)m)/)
+    const { open, overlaps } = sgrAudit(body)
+    expect(open).toEqual([])
+    expect(overlaps).toBe(0)
+  }
+})
+
+test('escapes from external text never reach the body, only our own sequences do', async () => {
+  const [, , raw] = direct(1_700_002_500_000)
+  const hostile = '\x1b[35mM\x1b[0m\x1b]8;;http://x\x07L\x1b[2J\x9b31m'
+  const body = (await raw({
+    description: `d${hostile}`, model: `m${hostile}`, effort: `e${hostile}`, status: `s${hostile}`,
+    startTime: Date.now() - 5000, columns: 400,
+  }))!
+  // 去掉我们自己的 SGR 之后不能再剩任何 ESC / C1，外部序列的可见残片（'[35m' 等）原样留在文字里
+  const rest = body.replace(/\x1b\[(?:1|2|22|31|32|33|36|39|90)m/g, '')
+  expect(rest).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/)
+  expect(rest).toContain('d[35mM[0m]8;;http://xL[2J31m')
+  // 外部的 35 / 0 / OSC 8 不会以转义形式出现；外部状态名里的 [0m 之类也不会让标签变色
+  expect(body).not.toContain('\x1b[35m')
+  expect(body).not.toContain('\x1b[0m')
+  expect(body).not.toContain('\x1b]')
+  expect(body.endsWith(GREY('[s[35mM[0m]8;;http://xL[2J31m]'))).toBe(true)
+})
+
+test('every coloured row ends closed and a plain row carries no escape at all', async () => {
+  const start = 1_700_002_600_000
+  const [tick, render, raw] = direct(start)
+  const shapes: Record<string, unknown>[] = [
+    {}, { status: 'failed' }, { status: 'pending' }, { status: 'completed', effort: undefined },
+    { tokenCount: 960_000 }, { tokenCount: 995_000 }, { model: undefined, effort: undefined },
+    { description: '', startTime: undefined }, { columns: 20 }, { columns: 6, status: 'failed' },
+  ]
+  await render({ id: 'cl', tokenCount: 100_000 })
+  tick(3000)
+  for (const shape of shapes) {
+    const body = await raw({ id: 'cl', startTime: start - 90_000, ...shape })
+    if (body === null) continue
+    const { open, overlaps } = sgrAudit(body)
+    expect(open).toEqual([])
+    expect(overlaps).toBe(0)
+    if (body.includes('\x1b')) expect(body).toMatch(/\x1b\[(?:22|39)m$/)
+  }
+  // 只有描述、没有任何别的段：没有着色段，也就一个转义都没有
+  expect(await raw({ description: 'just text', model: '', effort: undefined, tokenCount: 0, startTime: undefined }))
+    .toBe('just text')
 })

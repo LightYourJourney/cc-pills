@@ -1,6 +1,6 @@
 {
   "name": "cc-pills-agent-row",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "Subagent rows with model, tokens, rate, context left and duration",
   "author": { "name": "LightYourJourney" }
 }
