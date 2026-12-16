@@ -31,7 +31,9 @@ highlight when a threshold is crossed, with the prompt cache about to expire; cr
   one underlined character marks how much of the window has passed: fill beyond it means you are
   using the quota faster than time. The yellow `cache` pill that appears shortly before the prompt cache
   expires drains the other way, in plain grey: nearly full when it appears, empty when the cache expires. A critical percentage breathes
-  slowly, and a percentage that crosses a threshold is highlighted for 6 seconds (`motion = off`).
+  slowly, and a percentage that crosses a threshold is highlighted for 6 seconds. The cost of
+  the current prompt lights up while it is still growing and turns grey about 10 seconds after it stops, so
+  you can spot the busy session among many (`motion = off`).
   Both rely on `refreshInterval` to finish; without it the last frame stays on screen.
 - **Quota pacing, not just percentages.** Projects "will run out in…" from the window average
   and, for the 5h window and daily gateway limit, a recent-rate EWMA; 7d and weekly/monthly

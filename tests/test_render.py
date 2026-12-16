@@ -1615,6 +1615,20 @@ class Semantics(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(sb.tmp, 'claude-sl-tok-nul.cache')),
                              '截断后的路径被当成 transcript 交给了 token 助手')
 
+    def test_turn_lights_up_while_it_is_growing(self):
+        """本轮花费最近 10 秒内还在涨：费用组色、不加粗；停涨后、motion = off、时刻坏掉或在未来时是次值灰。文字不变。"""
+        for motion in ('on', 'off'):
+            with Sandbox(conf_extra=f'motion = {motion}') as sb:
+                th = sb.theme()
+                d = sb.stdin('lit', cost=36.32)
+                for at, lit in ((sb.now, True), (sb.now - 9, True), (sb.now - 10, False), (sb.now + 60, False),
+                                ('x', False), (None, False)):
+                    sb.write_tok('lit', turn='1.84', **({} if at is None else {'turnat': str(at)}))
+                    out = sb.render(d, 200, env=frozen_at(sb, sb.now))
+                    want = th['L_USD'] if lit and motion == 'on' else th['T_SEC']
+                    self.assertIn(f'\033[22;38;2;{want}m+$1.84', out, (motion, at))
+                    self.assertIn('$36.32 +$1.84', strip(out))
+
     def test_prompt_id_flows_from_stdin_to_the_turn_capsule(self):
         """端到端：stdin 的 prompt_id（jq 里取出、只收 [A-Za-z0-9_-]{1,64}）→ --refresh 参数 → 助手的本轮花费 →
         token 缓存 → 同步路径渲染成「+$x.xx」。换提问时要立即重算：签名带上提问 ID，不等 TOK_MIN_GAP（10 秒）。"""

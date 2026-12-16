@@ -59,7 +59,7 @@
 # cache 将过期的黄色告警胶囊（剩余 < TTL/6）也画液位，但是往下退：已填 = 剩余秒数 ÷ (TTL/6)，刚出现时接近满、到期时空；
 # 沿用告警胶囊自己的冷灰、只差明度（F_NEU / E_NEU），不呼吸、没有时间刻度；cold（红）与尾段弱化的 cache 仍是纯色。动效（MOTION=on，默认）：
 # 百分比为强红（CRIT）时已填色按 (now/2)%2 在 F_ 与 B_ 间切换（呼吸，无状态）；百分比跨档（升降都算）
-# 后 FLASH_SECS 秒内把该项的数字反显。两者的收尾都靠状态栏再刷新一次（refreshInterval），没设时停在最后一帧。
+# 后 FLASH_SECS 秒内把该项的数字反显；本轮花费还在涨时用费用组色，停涨 TURN_LIVE 秒后回到灰。收尾都靠状态栏再刷新一次（refreshInterval），没设时停在最后一帧。
 # 非 truecolor 终端自动降为 256 色（xterm 色块六档 + 24 级灰阶取最近）；无 Nerd Font 时设
 # GLYPHS=ascii（端帽改为带胶囊底色的空格，宽度不变）。
 #
@@ -221,6 +221,7 @@ PILL_CHROMA=12           # tint 风格的淡染彩度（0 = 所有胶囊同一�
 GAUGE=on                 # on | off：ctx / 5h / 7d / 日预算与网关限额胶囊的底色按已用百分比从左填起（液位）
 MOTION=on                # on | off：动效——告警液面呼吸、百分比跨档时反显几秒（依赖 refreshInterval，见 DECISIONS）
 FLASH_SECS=6             # 跨档提示（百分比反显）持续的秒数
+TURN_LIVE=10             # 本轮花费最近一次上涨后，保持亮色的秒数（MOTION=on）
 STATUS_PAGE=off           # on | off：是否定时请求 status.claude.com（off 时零网络请求、不显示服务状态）
 STATUS_TTL=60            # claude 状态页拉取间隔（秒）
 STATUS_STALE=600         # 状态缓存超过此秒数未更新 → 整项隐藏（宁缺勿假）
@@ -240,7 +241,7 @@ JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
-TOK_MAP=" in:t_in out:t_out turn:p_turn comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest rstate:r_state hitpart:t_hitpart q5raw:q5raw q7raw:q7raw "
+TOK_MAP=" in:t_in out:t_out turn:p_turn comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest rstate:r_state hitpart:t_hitpart q5raw:q5raw q7raw:q7raw turnat:p_turnat "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -1387,7 +1388,7 @@ money() {
 # ── 响应式胶囊渲染（优先级分层）────────────────────────────────────────
 # item <id> <组> <角色> <写法0> [写法1 ...]：写法从长到短；空写法0 = 不加入。
 # 角色 = 值的文字色：PRI 主值（前景色加粗）/ MODEL 模型名 / SEC 次值 / TER 三级统计值 /
-# NEU 前景色 / ACC 组色（字重 W_ACC）/ DIR、GIT 点缀 / WARN 提醒 / BAD 危险 / CRIT 强危险 /
+# NEU 前景色 / ACC 组色（字重 W_ACC）/ LIVE 组色不加粗（本轮花费正在涨）/ DIR、GIT 点缀 / WARN 提醒 / BAD 危险 / CRIT 强危险 /
 # MUTED 弱化；底色按组（pcolor）。
 # LB[id] = 标签（写法以它开头时，这段用组标签色 L_*，其余按角色上色）。
 # 取舍顺序见「默认降级序列」（可被配置文件替换）；风险态由调用方置 NODROP。
@@ -1541,6 +1542,7 @@ icolor() {
     SEC)   IC="${E}[22;38;${T_SEC}m" ;;
     TER)   IC="${E}[22;38;${T_TER}m" ;;
     ACC)   lcolor "$1"; IC="${E}[${W_ACC:-1};38;${LCV}m" ;;
+    LIVE)  lcolor "$1"; IC="${E}[22;38;${LCV}m" ;;
     CRIT)  IC="${E}[1;38;${T_CRIT}m" ;;
     BAD)   IC="${E}[1;38;${T_BAD}m" ;;
     WARN)  IC="${E}[22;38;${T_WARN}m" ;;
@@ -1870,6 +1872,12 @@ if [ -n "$p_turn" ]; then
   if [[ $p_turn =~ ^[0-9]{1,6}(\.[0-9]+)?$ ]]; then money "$p_turn"; else MONEY=""; fi
   case $MONEY in ''|\$0.00) p_turn="" ;; *) p_turn="+$MONEY" ;; esac
 fi
+# 正在花钱：最近 TURN_LIVE 秒内还在涨就用费用组色（不加粗），停下后回到次值灰。只换颜色，无状态、不加进程
+turnrole=SEC
+if [ "$MOTION" = on ] && [[ $p_turnat =~ ^[1-9][0-9]{0,11}$ ]]; then
+  not_future "$p_turnat" p_turnat
+  [ $((now - p_turnat)) -lt "$TURN_LIVE" ] && turnrole=LIVE
+fi
 if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   money "$r_cost"; c=$MONEY; [ -n "$c" ] && [ "${r_unpriced:-0}" -gt 0 ] 2>/dev/null && c="${c}+"
   [ -n "$c" ] && [ "$r_uncertain" = 1 ] && c="${c}?"
@@ -1878,7 +1886,7 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   fi
   if [ "$r_partial" = unknown ] || [ "$r_partial" = both ]; then c=未定价; fi
   item cost usd ACC "$c"
-  item turn usd SEC "${c:+$p_turn}"
+  item turn usd "$turnrole" "${c:+$p_turn}"
   # 网关与本地预算独立。手动回退时网关优先于供应商限额，日网关还会隐藏供应商今日金额。
   if [ -n "$sp" ] && [ "$spper" = daily ] && [ "$COST_SOURCE" = ccswitch ]; then
     :
@@ -1918,7 +1926,7 @@ elif [ -n "$costraw" ]; then
   money "$costraw"
   if [ "$mode" = sub ]; then item cost usd ACC "$MONEY"
   else                       item cost usd ACC "${MONEY:+${MONEY}*}"; fi
-  item turn usd SEC "${MONEY:+$p_turn}"
+  item turn usd "$turnrole" "${MONEY:+$p_turn}"
 fi
 if [ "$mode" = relay ] && [ -z "$r_cost" ]; then
   if [ "$tok_ok" = 0 ]; then item today usd SEC "已过期"

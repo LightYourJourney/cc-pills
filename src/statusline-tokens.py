@@ -78,7 +78,7 @@
 输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个 FIELDS 指标；拿不到的指标整行不写（不用占位符）。
 bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一行；首行与它的 TOK_V 不符（别的
 版本写的缓存）则整份不读。各键：
-  in / out 总输入、输出    turn 本轮花费（十进制，写法同 rcost）    comp compact 次数    hit 命中率%（一位小数）    msgs 消息数
+  in / out 总输入、输出    turn 本轮花费（十进制，写法同 rcost）    turnat 它最近一次上涨的时刻    comp compact 次数    hit 命中率%（一位小数）    msgs 消息数
   hit0 命中率%（整数，紧凑写法用）    hitpart=1 命中率只含上报完整的消息
   q5lv q5out / q7lv q7out / dlv dout / splv spout   5h、7d、中转站日限额、网关花费限额的等级与用完倒计时
   rcost 中转站会话花费    runpriced 未计价消息数    rtoday 中转站今日    rlimit 日限额
@@ -203,7 +203,7 @@ TMP_PREFIX = '.claude-sl-state.'
 FIELDS = ('in', 'out', 'turn', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
           'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0',
           'q5reset', 'q7reset', 'spwindow', 'rdate', 'rglobal', 'runcertain', 'q5eta', 'q7eta', 'deta', 'speta',
-          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate', 'hitpart', 'q5raw', 'q7raw')
+          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate', 'hitpart', 'q5raw', 'q7raw', 'turnat')
 
 
 def fmt(n):
@@ -1500,6 +1500,7 @@ def rate(st, key, now):
 #   id 提问 ID（stdin 的 prompt_id，首次提问前没有）  base 本轮起点金额（None = 中途接手、无法归属）
 #   last 上次见到的金额  t 上次采样时刻  ep 金额口径（stdin / ledger / 本地计价键，变了就丢掉记录）
 #   recent 账本里时间戳落在采样前 TURN_LAG 秒内、已计入 last 的金额（下一轮的区间还会扫到，要从 fresh 里扣掉）
+#   rise 本轮花费最近一次上涨的采样时刻（可选键：1.7.0 的记录没有；主栏据此让正在花钱的会话亮起来）
 #   last_up / last_un 上次见到的未定价 / 不确定消息数  base_up / base_un 本轮起点时的计数
 TURN_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
 TURN_AMOUNT = re.compile(r'-?[0-9]{1,13}(\.[0-9]{1,40})?')
@@ -1519,7 +1520,8 @@ def turn_amount(text):
 
 def valid_turn(r):
     """st['turn'] 的结构校验：认不出就按没有（磁盘数据不可信，约束 9）。"""
-    return (isinstance(r, dict) and r.keys() == TURN_KEYS
+    return (isinstance(r, dict) and r.keys() | {'rise'} == TURN_KEYS | {'rise'}
+            and num(r.get('rise', 0)) and 0 <= r.get('rise', 0) < TOK_MAX
             and (r['id'] is None or (isinstance(r['id'], str) and TURN_ID.fullmatch(r['id'])))
             and (r['base'] is None or turn_amount(r['base']) is not None)
             and turn_amount(r['last']) is not None and turn_amount(r['recent']) is not None
@@ -1553,6 +1555,7 @@ def turn_update(st, pid, cur, epoch, now, fresh=None, unpriced=0, uncertain=0, r
     if fresh is not None:
         fresh = fresh.quantize(TURN_Q)
     rec = st.get('turn')
+    rise = 0
     if not valid_turn(rec) or rec['ep'] != epoch:
         if pid is None:
             base, bu, bc = cur, unpriced, uncertain
@@ -1578,8 +1581,10 @@ def turn_update(st, pid, cur, epoch, now, fresh=None, unpriced=0, uncertain=0, r
         else:
             bu, bc = min(rec['base_up'], unpriced), min(rec['base_un'], uncertain)
         ident = pid if pid is not None else rec['id']
+        rise = now if cur > last else rec.get('rise', 0)
     st['turn'] = {'id': ident, 'base': None if base is None else format(base, 'f'), 'last': format(cur, 'f'),
-                  'recent': format(recent.quantize(TURN_Q), 'f'), 't': now, 'ep': epoch, 'last_up': unpriced, 'last_un': uncertain, 'base_up': bu, 'base_un': bc}
+                  'recent': format(recent.quantize(TURN_Q), 'f'), 't': now, 'ep': epoch, 'last_up': unpriced, 'last_un': uncertain, 'base_up': bu, 'base_un': bc,
+                  'rise': rise}
     if ident is None or base is None or unpriced > bu or uncertain > bc or cur < base:
         return None
     return cur - base
@@ -2232,7 +2237,8 @@ def main():
     if not caught_up:
         return                                 # 未追平不出数（约束 2）
     d = {'in': fmt(st['in'] + st['cw'] + st['cr']), 'out': fmt(st['out']),
-         'turn': ledger_amount(turn) if turn is not None else '-', 'comp': str(st['comp'])}
+         'turn': ledger_amount(turn) if turn is not None else '-',
+         'turnat': str(int(st['turn']['rise'])) if turn else '-', 'comp': str(st['comp'])}
     for k in ('q5', 'q7'):
         if k not in quota or quota[k][1] <= now:
             d[k + 'lv'] = d[k + 'out'] = d[k + 'reset'] = '-'

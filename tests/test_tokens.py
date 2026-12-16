@@ -832,6 +832,23 @@ class TurnSpend(Base):
         self.assertIsNone(self.u(st, None, 7))
         self.assertEqual(Decimal(st['turn']['base']), 7)
 
+    def test_rise_marks_the_last_time_the_turn_grew(self):
+        """rise = 本轮花费最近一次上涨的时刻：没涨、回落、历史补记都不更新；1.7.0 的记录没有这个键，照样可用。"""
+        st = {}
+        self.u(st, 'a', 0, now=100)
+        self.assertEqual(st['turn']['rise'], 0)
+        for cur, now, want, kw in ((2, 110, 110, {}), (2, 120, 110, {}), (1, 130, 110, {}), (9, 140, 110, dict(fresh=0)),
+                                   (10, 150, 150, dict(fresh=1))):
+            self.u(st, 'a', cur, now=now, **kw)
+            self.assertEqual(st['turn']['rise'], want, (cur, now))
+        del st['turn']['rise']
+        self.assertTrue(self.t.valid_turn(st['turn']))
+        self.assertEqual(self.u(st, 'b', 10, now=160), 0)
+        self.assertEqual(st['turn']['rise'], 0)
+        self.u(st, 'b', 11, now=170)
+        self.assertEqual(st['turn']['rise'], 170)
+        self.assertFalse(self.t.valid_turn(dict(st['turn'], rise=-1)))
+
     def test_amount_fall_shifts_the_baseline(self):
         """金额回落（重启后重算）：起点随之平移，已算出的本轮花费不变，不出现负数。"""
         st = {}
