@@ -98,7 +98,7 @@ bash "$sl" --history clear-prices
 
 **自动清理**：默认根里 30 天没动过的 token 缓存、跳过标记、git 缓存与残留临时文件，
 由后台刷新每天清一次。会话状态（`claude-statusline-*.json`，躲开整段重扫的断点）另加一道
-条件：只有它记录里的 transcript 全部不存在时才删；已结束会话留下的空刷新锁或仅含超龄
+条件：只有它记录里的 transcript 全部不存在时才删（配套的小文件 `claude-sl-vol-*.json` 一并删，30 天没动过也删）；已结束会话留下的空刷新锁或仅含超龄
 `owner` 的刷新锁目录同样 30 天后删（删掉 `owner` 后当轮 `rmdir`）。用 `find -maxdepth 1`
 （仅对 `claude-sl-lock-*/owner` 查到深度 2），不递归任意子目录、不跟随符号链接，不碰色板、
 状态页与面板状态。阈值写死 30 天，不提供配置项。

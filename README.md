@@ -203,7 +203,7 @@ src/subagent-statusline.sh    the agent panel's per-subagent lines (deprecated u
 mods/agent-row/               AgentRow mod replacing subagentStatusLine
 .claude-plugin/               marketplace manifest for /plugin install
 config/                       example user configuration
-docs/                         DECISIONS.md (current rules) and HISTORY.md (audit trail)
+docs/                         DECISIONS.md (current rules), HISTORY.md (audit trail), index.html (introduction page)
 tools/lib/install_files.py    installation staging and rollback
 tools/manage.py               `--manage` entry point: independent main / plugin update and rollback
 tools/release.py              CI checks and tag publication

@@ -105,6 +105,7 @@ is `mktemp` (O_EXCL) + atomic `mv`; the Python side uses `mkstemp` + `os.replace
 stray temp files untouched for 30 days are removed once a day by the background refresh.
 Session state (`claude-statusline-*.json`, the resume checkpoint that avoids a full
 re-scan) has one extra guard: it is deleted only when every transcript it records is gone.
+Its small companion `claude-sl-vol-*.json` goes with it, or after 30 untouched days.
 Empty or `owner`-only refresh-lock directories left behind by ended sessions are removed
 after 30 days too (removing stale `owner` and `rmdir`-ing in the same pass). The scan uses
 `find -maxdepth 1` (and `-mindepth 2 -maxdepth 2` only for `claude-sl-lock-*/owner`): no
