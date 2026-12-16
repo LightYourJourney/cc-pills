@@ -52,7 +52,7 @@
 # statusline-theme.py 的 STYLES。色板由 statusline-theme.py 运行时计算并做对比度验收；
 # THEME=auto 时读 iTerm 当前 profile 的 ANSI 色识别终端主题。
 # 液位（GAUGE=on，默认）：ctx / 5h / 7d / 日预算与网关限额胶囊的底色从左填到已用百分比（F_ 已填 / E_ 未填），
-# 总宽不变，其余胶囊照旧；去掉 SGR 后的文字与 GAUGE=off 逐字相同。动效（MOTION=on，默认）：
+# 总宽不变，其余胶囊照旧；5h / 7d 另用下划线标出窗口时间过了多少（时间刻度）；去掉 SGR 后的文字与 GAUGE=off 逐字相同。动效（MOTION=on，默认）：
 # 百分比为强红（CRIT）时已填色按 (now/2)%2 在 F_ 与 B_ 间切换（呼吸，无状态）；百分比跨档（升降都算）
 # 后 FLASH_SECS 秒内把该项的数字反显。两者的收尾都靠状态栏再刷新一次（refreshInterval），没设时停在最后一帧。
 # 非 truecolor 终端自动降为 256 色（xterm 色块六档 + 24 级灰阶取最近）；无 Nerd Font 时设
@@ -1499,7 +1499,9 @@ flash_colors() {
 # 0 < p < 100 时夹在 1..总宽-1（有一点用量就看得见，没满就不填右帽），0 为 0，≥ 100 为全宽。
 # 分界可以落在文字中间，所以文字按「段」输出（gput）：整段在分界一侧就一次输出，只有被分界切开的
 # 那一段才逐字符找切点——宽字符（用尽占 2 列）不拆、也不切开 UTF-8 序列（LC_ALL=C 下按字节处理）。
-# 状态全在全局变量里（约束 8）：GA 本组是否画液位、GW 总宽、GN 已填列数、GX 当前列、GBG 当前底色。
+# 状态全在全局变量里（约束 8）：GA 本组是否画液位、GW 总宽、GN 已填列数、GX 当前列、GBG 当前底色、GT 时间刻度所在列。
+# 时间刻度（5h / 7d）：窗口已过的时间占比落在哪一列，就给那一列的字符加下划线（SGR 4）。液位越过刻度 = 用得比
+# 时间快。只落在两端帽之间；重置时刻未知、不在本窗口内、已用尽、或正落在反显的数字上时不画。文字与宽度不变。
 # gw <串> → GWID：按 UTF-8 序列逐字符量显示宽度，与 locale 无关（dw 在非 UTF-8 locale 下只给字节数）
 gw() {
   local LC_ALL=C s=$1 t n w
@@ -1541,7 +1543,27 @@ gauge_begin() {
   k=F_$GK; GFC=${!k}; k=E_$GK; GEC=${!k}
   # 呼吸：主项为强红（CRIT）时已填色在 F 与 B 间每 2 秒切换一次（无状态，只看 now）
   if [ "$MOTION" = on ] && [ "${ROLE[$main]:-}" = CRIT ] && [ $(( now / 2 % 2 )) = 1 ]; then k=B_$GK; GFC=${!k}; fi
+  GT=-1
+  case "$1" in 5h) gauge_tick "$p" "${q5arg#*,}" 18000 ;; 7d) gauge_tick "$p" "${q7arg#*,}" 604800 ;; esac
   GA=1; GX=0; GBG=""
+}
+gauge_tick() {   # gauge_tick <已用%> <重置时刻> <窗口秒数>：定时间刻度所在列 GT
+  local r=${2%%.*}
+  [ "$1" -lt 100 ] && [[ $r =~ ^[1-9][0-9]{0,11}$ ]] || return 0
+  r=$(( r - now )); [ "$r" -gt 0 ] && [ "$r" -le "$3" ] || return 0
+  GT=$(( GW * ($3 - r) / $3 ))
+  [ "$GT" -lt 1 ] && GT=1; [ "$GT" -gt $(( GW - 2 )) ] && GT=$(( GW - 2 ))
+}
+# gcut <文本> <列宽> <列偏移>：切成 刻度前 / 刻度那个字符 / 其余 → TA TC TR 与列宽 WA WC（宽字符不拆）
+gcut() {
+  TA=""; TR=$1; WA=0; WC=1
+  if [ "$UTF8" = 1 ] && [ "${#TR}" = "$2" ]; then TA=${TR:0:$3}; TC=${TR:$3:1}; TR=${TR:$3 + 1}; WA=$3; return; fi
+  local LC_ALL=C
+  while [ -n "$TR" ]; do
+    utf8_first TC "$TR"; TR=${TR#"$TC"}; gw "$TC"; WC=$GWID
+    [ $(( WA + WC )) -gt "$3" ] && return
+    TA="${TA}${TC}"; WA=$(( WA + WC ))
+  done
 }
 gbg() {   # gbg F|E：底色换到已填 / 未填（已经是就不重复输出）
   [ "$GBG" = "$1" ] && return
@@ -1567,6 +1589,12 @@ gsplit() {
 gput() {
   local s=$1 t=$2 w=$3
   [ -n "$t" ] || return 0
+  if [ "$GT" -ge "$GX" ] && [ "$GT" -lt $(( GX + w )) ]; then     # 时间刻度落在这一段：切开，给那个字符加下划线
+    gcut "$t" "$w" $(( GT - GX )); GT=-1
+    local tc=$TC tr=$TR wc=$WC wr=$(( w - WA - WC ))
+    gput "$s" "$TA" "$WA"; gput "${s}${E}[4m" "$tc" "$wc"; out="${out}${E}[24m"; gput "$s" "$tr" "$wr"
+    return
+  fi
   if [ $(( GX + w )) -le "$GN" ]; then
     [ "$GBG" = F ] || { GBG=F; out="${out}${E}[48;${GFC}m"; }
     out="${out}${s}${t}"
@@ -1587,7 +1615,7 @@ gpaint() {
     if [ -n "${FLASH[$id]:-}" ]; then
       FSP=${t%%[!\ ]*}; rest=${t#"$FSP"}
       gput "$IC" "$FSP" "${#FSP}"; flash_colors "$id"
-      out="${out}${E}[1;38;${FT};48;${FB}m${rest}"; GX=$(( GX + ${#rest} )); GBG=""
+      out="${out}${E}[1;38;${FT};48;${FB}m${rest}"; GX=$(( GX + ${#rest} )); GBG=""    # 刻度落在反显数字里时这几秒不画
       return 0
     fi
   fi

@@ -2421,7 +2421,7 @@ class Gauge(unittest.TestCase):
         for loc in ('C', LOCALE):
             for gn in range(0, 7):
                 prog = (funcs + "E=$'\\033'; GFC='2;1;1;1'; GEC='2;2;2;2'; GX=0; GBG=''; out=''\n"
-                        f'GN={gn}\ngput "" "用尽 1" 6\nprintf "%s" "$out"\n')
+                        f'GN={gn} GT=-1\ngput "" "用尽 1" 6\nprintf "%s" "$out"\n')
                 r = subprocess.run(['bash', '--noprofile', '--norc', '-c', prog], capture_output=True,
                                    env=dict(os.environ, LC_ALL=loc), timeout=60)
                 self.assertEqual((r.returncode, r.stderr), (0, b''), (loc, gn))
@@ -2432,6 +2432,80 @@ class Gauge(unittest.TestCase):
                 # 宽字符按起始列归属：起始列 < GN 的字符整个已填
                 want = {0: 0, 1: 2, 2: 2, 3: 4, 4: 4, 5: 5, 6: 6}[gn]
                 self.assertEqual(filled, want, (loc, gn, out))
+
+
+class TimeTick(unittest.TestCase):
+    """时间刻度（12-16）：5h / 7d 胶囊里，窗口时间过了多少就给那一列的字符加下划线。"""
+
+    @staticmethod
+    def ticks(out, word):
+        """含 word 的胶囊里带下划线的列（从左端帽算第 0 列，宽字符按起始列）与胶囊总宽。"""
+        for m in re.finditer(CAP_L + '(.*?)' + CAP_R, out):
+            if word not in strip(m.group(1)):
+                continue
+            col, under, res = 1, False, []
+            for sgr, ch in re.findall(r'\x1b\[([0-9;]*)m|([^\x1b])', m.group(1)):
+                if ch:
+                    if under:
+                        res.append(col)
+                    col += 2 if unicodedata.east_asian_width(ch) in 'WF' else 1
+                elif sgr in ('4', '24', '0'):
+                    under = sgr == '4'
+            return res, col + 1
+        raise AssertionError(strip(out))
+
+    def frame(self, sb, t, left5=9000, left7=302400, env=None, tok=None, cols=220, **kw):
+        d = sb.stdin('tk', **kw)
+        for k, left in (('five_hour', left5), ('seven_day', left7)):
+            if k in d.get('rate_limits', {}):
+                d['rate_limits'][k]['resets_at'] = t + left
+        if tok is not None:
+            sb.write_tok('tk', **tok)
+        return sb.render(d, cols, env=dict(frozen_at(sb, t), **(env or {})))
+
+    def test_column_follows_elapsed_time(self):
+        with Sandbox() as sb:
+            for left in (18000, 17999, 13500, 9000, 4321, 60, 1):
+                for env in ({}, {'LC_ALL': 'C'}):
+                    got, w = self.ticks(self.frame(sb, sb.now, left5=left, q5=60, env=env), '5h')
+                    want = min(w - 2, max(1, w * (18000 - left) // 18000))
+                    self.assertEqual(got, [want], (left, w, env))
+            got, w = self.ticks(self.frame(sb, sb.now, left7=100000, q7=60), '7d')
+            self.assertEqual(got, [w * (604800 - 100000) // 604800])
+
+    def test_text_and_fill_are_unchanged(self):
+        with Sandbox() as on, Sandbox(conf_extra='gauge = off') as off:
+            a, b = (self.frame(sb, on.now, q5=60, q7=82) for sb in (on, off))
+            self.assertEqual(strip(a), strip(b))
+            self.assertNotIn('\x1b[4m', b, 'gauge = off 时没有液位可比，不画刻度')
+            pill = pill_with(a, '5h')
+            self.assertEqual(fill_count(pill, on.theme()['F_Q5']), expected_fill(len(pill), 60))
+
+    def test_absent_when_window_is_unknown_or_used_up(self):
+        with Sandbox() as sb:
+            self.assertEqual(self.ticks(self.frame(sb, sb.now, q5=100), '5h')[0], [])
+            self.assertEqual(self.ticks(self.frame(sb, sb.now, left5=18001, q5=60), '5h')[0], [])
+            self.assertNotIn('\x1b[4m', self.frame(sb, sb.now, ctx=60), 'ctx 没有时间窗口')
+            d = sb.stdin('tk', q5=60)
+            del d['rate_limits']['five_hour']['resets_at']
+            self.assertNotIn('\x1b[4m', sb.render(d))
+
+    def test_tick_yields_to_flashing_number_and_keeps_wide_text_whole(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            self.frame(sb, sb.now, q5=60)
+            for left, shown in ((12000, False), (6000, True)):         # 落在反显的数字上时让位，别处照画
+                out = self.frame(sb, sb.now + 2, left5=left, q5=82)
+                got, w = self.ticks(out, '5h')
+                self.assertEqual(got, [w * (18000 - left) // 18000] if shown else [])
+                self.assertIn(f'48;2;{sb.theme()["T_BAD"]}m82%', out)
+        with Sandbox() as sb:
+            tok = dict(q5lv='bad', q5out='用尽')                       # 不拆宽字符
+            for left in range(100, 18000, 900):
+                for env in ({}, {'LC_ALL': 'C'}):
+                    out = self.frame(sb, sb.now, left5=left, q5=99, tok=tok, env=env)
+                    got, w = self.ticks(out, '5h')
+                    self.assertEqual(len(got), 1, (left, env))
+                    self.assertIn(min(w - 2, max(1, w * (18000 - left) // 18000)) - got[0], (0, 1))
 
 
 class RelayGauge(unittest.TestCase):

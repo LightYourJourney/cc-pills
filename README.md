@@ -27,7 +27,9 @@ measured against)
   `mono`, `pastel`, `tokyo-glass`. Palettes are generated from your terminal's iTerm profile
   and checked against WCAG contrast on every text/pill pair.
 - **Level gauge and a little motion.** The `ctx`, `5h`, `7d` and daily budget / gateway limit pills fill
-  from the left up to the percentage used, at the same width (`gauge = off` to turn off). A critical percentage breathes
+  from the left up to the percentage used, at the same width (`gauge = off` to turn off). In `5h` and `7d`
+  one underlined character marks how much of the window has passed: fill beyond it means you are
+  using the quota faster than time. A critical percentage breathes
   slowly, and a percentage that crosses a threshold is highlighted for 6 seconds (`motion = off`).
   Both rely on `refreshInterval` to finish; without it the last frame stays on screen.
 - **Quota pacing, not just percentages.** Projects "will run out in…" from the window average
