@@ -74,7 +74,7 @@ def make_home(bg, fg):
     return home
 
 
-def palette(home, style, theme_name='auto', ver='6'):
+def palette(home, style, theme_name='auto', ver='7'):
     out = os.path.join(home, f'{theme_name}-{style}.cache')
     env = dict(os.environ, HOME=home, TERM_PROGRAM='iTerm.app', ITERM_PROFILE='P')
     subprocess.run([sys.executable, PATH, theme_name, out, '12', style, ver],
@@ -116,7 +116,7 @@ def run_theme(home, profile='P'):
     env = dict(os.environ, HOME=home, TERM_PROGRAM='iTerm.app')
     if profile is not None:
         env['ITERM_PROFILE'] = profile
-    subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '6'],
+    subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '7'],
                    env=env, capture_output=True, check=False, timeout=60)
     if not os.path.exists(out):
         return None
@@ -203,7 +203,7 @@ class ContrastMatrix(unittest.TestCase):
         for t in THEMES:
             for st in ('tint', 'tokyo-glass'):
                 kv, lines = palette(home, st, theme_name=t)
-                self.assertEqual(lines[0], f'THEME={t}/12/{st}/on/v6')
+                self.assertEqual(lines[0], f'THEME={t}/12/{st}/on/v7')
                 self.assertIn(f'NAME={t}', lines)
                 self.assertGreaterEqual(min(theme.contrast(level(v), level(kv['P_NEU']))
                                             for k, v in kv.items() if k.startswith('T_')), MIN_DIM)
@@ -359,7 +359,7 @@ class GaugePalette(unittest.TestCase):
             # 实际终端背景；浅色终端上 tokyo-glass 只对实际背景验收（与胶囊同口径）
             bgs = [bg] if theme.STYLES[st].get('tokens') and theme.is_light(bg) else [bg, rgb(theme.THEMES[name]['bg'])]
             pills = {k: v for k, v in out if k[:2] in ('P_', 'F_', 'E_', 'B_')}
-            for g in ('CTX', 'Q5', 'Q7'):
+            for g in ('CTX', 'Q5', 'Q7', 'USD'):
                 f, e = kv['F_' + g], kv['E_' + g]
                 if math.dist(theme.lab(f), theme.lab(e)) < theme.GAUGE_FE_DE:
                     bad.append(f'{name}/{st} #{bg[0]:02x} {g}: F/E ΔE {math.dist(theme.lab(f), theme.lab(e)):.1f}')
@@ -374,7 +374,7 @@ class GaugePalette(unittest.TestCase):
                 if theme.contrast(v, pills[pk]) < floor:
                     bad.append(f'{name}/{st} #{bg[0]:02x} {k} on {pk} = {theme.contrast(v, pills[pk]):.2f}')
             xs = {k[2:]: v for k, v in out if k.startswith('X_')}
-            for g in ('CTX', 'Q5', 'Q7'):
+            for g in ('CTX', 'Q5', 'Q7', 'USD'):
                 if xs.get('F_' + g, theme.q256(kv['F_' + g])) == xs.get('E_' + g, theme.q256(kv['E_' + g])):
                     bad.append(f'{name}/{st} #{bg[0]:02x} {g}: 256 色下 F 与 E 同号')
         self.assertGreater(n, 250)
@@ -383,7 +383,7 @@ class GaugePalette(unittest.TestCase):
     def test_b_lies_between_f_and_e(self):
         for name, st, bg, neu in list(self.cases())[::7]:
             kv = dict(self.palette(name, st, bg, neu))
-            for g in ('CTX', 'Q5', 'Q7'):
+            for g in ('CTX', 'Q5', 'Q7', 'USD'):
                 for i in range(3):
                     lo, hi = sorted((kv['F_' + g][i], kv['E_' + g][i]))
                     self.assertTrue(lo <= kv['B_' + g][i] <= hi, (name, st, g, i))
@@ -393,7 +393,7 @@ class GaugePalette(unittest.TestCase):
         for name in THEMES:
             for st in ('tint', 'cool', 'jewel'):
                 kv = dict(self.palette(name, st, rgb(theme.THEMES[name]['bg']), rgb(theme.THEMES[name]['model'])))
-                for g in ('CTX', 'Q5', 'Q7'):
+                for g in ('CTX', 'Q5', 'Q7', 'USD'):
                     p, f, e = kv['P_' + g], kv['F_' + g], kv['E_' + g]
                     self.assertGreater(theme.chroma(f), theme.chroma(p), (name, st, g))
                     self.assertLess(theme.chroma(e), theme.chroma(f), (name, st, g))
@@ -415,7 +415,7 @@ class GaugePalette(unittest.TestCase):
         for name in THEMES:
             bg = rgb(theme.THEMES[name]['bg'])
             kv = dict(self.palette(name, 'tokyo-glass', bg, bg))
-            for g in ('CTX', 'Q5', 'Q7'):
+            for g in ('CTX', 'Q5', 'Q7', 'USD'):
                 p, f, e = kv['P_' + g], kv['F_' + g], kv['E_' + g]
                 self.assertLessEqual(math.dist(theme.lab(e), theme.lab(p)), 6, (name, g))
                 self.assertGreater(math.dist(theme.lab(f), theme.lab(bg)), math.dist(theme.lab(e), theme.lab(bg)), (name, g))
@@ -433,11 +433,11 @@ class GaugePalette(unittest.TestCase):
         home = make_home('#1e1f29', '#e6e6e6')
         for arg, want in (('on', 'on'), ('off', 'off'), (None, 'on'), ('bogus', 'on')):
             out = os.path.join(home, f'g-{arg}.cache')
-            argv = [sys.executable, PATH, 'dracula', out, '12', 'tint', '6'] + ([arg] if arg else [])
+            argv = [sys.executable, PATH, 'dracula', out, '12', 'tint', '7'] + ([arg] if arg else [])
             subprocess.run(argv, env=dict(os.environ, HOME=home), capture_output=True, check=True, timeout=60)
             with open(out) as f:
                 lines = f.read().splitlines()
-            self.assertEqual(lines[0], f'THEME=dracula/12/tint/{want}/v6', arg)
+            self.assertEqual(lines[0], f'THEME=dracula/12/tint/{want}/v7', arg)
             keys = {l.split('=', 1)[0] for l in lines if '=' in l}
             self.assertEqual({'F_CTX', 'E_Q5', 'B_Q7'} <= keys, want == 'on', arg)
 
@@ -765,7 +765,7 @@ class AutoDetect(unittest.TestCase):
                            'Background Color': comp('#101010'), 'Foreground Color': comp('#e0e0e0')})
         lines = run_theme(home)
         self.assertIsNotNone(lines, 'plist 损坏时没写出色板（异常逃出了回落分支）')
-        self.assertEqual(lines[0], 'THEME=auto/12/tint/on/v6')
+        self.assertEqual(lines[0], 'THEME=auto/12/tint/on/v7')
         self.assertIn('NAME=tokyonight', lines)
         self.assertIn('P_NEU', dict(l.split('=', 1) for l in lines if '=' in l))
 
@@ -790,7 +790,7 @@ class AutoDetect(unittest.TestCase):
             env.pop('LC_TERMINAL', None)              # 外层终端的 LC_TERMINAL 会漏进来
             if lc_terminal:
                 env['LC_TERMINAL'] = lc_terminal
-            subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '6'],
+            subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '7'],
                            env=env, capture_output=True, check=False, timeout=60)
             with open(out) as f:
                 lines = f.read().split('\n')
@@ -813,7 +813,7 @@ class AutoDetect(unittest.TestCase):
                 f.write('#!/bin/sh\necho ' + ('Dark' if want_dark else 'Light') + '\n')
             os.chmod(os.path.join(fake, 'defaults'), 0o755)
             out = os.path.join(home, 'auto-tint.cache')
-            subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '6'],
+            subprocess.run([sys.executable, PATH, 'auto', out, '12', 'tint', '7'],
                            env=dict(os.environ, HOME=home, TERM_PROGRAM='iTerm.app', ITERM_PROFILE='Split',
                                     PATH=fake + os.pathsep + os.environ['PATH']),
                            capture_output=True, check=False, timeout=60)
@@ -827,12 +827,12 @@ class AutoDetect(unittest.TestCase):
         prof['Foreground Color'] = {'Red Component': -0.05, 'Green Component': 1.08, 'Blue Component': 0.8}
         home = iterm_home(prof, guid='G-P3')
         out = os.path.join(home, 'p3.cache')
-        subprocess.run([sys.executable, PATH, 'auto', out, 'notanint', 'tint', '6'],
+        subprocess.run([sys.executable, PATH, 'auto', out, 'notanint', 'tint', '7'],
                        env=dict(os.environ, HOME=home, TERM_PROGRAM='iTerm.app', ITERM_PROFILE='P3'),
                        capture_output=True, check=False, timeout=60)
         with open(out) as f:
             lines = f.read().splitlines()
-        self.assertTrue(lines[0].startswith('THEME=auto/12/tint/on/v6'))
+        self.assertTrue(lines[0].startswith('THEME=auto/12/tint/on/v7'))
         for l in lines:
             k, _, v = l.partition('=')
             if k[:2] in ('P_', 'T_', 'L_'):
@@ -853,12 +853,12 @@ class Encoding(unittest.TestCase):
         env = dict(os.environ, HOME=home, LC_ALL='C', PYTHONCOERCECLOCALE='0', PYTHONUTF8='0')
         for k in ('TERM_PROGRAM', 'LC_TERMINAL', 'PYTHONIOENCODING'):
             env.pop(k, None)
-        r = subprocess.run([sys.executable, PATH, '主题', out, '12', 'tint', '6'],
+        r = subprocess.run([sys.executable, PATH, '主题', out, '12', 'tint', '7'],
                            env=env, capture_output=True, timeout=60)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b'', b''))
         with open(out, 'rb') as f:
             lines = f.read().split(b'\n')
-        self.assertEqual(lines[:2], [b'THEME=' + os.fsencode('主题') + b'/12/tint/on/v6', b'NAME=tokyonight'])
+        self.assertEqual(lines[:2], [b'THEME=' + os.fsencode('主题') + b'/12/tint/on/v7', b'NAME=tokyonight'])
         self.assertTrue(all(l.isascii() for l in lines[1:]), '首行之外出现了非 ASCII 内容')
 
 

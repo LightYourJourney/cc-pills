@@ -467,7 +467,7 @@ class Robustness(unittest.TestCase):
         with Sandbox() as sb:
             tc = next(os.path.join(sb.tmp, f) for f in os.listdir(sb.tmp) if f.startswith('claude-sl-theme-'))
             with open(tc, 'w') as f:
-                f.write('THEME=dracula/12/tint/on/v6\nP_NEU=08;09;10\nP_CTX=40;40;40;40\nT_NEU=250;250;250\nT_DIM=;\n')
+                f.write('THEME=dracula/12/tint/on/v7\nP_NEU=08;09;10\nP_CTX=40;40;40;40\nT_NEU=250;250;250\nT_DIM=;\n')
             # 四段色值必须被拒收：只剩三段才能进 $((10#…))，否则两种色深都报算术错误
             for ct in ('truecolor', ''):
                 r = sb.render(sb.stdin(), cols='080', env={'COLORTERM': ct}, raw=True)
@@ -1914,14 +1914,15 @@ RELAY = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
 
 
 class RelayDayColour(unittest.TestCase):
-    """日预算 / 供应商日限额：颜色看当前已用百分比（r_today / r_limit），不只靠后台缓存的等级。"""
+    """日预算 / 供应商日限额：颜色看当前已用百分比（r_today / r_limit），不只靠后台缓存的等级。
+    液位关掉：分界会把金额切成两段，color_of 按整段文字找（液位见 RelayGauge）。"""
 
     def paint(self, sb, text, today='17', limit='20', cols=220, extra_env=None, **tok):
         sb.write_tok('d', rcost='4.20', rtoday=today, rlimit=limit, **tok)
         return color_of(sb.render(sb.stdin('d'), cols, env=dict(RELAY, **(extra_env or {}))), text)
 
     def test_used_at_bad_at_stays_red_whatever_the_cached_level(self):
-        with Sandbox() as sb:
+        with Sandbox(conf_extra='gauge = off') as sb:
             bad, plain = sb.theme()['T_BAD'], sb.theme()['T_NEU']
             for name, tok in (('high', dict(dlv='high')),
                               ('偏快', dict(dlv='warn', dout='risk')),
@@ -1933,7 +1934,7 @@ class RelayDayColour(unittest.TestCase):
                              '低于 bad_at 时「偏快」只让 out 变黄，百分比保持原色')
 
     def test_percentage_is_floored_and_follows_bad_at_and_crit_at(self):
-        with Sandbox(conf_extra='bad_at = 50\ncrit_at = 90') as sb:
+        with Sandbox(conf_extra='gauge = off\nbad_at = 50\ncrit_at = 90') as sb:
             t = sb.theme()
             for today, limit, want in (('10', '20', t['T_BAD']), ('9.9999', '20', t['T_NEU']),
                                        ('19', '20', t['T_CRIT']), ('25', '20', t['T_CRIT'])):
@@ -1941,7 +1942,7 @@ class RelayDayColour(unittest.TestCase):
                                  f'{today}/{limit}')
 
     def test_unusable_amounts_keep_the_old_behaviour(self):
-        with Sandbox() as sb:
+        with Sandbox(conf_extra='gauge = off') as sb:
             plain = sb.theme()['T_NEU']
             # 限额为 0、金额格式不对、位数过长：不猜百分比，按缓存等级（这里无等级 → 普通色）
             for today, limit in (('17', '0'), ('17', '0.0000'), ('1e+1', '20'), ('1.2.3', '20'),
@@ -1953,7 +1954,7 @@ class RelayDayColour(unittest.TestCase):
                     self.assertEqual(color_of(out, seg), plain, f'{today}/{limit}')
 
     def test_red_day_limit_is_never_dropped_at_narrow_widths(self):
-        with Sandbox() as sb:
+        with Sandbox(conf_extra='gauge = off') as sb:
             def shown(cols, today, **kw):
                 sb.write_tok('d', rcost='4.20', rtoday=today, rlimit='20', **kw)
                 return '/$20.00' in strip(sb.render(sb.stdin('d'), cols, env=RELAY))
@@ -2356,7 +2357,7 @@ class Gauge(unittest.TestCase):
         with Sandbox(conf_extra='gauge = off') as sb:
             th = sb.theme()
             self.assertFalse([k for k in th if k[:2] in ('F_', 'E_', 'B_')])
-            self.assertTrue(th['THEME'].endswith('/off/v6'), th['THEME'])
+            self.assertTrue(th['THEME'].endswith('/off/v7'), th['THEME'])
             pill = pill_with(self.render(sb, ctx=42), 'ctx')
             self.assertEqual(len({c for _, c in pill}), 1)
 
@@ -2431,6 +2432,66 @@ class Gauge(unittest.TestCase):
                 # 宽字符按起始列归属：起始列 < GN 的字符整个已填
                 want = {0: 0, 1: 2, 2: 2, 3: 4, 4: 4, 5: 5, 6: 6}[gn]
                 self.assertEqual(filled, want, (loc, gn, out))
+
+
+class RelayGauge(unittest.TestCase):
+    """日预算 / 网关限额胶囊的液位（12-16）。"""
+
+    def pill(self, sb, word, spend=None, env=None, **tok):
+        sb.write_tok('rg', rcost='4.20', **tok)
+        return pill_with(sb.render(sb.stdin('rg', **({'spend': spend} if spend else {})), 220,
+                                   env=dict(RELAY, **(env or {}))), word)
+
+    def check(self, sb, pill, pct, fill='F_USD'):
+        th = sb.theme()
+        n, i = expected_fill(len(pill), pct), 0
+        while i < n:                        # 宽字符在 pill 里占两格，不拆：起始列已填就整个算已填
+            i += 2 if unicodedata.east_asian_width(pill[i][0]) in 'WF' else 1
+        self.assertEqual([bg for _, bg in pill], [th[fill]] * i + [th['E_USD']] * (len(pill) - i), pct)
+
+    def test_daily_budget_fills_by_amount(self):
+        with Sandbox() as sb:
+            for today, pct in (('0', 0), ('0.1', 0), ('5', 25), ('17', 85), ('20', 100), ('31', 100)):
+                self.check(sb, self.pill(sb, '/$20.00', rtoday=today, rlimit='20', dlv='ok'), pct)
+
+    def test_gateway_limit_fills_with_wide_label_in_any_locale(self):
+        with Sandbox() as sb:
+            for pct in range(0, 101, 7):
+                for env in ({}, {'LC_ALL': 'C'}):
+                    sp = {'used_percentage': pct, 'period': 'weekly'}
+                    self.check(sb, self.pill(sb, '本周', spend=sp, env=env), pct)
+
+    def test_both_limits_in_one_pill_follow_the_fuller_one(self):
+        with Sandbox() as sb:
+            for today, sp, want in (('5', 60, 60), ('17', 60, 85)):
+                pill = self.pill(sb, '本周', spend={'used_percentage': sp, 'period': 'weekly'},
+                                 rsource='local', rtoday=today, rlimit='20', dlv='ok')
+                self.assertIn('/$20.00', ''.join(c for c, _ in pill))
+                self.check(sb, pill, want)
+
+    def test_budget_alerts_without_amount(self):
+        """「已达预算」按满画；「可能超支」没有可信百分比，保持纯色。"""
+        with Sandbox() as sb:
+            tok = dict(rsource='local', rtoday='21', rpartial='day')
+            self.check(sb, self.pill(sb, '达', ralert='reached', **tok), 100)
+            pill = self.pill(sb, '能', ralert='possible', env={'daypct': '40'}, **tok)
+            self.assertEqual({bg for _, bg in pill}, {sb.theme()['P_USD']})
+
+    def test_breathes_only_when_the_fuller_limit_is_critical(self):
+        with Sandbox(conf_extra='motion = on') as sb:
+            t = sb.now - sb.now % 4 + 2
+            for pct, fill in ((97, 'B_USD'), (90, 'F_USD')):
+                pill = self.pill(sb, '本周', spend={'used_percentage': pct, 'period': 'weekly'}, env=frozen_at(sb, t))
+                self.check(sb, pill, pct, fill)
+
+    def test_text_is_unchanged_and_cost_pill_stays_plain(self):
+        with Sandbox() as on, Sandbox(conf_extra='gauge = off') as off:
+            outs = []
+            for sb in (on, off):
+                sb.write_tok('rg', rcost='4.20', rtoday='5', rlimit='20', dlv='warn', dout='3h10m')
+                outs.append(sb.render(sb.stdin('rg'), 220, env=RELAY))
+            self.assertEqual(strip(outs[0]), strip(outs[1]))
+            self.assertEqual({bg for _, bg in pill_with(outs[0], '$4.20')}, {on.theme()['P_USD']})
 
 
 class Motion(unittest.TestCase):
@@ -2664,7 +2725,7 @@ class Motion(unittest.TestCase):
             self.assertEqual((f['gauge'], f['motion'], f['conf_bad']), ('on', 'off', 'gauge motion'))
         # 没有配置文件时两者都默认开（RENDERER_FACTS 在不存在的配置目录下取自述）
         self.assertEqual((RENDERER_FACTS['gauge'], RENDERER_FACTS['motion']), ('on', 'on'))
-        self.assertTrue(RENDERER_FACTS['theme_want'].endswith('/on/v6'), RENDERER_FACTS['theme_want'])
+        self.assertTrue(RENDERER_FACTS['theme_want'].endswith('/on/v7'), RENDERER_FACTS['theme_want'])
 
 
 if __name__ == '__main__':

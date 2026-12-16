@@ -51,7 +51,7 @@
 # 胶囊风格：tint（默认）/ cool / jewel / glass / mono / pastel / tokyo-glass，见
 # statusline-theme.py 的 STYLES。色板由 statusline-theme.py 运行时计算并做对比度验收；
 # THEME=auto 时读 iTerm 当前 profile 的 ANSI 色识别终端主题。
-# 液位（GAUGE=on，默认）：ctx / 5h / 7d 三个胶囊的底色从左填到已用百分比（F_ 已填 / E_ 未填），
+# 液位（GAUGE=on，默认）：ctx / 5h / 7d / 日预算与网关限额胶囊的底色从左填到已用百分比（F_ 已填 / E_ 未填），
 # 总宽不变，其余胶囊照旧；去掉 SGR 后的文字与 GAUGE=off 逐字相同。动效（MOTION=on，默认）：
 # 百分比为强红（CRIT）时已填色按 (now/2)%2 在 F_ 与 B_ 间切换（呼吸，无状态）；百分比跨档（升降都算）
 # 后 FLASH_SECS 秒内把该项的数字反显。两者的收尾都靠状态栏再刷新一次（refreshInterval），没设时停在最后一帧。
@@ -209,7 +209,7 @@ CTX_BAD=90               # ctx 已用 ≥ 此值 → 红
 CRIT_AT=95               # 额度已用 ≥ 此值 → 强红；ctx 还要同时 ≥ CTX_BAD（T_CRIT；只有 tokyo-glass 与红色有别）
 PILL_STYLE=tint          # 胶囊风格：tint cool jewel glass mono pastel tokyo-glass（见 statusline-theme.py STYLES）
 PILL_CHROMA=12           # tint 风格的淡染彩度（0 = 所有胶囊同一底色）
-GAUGE=on                 # on | off：ctx / 5h / 7d 三个胶囊的底色按已用百分比从左填起（液位）
+GAUGE=on                 # on | off：ctx / 5h / 7d / 日预算与网关限额胶囊的底色按已用百分比从左填起（液位）
 MOTION=on                # on | off：动效——告警液面呼吸、百分比跨档时反显几秒（依赖 refreshInterval，见 DECISIONS）
 FLASH_SECS=6             # 跨档提示（百分比反显）持续的秒数
 STATUS_PAGE=off           # on | off：是否定时请求 status.claude.com（off 时零网络请求、不显示服务状态）
@@ -223,9 +223,9 @@ LOCK_STALE=30            # 后台刷新锁超过此秒数视为残锁
 CACHE_MAX_AGE=30         # 默认根内 token / skip / git 缓存、残留临时文件与空/仅含 owner 刷新锁目录的保留天数
                          # （会话状态另外要求记录里的 transcript 已不存在；后台每天清一次）
 PRUNE_GAP=86400          # 两次清理的最小间隔（秒）
-PALETTE_V=6              # 色板缓存格式版本：theme.py 新增 / 改名键时 +1，首行不符即重算
+PALETTE_V=7              # 色板缓存格式版本：theme.py 新增 / 改名键时 +1，首行不符即重算
                          # v5：新增 X_*（256 色复核后的备用色号）
-                         # v6：新增 F_* / E_* / B_*（液位胶囊），首行加 gauge 段
+                         # v6：新增 F_* / E_* / B_*（液位胶囊），首行加 gauge 段；v7：再加 F/E/B_USD（日预算 / 网关限额）
 JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
@@ -536,8 +536,8 @@ relay_env() {
 }
 # 渲染要用到的全部颜色键：load_palette 判缺键、同步路径改写成 SGR 片段共用这一份。必须写在一行里。
 PAL_KEYS="P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT L_CTX L_QUOTA L_Q7 L_USD T_WARN T_BAD T_MUTED T_DIM"
-# 液位胶囊（gauge=on）另要这九个：已填 F / 未填 E / 呼吸的另一档 B
-[ "$GAUGE" = on ] && PAL_KEYS="$PAL_KEYS F_CTX F_Q5 F_Q7 E_CTX E_Q5 E_Q7 B_CTX B_Q5 B_Q7"
+# 液位胶囊（gauge=on）另要这十二个：已填 F / 未填 E / 呼吸的另一档 B
+[ "$GAUGE" = on ] && PAL_KEYS="$PAL_KEYS F_CTX F_Q5 F_Q7 F_USD E_CTX E_Q5 E_Q7 E_USD B_CTX B_Q5 B_Q7 B_USD"
 # 读色板缓存 → P_* / T_* / L_* / W_* / X_*；NC=0 表示本轮可以上色，PAL_OK 是不看终端色深时的结论，
 # CDEPTH 是色深（2 真彩 / 5 256 色 / 0 无色）。同步路径与 --facts 共用这一份判定。
 load_palette() {
@@ -574,7 +574,7 @@ load_palette() {
       # 升级前的旧色板（首行不符、等后台重算）没有液位的三色：先按胶囊底色显示，免得闪一次无色
       if [ "$GAUGE" = on ] && [ "$cache_theme" != "${THEME_WANT#THEME=}" ]; then
         : "${F_CTX:=$P_CTX}" "${E_CTX:=$P_CTX}" "${B_CTX:=$P_CTX}" "${F_Q5:=$P_Q5}" "${E_Q5:=$P_Q5}" "${B_Q5:=$P_Q5}"
-        : "${F_Q7:=$P_Q7}" "${E_Q7:=$P_Q7}" "${B_Q7:=$P_Q7}"
+        : "${F_Q7:=$P_Q7}" "${E_Q7:=$P_Q7}" "${B_Q7:=$P_Q7}" "${F_USD:=$P_USD}" "${E_USD:=$P_USD}" "${B_USD:=$P_USD}"
       fi
       # 回退之后渲染要用的键还有空的（写了一半 / 手工改过的色板，缺 T_SEC、T_DIM 这类没有旧键可退的）
       # → 整份不用、等后台重算：照用的话缺的那一个同样拼出非法 SGR（12-10）
@@ -1057,6 +1057,7 @@ for v in $F_STDIN; do
 done
 # 模式（见头部「费用口径」）：有 5h / 7d → 订阅；否则非官方 ANTHROPIC_BASE_URL → 中转站；都没有 → 订阅
 mode=sub
+daypct=""                 # 日预算 / 日限额的已用百分比（液位用）；先清空，不继承环境变量
 [ -z "$q5" ] && [ -z "$q7" ] && relay_env && mode=relay
 # 过期窗口仍能识别订阅模式，旧窗口的百分比与用尽提醒均已失效。
 [ "$q5" = expired ] && q5=""
@@ -1494,7 +1495,7 @@ flash_colors() {
 }
 
 # ── 液位胶囊（GAUGE=on）──────────────────────────────────────────────────
-# ctx / 5h / 7d 三组的底色从左填到已用百分比，总宽（含两端帽）不变：填充列数 = 总宽 × 已用% 四舍五入，
+# ctx / 5h / 7d / day（日预算与网关限额）四组的底色从左填到已用百分比，总宽（含两端帽）不变：填充列数 = 总宽 × 已用% 四舍五入，
 # 0 < p < 100 时夹在 1..总宽-1（有一点用量就看得见，没满就不填右帽），0 为 0，≥ 100 为全宽。
 # 分界可以落在文字中间，所以文字按「段」输出（gput）：整段在分界一侧就一次输出，只有被分界切开的
 # 那一段才逐字符找切点——宽字符（用尽占 2 列）不拆、也不切开 UTF-8 序列（LC_ALL=C 下按字节处理）。
@@ -1514,7 +1515,16 @@ gauge_begin() {
   local id w=2 n=0 p="" k main
   GA=0
   [ "$GAUGE_ON" = 1 ] || return 0
-  case "$1" in ctx) p=$ctx; GK=CTX; main=ctx ;; 5h) p=$q5; GK=Q5; main=q5 ;; 7d) p=$q7; GK=Q7; main=q7 ;; *) return 0 ;; esac
+  case "$1" in ctx) p=$ctx; GK=CTX; main=ctx ;; 5h) p=$q5; GK=Q5; main=q5 ;; 7d) p=$q7; GK=Q7; main=q7 ;;
+    day)                                     # 日预算与网关限额可能同在这个胶囊：按已用比例更高的那个画
+      GK=USD
+      if [ "${LV[day]:--1}" -ge 0 ]; then
+        [ -n "$daypct" ] || return 0         # 「可能超支」没有可信的百分比：不画，免得被限额的低液面误导
+        p=$daypct; main=day
+      fi
+      if [ "${LV[spend]:--1}" -ge 0 ] && { [ -z "$p" ] || [ "$sp" -gt "$p" ]; }; then p=$sp; main=spend; fi ;;
+    *) return 0 ;;
+  esac
   [ -n "$p" ] || return 0
   if [ "$UTF8" = 1 ]; then
     w=$(( 2 + GS[$1] + (GC[$1] - 1) * ${#JOIN} ))       # fit / calc_width 已按当前写法记好的各组宽度
@@ -1572,8 +1582,8 @@ gpaint() {
   icolor "$id"
   if [ "$UTF8" = 1 ]; then w=${VW[$id#${LV[$id]}]}; else gw "$t"; w=$GWID; fi
   if [ -n "$l" ] && [ "${t#"$l"}" != "$t" ]; then
-    lcolor "$id"; gput "${E}[22;38;${LCV}m" "$l" "${#l}"
-    t=${t#"$l"}; w=$(( w - ${#l} ))
+    gw "$l"; lcolor "$id"; gput "${E}[22;38;${LCV}m" "$l" "$GWID"    # 网关限额的标签是中文，占 2 列
+    t=${t#"$l"}; w=$(( w - GWID ))
     if [ -n "${FLASH[$id]:-}" ]; then
       FSP=${t%%[!\ ]*}; rest=${t#"$FSP"}
       gput "$IC" "$FSP" "${#FSP}"; flash_colors "$id"
@@ -1585,7 +1595,7 @@ gpaint() {
 }
 
 # 渲染：胶囊底色按组（pcolor），每一项按自己的角色上色（NEU 中性 / DIR、GIT 点缀 /
-# WARN、BAD 语义色，BAD 加粗；MUTED 弱化）。尾段也包进胶囊。ctx / 5h / 7d 三组在 GAUGE_ON 时走液位分支
+# WARN、BAD 语义色，BAD 加粗；MUTED 弱化）。尾段也包进胶囊。ctx / 5h / 7d / day 四组在 GAUGE_ON 时走液位分支
 render() {
   local id pg="" t j
   out=""; GA=0
@@ -1744,7 +1754,7 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
     if [ -n "$t1" ] && [ "$r_gest" = estimate ] && [[ $r_source == local* ]]; then t1="~$t1"; fi
     if [ -n "$t1" ] && [ -n "$MONEY" ] && { [ -z "$sp" ] || [[ $r_source == local* ]]; }; then
       day_pct "$r_today" "$r_limit"
-      pl "$dlv" "$DPCT"; item day day "$R" "${t1}/${MONEY}"
+      pl "$dlv" "$DPCT"; item day day "$R" "${t1}/${MONEY}"; daypct=$DPCT
       al "$dlv"; outtxt "$dout"; item dout day "$R" "$OT" "!"
       risky "$dlv" "$DPCT" && NODROP[day]=1
     else
@@ -1760,7 +1770,7 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
       item today usd SEC "$t1"
       case $r_alert in
         possible) item day day WARN "可能超支"; NODROP[day]=1 ;;
-        reached) item day day CRIT "已达预算"; NODROP[day]=1 ;;
+        reached) item day day CRIT "已达预算"; NODROP[day]=1; daypct=100 ;;
       esac
     fi
   elif [ "$r_state" = pending ]; then
