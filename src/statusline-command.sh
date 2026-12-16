@@ -86,7 +86,7 @@
 # -------------
 # ctx / 额度 / hit / io / 费用均为客户端估算值，不是账单权威值。任一字段缺失时对应项
 # 【整项隐藏】，绝不显示推算值或占位数字。字段口径：
-#   - ctx：context_window.used_percentage（已用；缺失时回退 100-remaining）；绝对值
+#   - ctx：context_window.used_percentage（已用，Claude Code 2.1.336 起是占自动压缩窗口的比例；缺失时回退 100-remaining）；绝对值
 #     total_input_tokens 是「当前上下文」（= input + cache 读写，非累计）。不显示窗口大小。
 #   - 5h / 7d：rate_limits.five_hour / seven_day 的已用 %（账号级）+ resets_at 倒计时。同一账号的多个会话
 #     各自只在收到 API 响应时才拿到新读数，所以显示值来自「本会话刚收到的 stdin」或「各会话合并的共享值」

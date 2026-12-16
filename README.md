@@ -12,7 +12,7 @@ responsive, cached, and honest about what it cannot know.
 ![Four states of the status line: normal use, quota past half, the highlight when a threshold is crossed, and critical](docs/images/pills.png)
 
 From top to bottom: normal use; past half of the quota, with reset times and the 7-day limit shown; the six-second
-highlight when a threshold is crossed; critical, with the predicted time left. The numbers are sample data.
+highlight when a threshold is crossed, with the prompt cache about to expire; critical, with the predicted time left. The numbers are sample data.
 
 - **One line, degrades by priority.** The default sequence keeps ten items visible.
   When a shorter form frees up space, the renderer restores items that fit.
