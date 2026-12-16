@@ -55,6 +55,9 @@
      用完倒计时写「用尽」。
      中转站日限额的窗口均速 = 当前供应商可归属今日 ÷ 自零点以来时长；网关日限额仍用
      网关上报的百分比。日限额的速率不并本会话 $/h（可能来自其它供应商 / '_session'）。
+     例外：5h 另有一套更保守的规则（12-16，见 q5_pace）：已用 < 20% 不预测；近期速率可信（最近两个半衰期内正增量 ≥ 3 次、
+     跨度 ≥ 60 秒、单次贡献 ≤ 90%、rate() 有值）才用，且只外推 45 分钟、之后按窗口均速（分母至少 1800 秒）；不可信只用窗口均速；
+     不输出 risk（「偏快」）。5h 追踪器由各会话共享（见 7）。
      例外：7d 只用窗口均速，且窗口过满 1 天才外推——周窗口有昼夜节律，开窗头几小时按
      24h 连续外推一整周会系统性高估（实测：开窗 6.9h 用 30% 即被判「16 小时后用完」）。
 
@@ -68,6 +71,8 @@
      docs/DECISIONS.md），追踪器与 forecast / window_pace 一律用合并后的有效值与有效重置时刻。没有合法的未过期
      7d 重置时刻、拿不到锁、读写失败时静默用 raw。输出另带本轮见到的 raw（q5raw / q7raw，原文「已用,重置时刻」），
      渲染侧据此判断 stdin 是否比缓存新。断点里的可选键 qraw 记着本会话上一次见到的 raw。
+     共享文件的第二行（可选，JSON）存 5h 追踪器：quota_effective 持锁时读它、用有效值 track、写回并复制进 st['trk']['q5']，
+     各会话的近期速率因此一致。第一行格式不变；第二行坏了（形状 / 数值 / 长度）按没有。
 
 输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个 FIELDS 指标；拿不到的指标整行不写（不用占位符）。
 bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一行；首行与它的 TOK_V 不符（别的
@@ -164,6 +169,13 @@ WINDOW = {'q5': (18000, 1800, True), 'q7': (604800, 86400, False)}
 # 网关花费限额按 period 取窗口（月按 UTC 自然月）；日限额并用近期速率，周 / 月同 7d 只用窗口均速
 SP_WINDOW = {'daily': (86400, 1800, True), 'weekly': (604800, 86400, False),
              'monthly': (None, 86400, False)}
+# 5h 预测（12-16）：已用低于此（%）不预测；近期速率可信需 Q5_STEPS 次正增量、跨度 ≥ Q5_SPAN 秒；
+# 近期速率只外推 Q5_HORIZON 秒（45 分钟），之后按窗口均速（分母至少 Q5_AVG_MIN 秒）
+Q5_MIN_USED = 20
+Q5_STEPS = 3
+Q5_SPAN = 60
+Q5_HORIZON = 2700
+Q5_AVG_MIN = 1800
 # 预计用完倒计时短于此值即判 bad（「很快用完」）
 URGENT = {'q5': 1800, 'q7': 21600, 'day': 3600, 'sp': 3600}
 EXHAUSTED = '用尽'            # 已用 ≥ 100% 时的「用完倒计时」段
@@ -1573,7 +1585,43 @@ def forecast(st, kind, pct, reset, now, th, output):
         except (ValueError, OverflowError, OSError):
             win = 0
     left = min(reset - now, win)
+    if kind == 'q5':
+        return q5_pace(st, pct, left, win - left, now, th, output)
     return window_pace(st, key, pct, 100, left, win - left, minel, recent, now, th, output)
+
+
+def q5_recent_rate(st, now):
+    """5h 近期速率（%/秒）；不可信返回 None。可信 = 最近两个半衰期内正增量 ≥ Q5_STEPS 次、首末跨度
+    ≥ Q5_SPAN 秒、没有哪一次占总增量的 90% 以上，且 rate() 有值。"""
+    t = st['trk'].get('q5') or {}
+    seen = [(when, v) for when, v in t.get('changes', [])
+            if when <= now + QUOTA_SKEW and now - when <= 2 * TRACK['q5'][0]]
+    if len(seen) < Q5_STEPS or seen[-1][0] - seen[0][0] < Q5_SPAN:
+        return None
+    if max(v for _, v in seen) > 0.9 * sum(v for _, v in seen):
+        return None
+    return rate(st, 'q5', now)
+
+
+def q5_pace(st, used, left, el, now, th, output=None):
+    """5h 额度的节奏 → (等级, 用完倒计时)（12-16 用户裁定，docs/DECISIONS.md「5h 预测更保守」）。
+    已用 < Q5_MIN_USED 不预测，等级只由百分比定。近期速率可信时只外推 Q5_HORIZON 秒，之后按窗口均速：
+    base = 已用 ÷ max(已过秒数, Q5_AVG_MIN)，hi = max(近期速率, base)；hi × 外推时长够用完就按 hi，
+    否则 Q5_HORIZON + 其余额度 ÷ base。不可信时只用窗口均速（窗口已过 ≥ Q5_AVG_MIN 秒才有）。
+    折成一个等效速率交给 pace（分级、超过重置不报、绝对时刻都在那里）；5h 不输出 risk（「偏快」）。"""
+    rates = []
+    if Q5_MIN_USED <= used < 100:
+        need = 100 - used
+        latest = q5_recent_rate(st, now)
+        if latest is not None:
+            base = used / max(el, Q5_AVG_MIN)
+            hi = max(latest, base)
+            eta = need / hi if hi * Q5_HORIZON >= need else Q5_HORIZON + (need - hi * Q5_HORIZON) / base
+            rates = [need / eta]
+        elif el >= Q5_AVG_MIN:
+            rates = [used / el]
+    return pace(used, 100, left, rates, th, URGENT['q5'],
+                deadline=(output, 'q5eta', now) if output is not None else None)
 
 
 # ── 账号级额度共享（12-16）──────────────────────────────────────────────
@@ -1582,11 +1630,15 @@ def forecast(st, kind, pct, reset, now, th, output):
 # $TMP/claude-sl-quota-<7d 重置时刻>.cache 一行 tab 分隔：5h 重置 / 5h 百分比 / 7d 百分比（没有 5h 时
 # 前两项写 -）。7d 的 resets_at 充当账号标识。读写都在锁（claude-sl-quota-<…>.lock，flock）里；
 # 拿不到锁 / 读写失败 / 文件是符号链接或目录 → 静默用本会话的 raw，行为同没有这个功能。
+# 第二行（可选）是 5h 追踪器（JSON，见 quota_tracker_parse）：各会话用同一份追踪器，预测才一致；
+# 第一行的格式一个字不变（bash 侧与旧版助手只读第一行）。第二行按不可信数据处理，坏了按没有。
 QUOTA_RESET = re.compile(r'[1-9][0-9]{0,11}')
 QUOTA_PCT = re.compile(r'100(\.0{1,3})?|[0-9]{1,2}(\.[0-9]{1,3})?')
 QUOTA_RAW = re.compile(r'[0-9.eE+,-]{1,64}')
 QUOTA_LINE_MAX = 64            # 共享文件一行的长度上限；bash 侧只读这么多
 QUOTA_LOCK_WAIT = 1.0          # 等锁的上限（秒）；等不到就用 raw，不能卡住后台刷新
+QUOTA_FILE_MAX = 1024          # 整个共享文件（含第二行追踪器）的长度上限；超了只认第一行
+QUOTA_SKEW = 10                # 共享追踪器的时刻比本进程的 now 晚不超过这么多秒，按「同一时刻」处理（见 quota_merge）
 Q_MILLI = Decimal('0.001')
 
 
@@ -1617,8 +1669,40 @@ def quota_reset(text, now):
     return int(text) if QUOTA_RESET.fullmatch(text) and int(text) > now else None
 
 
+def quota_tracker_parse(text):
+    """共享文件第二行 → track() 用的追踪器 dict；形状不对、数值越界或超长返回 None（按没有）。
+    形状：{"ew":%/秒,"lt":时刻,"lv":已用%,"t0":起算时刻,"ep":5h 重置时刻,"ch":[[时刻,增量],…最多 8 个]}。"""
+    if len(text) > QUOTA_FILE_MAX:
+        return None
+    try:
+        d = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(d, dict) or d.keys() != {'ew', 'lt', 'lv', 't0', 'ep', 'ch'}:
+        return None
+    ew, lt, lv, t0, ep, ch = (d[k] for k in ('ew', 'lt', 'lv', 't0', 'ep', 'ch'))
+    if not all(num(x) for x in (ew, lt, lv, t0, ep)):
+        return None
+    if not (0 <= ew <= 100 and 0 < t0 <= lt < TOK_MAX and 0 <= lv <= 100 and 0 < ep < TOK_MAX):
+        return None
+    if not isinstance(ch, list) or len(ch) > 8:
+        return None
+    for pair in ch:
+        if not (isinstance(pair, list) and len(pair) == 2 and all(num(x) for x in pair)
+                and t0 <= pair[0] <= lt and 0 < pair[1] <= 100):
+            return None
+    return {'ew': float(ew), 'lt': float(lt), 'lv': float(lv), 't0': float(t0), 'ep': ep,
+            'changes': [[float(a), float(b)] for a, b in ch]}
+
+
+def quota_tracker_text(t):
+    return json.dumps({'ew': t['ew'], 'lt': t['lt'], 'lv': t['lv'], 't0': t['t0'], 'ep': t['ep'],
+                       'ch': t.get('changes', [])}, separators=(',', ':'), allow_nan=False)
+
+
 def read_quota_file(path):
-    """共享文件 → (5h 重置 | None, 5h 百分比 | None, 7d 百分比)；不存在或内容不合法 → None。
+    """共享文件 → (5h 重置 | None, 5h 百分比 | None, 7d 百分比, 5h 追踪器 | None)；不存在或第一行不合法 → None。
+    第二行不合法或文件超长只是没有追踪器，第一行照用。
     不是本人的普通文件（符号链接 / 目录 / FIFO / 别人的文件）抛 OSError：调用方放弃共享、不写。"""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -1628,8 +1712,9 @@ def read_quota_file(path):
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
             raise OSError('unsafe quota file')
-        data = f.read(QUOTA_LINE_MAX + 1)
-    first = data.split(b'\n')[0]
+        data = f.read(QUOTA_FILE_MAX + 1)
+    lines = data.split(b'\n')
+    first = lines[0]
     if len(first) > QUOTA_LINE_MAX:
         return None
     try:
@@ -1643,7 +1728,13 @@ def read_quota_file(path):
         return None
     if r5 != '-' and not (QUOTA_RESET.fullmatch(r5) and QUOTA_PCT.fullmatch(p5)):
         return None
-    return (None if r5 == '-' else int(r5), None if p5 == '-' else Decimal(p5), Decimal(p7))
+    tracker = None
+    if len(data) <= QUOTA_FILE_MAX and len(lines) == 3 and lines[2] == b'':   # 第一行 + 第二行，各以换行结尾
+        try:
+            tracker = quota_tracker_parse(lines[1].decode('ascii'))
+        except UnicodeDecodeError:
+            pass
+    return (None if r5 == '-' else int(r5), None if p5 == '-' else Decimal(p5), Decimal(p7), tracker)
 
 
 def quota_merge_pct(shared, raw, last):
@@ -1684,11 +1775,13 @@ def quota_locked(path):
         raise
 
 
-def quota_write(path, r5, p5, p7):
+def quota_write(path, r5, p5, p7, tracker=None):
     fd, tmp = tempfile.mkstemp(dir=TMP, prefix='.claude-sl-quota.', text=True)
     try:
         with os.fdopen(fd, 'w', encoding='ascii') as f:
             f.write(f"{'-' if r5 is None else r5}\t{'-' if p5 is None else quota_text(p5)}\t{quota_text(p7)}\n")
+            if tracker:
+                f.write(quota_tracker_text(tracker) + '\n')
         os.replace(tmp, path)
         tmp = None
     finally:
@@ -1699,8 +1792,9 @@ def quota_write(path, r5, p5, p7):
                 pass
 
 
-def quota_effective(st, kv, now):
-    """本会话的 q5 / q7 与共享文件合并 → {键: [已用, 重置, 重置原文]}（有效值，没有读数的键不在）。
+def quota_merge(st, kv, now):
+    """本会话的 q5 / q7 与共享文件合并 → ({键: [已用, 重置, 重置原文]}, q5 追踪器是否已喂过)。
+    前者是有效值，没有读数的键不在。
     不共享（没有合法的未过期 7d 重置时刻、没有 flock、拿不到锁、读写失败）时有效值就是 raw。
     规则（合并在锁里）：
       q5：重置时刻更晚的窗口胜出（本会话的 5h 窗口已过期、别的会话已进入新窗口时，本会话也跟到新窗口；
@@ -1711,15 +1805,15 @@ def quota_effective(st, kv, now):
     out = {k: list(v) for k, v in raw.items() if v}
     r7 = quota_reset(raw['q7'][2], now) if raw['q7'] else None
     if r7 is None or fcntl is None:
-        return out
+        return out, False
     try:
         lock_fd = quota_locked(os.path.join(TMP, f'claude-sl-quota-{r7}.lock'))
     except (OSError, ValueError):
-        return out
+        return out, False
     try:
         path = os.path.join(TMP, f'claude-sl-quota-{r7}.cache')
         shared = read_quota_file(path)                    # 不安全的占位抛 OSError：放弃共享
-        sr5, sp5, sp7 = shared if shared else (None, None, None)
+        sr5, sp5, sp7, strack = shared if shared else (None, None, None, None)
         seen = st.get('qraw') if isinstance(st.get('qraw'), dict) else {}
 
         def last_of(k, reset_text):                        # 本会话上次见到的 raw（同一窗口才算）
@@ -1756,17 +1850,40 @@ def quota_effective(st, kv, now):
                 out['q5'] = [float(sp5), q5[1], q5[2]]
         elif gone and sr5 is not None and sr5 > now:
             out['q5'] = [float(sp5), float(sr5), str(sr5)]
-        if shared is None or (n5r, n5p, n7) != (sr5, sp5, sp7):
-            quota_write(path, n5r, n5p, n7)
+        # 5h 追踪器：有效的 5h 重置就是共享文件里的窗口时才共享（追踪器的 ep 与它同值）
+        eff5, track5 = out.get('q5'), None
+        if eff5 and n5r is not None and eff5[2] == str(n5r):
+            scratch = {'trk': {}}
+            at = now
+            if strack:
+                scratch['trk']['q5'] = dict(strack, changes=[list(c) for c in strack['changes']])   # track 就地改，留着原件好比较
+                if 0 < strack['lt'] - now <= QUOTA_SKEW:
+                    at = strack['lt']
+            track(scratch, 'q5', eff5[0], at, epoch=eff5[1])
+            track5 = scratch['trk'].get('q5')
+        keep = track5 or strack
+        if shared is None or (n5r, n5p, n7) != (sr5, sp5, sp7) or keep != strack:
+            quota_write(path, n5r, n5p, n7, keep)
         record = st['qraw'] if isinstance(st.get('qraw'), dict) else {}
         for k in ('q5', 'q7'):
             if raw[k]:
                 record[k] = [raw[k][2], kv[k].split(',')[0].strip()]
         st['qraw'] = record
+        if track5:
+            st.setdefault('trk', {})['q5'] = track5
     except Exception:
-        return {k: list(v) for k, v in raw.items() if v}
+        return {k: list(v) for k, v in raw.items() if v}, False
     finally:
         os.close(lock_fd)
+    return out, track5 is not None
+
+
+def quota_effective(st, kv, now):
+    """quota_merge 的有效值，并把 5h 有效值喂进 st['trk']['q5']（共享追踪器喂过就不再喂第二遍）。"""
+    out, fed = quota_merge(st, kv, now)
+    if 'q5' in out and not fed:
+        st.setdefault('trk', {})
+        track(st, 'q5', out['q5'][0], now, epoch=out['q5'][1])
     return out
 
 
@@ -2019,10 +2136,7 @@ def main():
     if sp and SP_WINDOW[sp[2]][2]:
         track(st, 'sp', sp[0], now, epoch=sp[1])
     # 额度先与别的会话合并（账号级共享，见 quota_effective），追踪器与预测都用有效值与有效重置时刻
-    quota = quota_effective(st, kv, now)
-    for k, (used, resets, _) in quota.items():
-        if WINDOW[k][2]:
-            track(st, k, used, now, epoch=resets)        # resets_at 变了 = 新窗口
+    quota = quota_effective(st, kv, now)             # 5h 的追踪器也在里面喂（resets_at 变了 = 新窗口）
     save(state_path, st)
 
     if not caught_up:

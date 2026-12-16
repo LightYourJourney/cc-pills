@@ -188,8 +188,9 @@ class Accounting(fixtures.Base):
         self.t.track(st, 'q5', 0, 1000)
         self.t.track(st, 'q5', 50, 1400)
         self.assertEqual(self.t.forecast(st, 'q5', 50, 19000, 1400, [50, 80], {}), ('ok', '-'))
-        self.t.track(st, 'q5', 60, 1500)
-        self.assertNotEqual(self.t.forecast(st, 'q5', 60, 19000, 1500, [50, 80], {})[1], '-')
+        for now, value in ((1560, 62), (1620, 65), (1680, 68)):         # 近期速率可信（≥3 次、跨度 ≥60 秒）
+            self.t.track(st, 'q5', value, now)
+        self.assertNotEqual(self.t.forecast(st, 'q5', 68, 19000, 1680, [50, 80], {})[1], '-')
         w = dict(kind='q5', reset=19000, observations=[[4600, 50]])
         result = replay([w, dict(w, exhausted_at=8200), dict(w, exhausted_at=None),
                          dict(w, exhausted_at=8300), dict(w, exhausted_at=8100)])
@@ -201,15 +202,18 @@ class Accounting(fixtures.Base):
         self.assertEqual(result['late_rate'], 1/3)
 
     def test_only_recent_pace_warns_before_confirmed_eta(self):
+        """日限额（及网关日限额）：只有近期速率预测用完时先报「偏快」，满三次正增量且跨一分钟后才报倒计时。
+        5h 不再输出「偏快」（12-16 用户裁定）。"""
         state = {'trk': {}}
         for now, value in [(4000, 0), (4390, 5), (4400, 10)]:
-            self.t.track(state, 'q5', value, now)
+            self.t.track(state, 'day', value, now)
         fields = {}
-        self.assertEqual(self.t.forecast(state, 'q5', 10, 18000, 4400, [50,80], fields), ('warn', 'risk'))
+        self.assertEqual(self.t.window_pace(state, 'day', 10, 100, 13600, 4400, 1800, True, 4400, [50,80], fields),
+                         ('warn', 'risk'))
         self.assertEqual(fields, {})
-        self.t.track(state, 'q5', 15, 4490)
-        self.t.forecast(state, 'q5', 15, 18000, 4490, [50,80], fields)
-        self.assertGreater(int(fields['q5eta']), 4490)
+        self.t.track(state, 'day', 15, 4490)
+        self.t.window_pace(state, 'day', 15, 100, 13510, 4490, 1800, True, 4490, [50,80], fields)
+        self.assertGreater(int(fields['deta']), 4490)
 
     def test_delayed_billing_is_not_new_spend(self):
         self.append(self.row(age=1600))

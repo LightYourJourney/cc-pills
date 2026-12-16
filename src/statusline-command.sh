@@ -35,7 +35,7 @@
 #                                           只在档位变化那一帧写，见「跨档提示」；MOTION=off 不读不写）
 #     $SLT/claude-sl-quota-<7d 重置时刻>.cache  （账号级共享额度，一行 tab 分隔：5h 重置时刻 \t 5h 已用% \t 7d 已用%，
 #                                           没有 5h 时前两项写 -；7d 的 resets_at 充当账号标识。只有后台 python
-#                                           助手持锁（同名 .lock）合并写，同步路径只读、不 fork；见 docs/DECISIONS.md「额度账号级共享」）
+#                                           助手持锁（同名 .lock）合并写，同步路径只读第一行、不 fork；可选的第二行是助手共享的 5h 追踪器；见 docs/DECISIONS.md「额度账号级共享」）
 #   并发刷新幂等（同输入同输出 + mv 原子替换）；被 abort 杀掉的刷新进程由下一周期重试补上。
 #   token 缓存仍可读、输入（transcript 属性 / 费用 / 额度及阈值 / 共享额度的整数取整）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
 #
@@ -89,7 +89,7 @@
 #   - 5h / 7d：rate_limits.five_hour / seven_day 的已用 %（账号级）+ resets_at 倒计时。同一账号的多个会话
 #     各自只在收到 API 响应时才拿到新读数，所以显示值来自「本会话刚收到的 stdin」或「各会话合并的共享值」
 #     （逐项决定：stdin 与缓存里助手上次见到的 raw 不同 → stdin，否则共享值；见 quota_shared / 同步路径的合并块）；
-#     节奏告警与「out 预计用完」由 statusline-tokens.py 计算（窗口均速与近期速率取大）。
+#     节奏告警与「out 预计用完」由 statusline-tokens.py 计算（窗口均速与近期速率取大；5h 另有更保守的规则：已用 < 20% 不预测）。
 #     低信息量时隐藏：5h 的重置倒计时、以及整个 7d，只在已用 ≥ WARN_AT 或节奏告警时出现。
 #     已用 ≥ 100% 判最高级并显示「用尽」。
 #   - $/h：statusline-tokens.py 对费用做半衰期 20 分钟的 EWMA。

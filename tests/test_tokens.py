@@ -853,7 +853,7 @@ class Pace(Base):
         不封顶时投影按多出来的时长外推，近期速率把「还没怎么用」的窗口判成 warn。"""
         now = int(time.time())
         tp = self.write('clamp.jsonl', [line('m1', 1, 1, 'end_turn')])
-        for key, win, rate in (('q5', 18000, 0.004), ('sp', 86400, 0.0007)):
+        for key, win, rate in (('sp', 86400, 0.0007),):    # q5 另有 Q5_MIN_USED 与 45 分钟分段，不再走这条外推
             resets = now + 2 * win
             sid = 'clamp' + key
             self.run_tok(tp, sid)
@@ -866,6 +866,111 @@ class Pace(Base):
             out = self.fields(self.run_tok(tp, sid, arg).stdout)
             self.assertEqual([out[IDX[key + 'lv']], out[IDX[key + 'out']]], ['ok', '-'],
                              f'{key}: 重置时刻在 2 个窗口之外时没有把 left 封顶到窗口长度')
+
+    # ── 5h 预测（12-16 用户裁定）：已用 < 20% 不预测；近期速率可信才外推、且只外推 45 分钟 ──
+
+    def q5_state(self, now, used, rate, changes=((120, 1), (60, 1), (0, 1)), t0_age=1000):
+        """已预热、近期速率为 rate（%/秒）的 q5 追踪器；changes = (距今秒数, 增量)。"""
+        w = 1 - math.exp(-t0_age * math.log(2) / self.t.TRACK['q5'][0])
+        return {'trk': {'q5': {'ew': rate * w, 'lt': now, 'lv': float(used), 't0': now - t0_age, 'ep': 1,
+                               'changes': [[now - ago, v] for ago, v in changes]}}}
+
+    def q5(self, st, used, left, now=1_000_000):
+        out = {}
+        return self.t.q5_pace(st, used, left, 18000 - left, now, [50, 80], out), out
+
+    def test_q5_no_prediction_below_twenty_percent(self):
+        """19% / 20% 边界：不到 20% 即使近期速率与窗口均速都很快也不预测（无 out、等级只由百分比定）。"""
+        now = 1_000_000
+        self.assertEqual(self.t.Q5_MIN_USED, 20)
+        for used, predicted in ((19, False), (19.99, False), (20, True), (20.5, True)):
+            st = self.q5_state(now, used, 0.05)
+            (lvl, eta), out = self.q5(st, used, 8000, now)
+            self.assertEqual(eta != '-', predicted, used)
+            self.assertEqual('q5eta' in out, predicted, used)
+            self.assertEqual(lvl, 'bad' if predicted else 'ok', used)
+        (lvl, eta), _ = self.q5(self.q5_state(now, 19, 0.05), 19, 8000, now)
+        self.assertEqual((lvl, eta), ('ok', '-'))
+        # 低于 20% 但已用 ≥ 阈值（th 可调）仍按百分比判 high
+        self.assertEqual(self.t.q5_pace(self.q5_state(now, 19, 0.05), 19, 8000, 10000, now, [10, 15], None),
+                         ('high', '-'))
+
+    def test_q5_recent_pace_only_extrapolates_for_forty_five_minutes(self):
+        """可信时：base = 已用 ÷ max(已过秒数, 1800)，hi = max(近期速率, base)，需要 need = 100 − 已用。
+        hi × 2700 ≥ need → eta = need ÷ hi；否则 eta = 2700 + (need − hi × 2700) ÷ base。"""
+        now, used, left = 1_000_000, 60.0, 10000            # 窗口已过 8000 秒
+        base, need = used / 8000, 40.0
+        cases = (
+            (0.02, need / 0.02),                             # 54 ≥ 40：45 分钟内用完，纯近期速率
+            (0.01, 2700 + (need - 0.01 * 2700) / base),      # 27 < 40：近期速度只外推 45 分钟，其余按窗口均速
+            (0.001, 2700 + (need - base * 2700) / base),     # 近期慢于窗口均速：hi = base，全程均速
+        )
+        for latest, expected in cases:
+            st = self.q5_state(now, used, latest)
+            (lvl, eta), out = self.q5(st, used, left, now)
+            self.assertAlmostEqual(int(out['q5eta']), now + expected, delta=1, msg=latest)
+            self.assertEqual(eta, self.t.dur(expected), latest)
+        # 连续性：恰在分界上两个公式相等
+        edge = need / 2700
+        st = self.q5_state(now, used, edge)
+        self.assertAlmostEqual(int(self.q5(st, used, left, now)[1]['q5eta']), now + 2700, delta=1)
+        # 窗口刚开（已过 < 1800）：分母取 1800
+        st = self.q5_state(now, 30.0, 0.001)
+        (_, _), out = self.q5(st, 30.0, 17000, now)
+        self.assertAlmostEqual(int(out['q5eta']), now + 2700 + (70 - 0.0166667 * 2700) / (30 / 1800), delta=2)
+
+    def test_q5_untrusted_recent_pace_falls_back_to_the_window_average(self):
+        """近期速率不可信（正增量 < 3 次 / 跨度 < 60 秒 / 单次贡献 > 90% / rate() 没值 / 增量落在两个半衰期之外）
+        时只用窗口均速：已用 ÷ 已过秒数，窗口已过 ≥ 1800 秒才有；不报「偏快」。"""
+        now, used, left = 1_000_000, 60.0, 10000
+        avg_eta = 40.0 / (used / 8000)
+        fast = 0.05
+        scenarios = {
+            'two-steps': dict(changes=((60, 1), (0, 1))),
+            'short-span': dict(changes=((50, 1), (20, 1), (0, 1))),
+            'one-dominates': dict(changes=((120, 20), (60, 1), (0, 1))),
+            'cold': dict(t0_age=200),
+            'old-steps': dict(changes=((3700, 1), (3650, 1), (3600, 1))),
+        }
+        for name, kw in scenarios.items():
+            with self.subTest(name):
+                st = self.q5_state(now, used, fast, **kw)
+                (lvl, eta), out = self.q5(st, used, left, now)
+                self.assertNotEqual(eta, 'risk')
+                self.assertAlmostEqual(int(out['q5eta']), now + avg_eta, delta=1, msg='应只按窗口均速')
+        # 可信的同一份追踪器：快速率生效，eta 明显更短
+        (_, eta), out = self.q5(self.q5_state(now, used, fast), used, left, now)
+        self.assertLess(int(out['q5eta']), now + avg_eta - 1000)
+        # 窗口刚开（已过 < 1800 秒）且近期速率不可信：窗口均速不可用，没有预测
+        st = self.q5_state(now, 30.0, 0.05, changes=((60, 1), (0, 1)))
+        (lvl, eta), out = self.q5(st, 30.0, 17000, now)
+        self.assertEqual((lvl, eta, 'q5eta' in out), ('ok', '-', False))
+
+    def test_q5_never_reports_risk_but_day_still_does(self):
+        """q5 不再输出「偏快」；日限额的行为不变（只有近期速率预测用完时先报 risk，满三次正增量且跨一分钟后报倒计时）。"""
+        now = 4400
+        for key in ('q5', 'day'):
+            state = {'trk': {}}
+            for at, value in [(4000, 0), (4390, 5), (4400, 10)]:
+                self.t.track(state, key, value, at)
+            fields = {}
+            if key == 'day':
+                got = self.t.window_pace(state, 'day', 10, 100, 13600, 4400, 1800, True, now, [50, 80], fields)
+                self.assertEqual(got, ('warn', 'risk'))
+            else:
+                self.assertEqual(self.t.forecast(state, 'q5', 10, 18000, now, [50, 80], fields), ('ok', '-'))
+            self.assertEqual(fields, {})
+
+    def test_q5_eta_after_the_reset_is_not_reported_and_urgent_is_bad(self):
+        now = 1_000_000
+        st = self.q5_state(now, 25.0, 0.0001)                 # 慢：均速 25/10000 → 要 30000 秒
+        (lvl, eta), out = self.q5(st, 25.0, 8000, now)
+        self.assertEqual((lvl, eta, 'q5eta' in out), ('ok', '-', False))
+        (lvl, eta), _ = self.q5(self.q5_state(now, 70.0, 0.04), 70.0, 8000, now)   # 30/0.04 = 750 秒 < 1800
+        self.assertEqual((lvl, eta), ('bad', '12m'))
+        (lvl, eta), _ = self.q5(self.q5_state(now, 70.0, 0.0099), 70.0, 8000, now)   # 2700 + (30 − 26.73) ÷ 0.007 ≈ 3170 秒：只提醒
+        self.assertEqual((lvl, eta), ('warn', '52m'))
+        self.assertEqual(self.q5(self.q5_state(now, 100, 0.01), 100, 8000, now)[0], ('bad', '用尽'))
 
     def test_levels(self):
         p, th = self.t.pace, [50, 80]
@@ -2185,11 +2290,17 @@ class QuotaShare(Base):
         return os.path.join(self.d, f'claude-sl-quota-{r7 or self.r7}.cache')
 
     def shared(self, r7=None):
+        """共享文件的第一行（含换行）；第二行的追踪器见 shared_tracker。"""
         try:
             with open(self.path(r7)) as f:
-                return f.read()
+                return f.readline()
         except FileNotFoundError:
             return None
+
+    def shared_tracker(self, r7=None):
+        """共享文件第二行解析出的追踪器；没有或不合法返回 None。"""
+        res = self.t.read_quota_file(self.path(r7))
+        return res[3] if res else None
 
     def put_shared(self, text, r7=None):
         with open(self.path(r7), 'w') as f:
@@ -2330,10 +2441,11 @@ class QuotaShare(Base):
         self.assertTrue(os.path.isdir(self.path()))
 
     def test_unchanged_value_does_not_rewrite_the_file(self):
-        self.go('A', q5=24, q7=40)
+        """没有 5h 读数时没有追踪器要更新，第一行也没变：不重写（有 5h 读数时追踪器每次都在前进，会重写）。"""
+        self.go('A', q7=40)
         os.utime(self.path(), (1, 1))
-        self.go('A', q5=24, q7=40)
-        self.go('B', q5=20, q7=30)                              # 第一次见到较小：共享值不变
+        self.go('A', q7=40)
+        self.go('B', q7=30)                                     # 第一次见到较小：共享值不变
         self.assertEqual(os.stat(self.path()).st_mtime, 1, '值没变也重写了文件')
 
     def test_concurrent_helpers_do_not_lose_the_newer_value(self):
@@ -2386,6 +2498,160 @@ class QuotaShare(Base):
         self.assertEqual(self.shared(), f'{self.r5}\t29.499\t99.999\n')
         self.go('A', q5=29.5, q7=0.00001)
         self.assertEqual(self.shared().split('\t')[1], '29.5')
+
+    # ── 5h 追踪器共享（共享文件第二行）──────────────────────────────────────
+
+    def merge(self, st, now, q5, q7=None):
+        """进程内跑一次 quota_effective（now 可指定），返回有效值。"""
+        kv = {'q5': f'{q5},{self.r5}', 'q7': f'{q7 if q7 is not None else q5 + 16},{self.r7}'}
+        return self.t.quota_effective(st, kv, now)
+
+    def refresh(self, sid, now, q5, q7):
+        """进程内跑一次 main（time.time 固定为 now），返回助手输出的键值。"""
+        argv = ['tok', self.tp, sid, f'q5={q5},{self.r5}', f'q7={q7},{self.r7}']
+        with mock.patch.object(sys, 'argv', argv), mock.patch.object(self.t.time, 'time', return_value=now), \
+                mock.patch.object(self.t, 'emit') as emit:
+            self.t.main()
+        return dict(l.split('=', 1) for l in emit.call_args.args[0] if '=' in l)
+
+    def test_two_sessions_alternating_share_one_tracker_and_agree(self):
+        """用户裁定：各会话各带一个 EWMA 追踪器，新起算的追踪器除以很小的 w，5% 就报 out 2h28m 而别的会话不报。
+        共享追踪器：A 一路涨、B 空闲（stdin 一直是 40），交替刷新；每次之后会话里的追踪器与文件里的一致，
+        最后同一时刻两边的 q5 等级 / 倒计时 / 绝对时刻完全相同。"""
+        t0 = int(time.time())
+        st = {'A': {'trk': {}}, 'B': {'trk': {}}}
+        raws = {'A': 40, 'B': 40}
+        for k in range(10):
+            sid = 'AB'[k % 2]
+            if sid == 'A':
+                raws['A'] += 2
+            self.merge(st[sid], t0 + 50 * k, raws[sid])
+            self.assertEqual(st[sid]['trk']['q5'], self.shared_tracker(), f'第 {k} 次：会话追踪器与共享文件不一致')
+        end = t0 + 50 * 10
+        self.merge(st['A'], end, raws['A'])
+        self.merge(st['B'], end, raws['B'])
+        results = []
+        for sid in 'AB':
+            used, reset, _ = self.merge(st[sid], end, raws[sid])['q5']
+            fields = {}
+            results.append((self.t.forecast(st[sid], 'q5', used, reset, end, [50, 80], fields), fields))
+        self.assertEqual(results[0], results[1])
+        self.assertNotEqual(results[0][0][1], '-', '前提：近期速率可信、已用 ≥ 20% 时应有预测')
+        self.assertEqual(st['A']['trk']['q5'], st['B']['trk']['q5'])
+
+    def test_main_alternating_refreshes_report_the_same_q5_eta(self):
+        """端到端（main）：A 涨、B 空闲，交替刷新；同一时刻 A、B 的 q5lv / q5out / q5eta 一样。"""
+        t0 = int(time.time())
+        for k in range(10):
+            sid = 'AB'[k % 2]
+            self.refresh(sid, t0 + 50 * k, 40 + 2 * (k // 2 + 1) if sid == 'A' else 40, 60)
+        end = t0 + 500
+        a = self.refresh('A', end, 50, 60)
+        b = self.refresh('B', end, 40, 60)
+        for key in ('q5lv', 'q5out', 'q5eta'):
+            self.assertIn(key, a)
+            self.assertEqual(a[key], b[key], key)
+
+    def test_each_refresh_feeds_the_five_hour_tracker_exactly_once(self):
+        """共享时在锁里喂一次，不能再喂会话自己的；不能共享时（没有 7d）照旧只喂会话的那一个。"""
+        real = self.t.track
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                calls = []
+
+                def spy(st, key, *a, **kw):
+                    calls.append(key)
+                    return real(st, key, *a, **kw)
+                argv = ['tok', self.tp, f'once{shared}', f'q5=40,{self.r5}'] + ([f'q7=50,{self.r7}'] if shared else [])
+                with mock.patch.object(sys, 'argv', argv), mock.patch.object(self.t, 'track', spy), \
+                        mock.patch.object(self.t, 'emit'):
+                    self.t.main()
+                self.assertEqual(calls.count('q5'), 1)
+                self.assertEqual(self.state(f'once{shared}')['trk']['q5']['lv'], 40)
+        self.assertIsNotNone(self.shared_tracker())
+
+    def test_unshared_session_keeps_its_own_tracker(self):
+        """没有 7d：不建共享文件，追踪器就是会话自己的（行为同此前）。"""
+        st = {'trk': {}}
+        kv = lambda v: {'q5': f'{v},{self.r5}'}
+        for k, v in enumerate((40, 42, 44)):
+            self.t.quota_effective(st, kv(v), 1000 + 30 * k)
+        self.assertEqual([c[1] for c in st['trk']['q5']['changes']], [2, 2])
+        self.assertEqual([f for f in os.listdir(self.d) if 'quota' in f], [])
+
+    def test_tracker_time_slightly_ahead_is_the_same_instant(self):
+        """别的会话在本进程等锁 / 扫描期间写入，共享追踪器的 lt 可能比本进程的 now 晚几秒：当作同一时刻，
+        不重置（track 对 now < lt 一律重置）；超过 QUOTA_SKEW 的倒退才是时钟回拨，照旧重置。"""
+        t0 = int(time.time())
+        a = {'trk': {}}
+        for k, v in enumerate((40, 42, 44)):
+            self.merge(a, t0 + 30 * k, v)
+        before = self.shared_tracker()
+        self.assertEqual((before['t0'], before['lt']), (t0, t0 + 60))
+        self.assertEqual(len(before['changes']), 2)
+        b = {'trk': {}}
+        self.merge(b, t0 + 60 - self.t.QUOTA_SKEW, 44)
+        after = self.shared_tracker()
+        self.assertEqual((after['t0'], after['lt'], after['changes']), (t0, t0 + 60, before['changes']))
+        self.assertEqual(b['trk']['q5'], after)
+        self.merge(b, t0 + 60 - self.t.QUOTA_SKEW - 1, 44)
+        rolled = self.shared_tracker()
+        self.assertEqual((rolled['t0'], rolled['lt'], rolled['changes']), (t0 + 49, t0 + 49, []))
+
+    def test_corrupt_second_line_leaves_the_first_line_usable(self):
+        """第二行按不可信数据处理，坏了按没有：第一行照用、追踪器重建、坏行被好内容替换。
+        第一行格式不变，旧版助手与 bash 侧只读它。"""
+        now = int(time.time())
+        good = {'ew': 0.001, 'lt': now - 10, 'lv': 30.0, 't0': now - 400, 'ep': self.r5, 'changes': [[now - 50, 2.0]]}
+        ok = self.t.quota_tracker_text(good)
+        bad = {
+            'garbage': 'garbage', 'keys': '{"ew":1}', 'extra-key': ok[:-1] + ',"x":1}', 'nan': ok.replace('0.001', 'NaN'),
+            'long': '{"x":"' + '9' * 2000 + '"}', 'extra-line': ok + '\nmore', 'percent': ok.replace('30.0', '130.0'),
+            'negative-step': ok.replace('2.0', '-2.0'), 'order': ok.replace(f'"lt":{now - 10}', f'"lt":{now - 500}'),
+            'too-many-steps': ok.replace('"ch":[[', '"ch":[' + '[1,1],' * 9 + '['), 'deep': '[' * 500,
+            'type': ok.replace('"ew":0.001', '"ew":"0.001"'), 'nonascii': ok + '\u00e9',
+        }
+        self.assertIsNotNone(self.t.quota_tracker_parse(ok), '前提：好的追踪器能解析')
+        for name, text in bad.items():
+            with self.subTest(name):
+                self.put_shared(f'{self.r5}\t30\t46\n{text}\n')
+                self.assertIsNone(self.shared_tracker())
+                out = self.go('C', q5=24, q7=40)                   # 刚启动、读数偏旧：第一行的 30 胜出
+                self.assertEqual(out['q5raw'], f'24,{self.r5}')
+                self.assertEqual(self.shared(), f'{self.r5}\t30\t46\n')
+                self.assertEqual(self.state('C')['trk']['q5']['lv'], 30)
+                fixed = self.shared_tracker()
+                self.assertIsNotNone(fixed, '坏的第二行没有被好内容替换')
+                self.assertEqual(fixed, self.state('C')['trk']['q5'])
+                self.assertEqual(fixed['changes'], [])
+        self.put_shared(f'{self.r5}\t30\t46\n{ok}\n')
+        self.assertEqual(self.shared_tracker(), good)
+        self.assertEqual(self.t.quota_tracker_parse(self.t.quota_tracker_text(good)), good)
+
+    def test_oversized_file_keeps_only_the_first_line(self):
+        self.put_shared(f'{self.r5}\t30\t46\n' + 'x' * 5000)
+        self.assertIsNone(self.shared_tracker())
+        res = self.t.read_quota_file(self.path())
+        self.assertEqual(res[:3], (self.r5, Decimal(30), Decimal(46)))
+
+    def test_first_line_format_is_unchanged_when_a_tracker_is_stored(self):
+        """旧版助手只读第一行（读 65 字节、按换行切）、bash 侧 read -n 65 到换行为止：带第二行的文件对它们不变。"""
+        self.go('A', q5=24.5, q7=40)
+        with open(self.path(), 'rb') as f:
+            raw = f.read()
+        first, second, rest = raw.split(b'\n')
+        self.assertEqual((first, rest), (f'{self.r5}\t24.5\t40'.encode(), b''))
+        self.assertTrue(second.startswith(b'{'))
+        self.assertLessEqual(len(raw), self.t.QUOTA_FILE_MAX)
+
+    def test_tracker_of_another_window_is_not_reused(self):
+        """5h 窗口换了（重置时刻变）：追踪器按 ep 重新起算，不把旧窗口的增量带进来。"""
+        self.go('A', q5=40, q7=50)
+        self.go('A', q5=44, q7=52)
+        new5 = self.r5 + 5 * 3600
+        self.go('B', q5=3, q7=53, r5=new5)
+        trk = self.shared_tracker()
+        self.assertEqual((trk['ep'], trk['lv'], trk['changes']), (new5, 3, []))
 
 
 class TokenProtocol(unittest.TestCase):
