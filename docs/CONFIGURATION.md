@@ -11,7 +11,7 @@
 | `pill_style`, `pill_chroma` | pill style and tint chroma (`pill_chroma` 0–40, ≤ 20 recommended) |
 | `glyphs` | `nerd` or `ascii` |
 | `gauge` | `on` (default) or `off`. The `ctx`, `5h`, `7d` and daily budget / gateway limit pills fill from the left up to the percentage used; width does not change, other pills are unchanged. When a daily budget and a gateway limit share one pill, the fill follows whichever is closer to its limit |
-| `motion` | `on` (default) or `off`. A critical percentage (`crit_at` and above, or a limit predicted to run out very soon) breathes slowly on the filled part; a percentage crossing a threshold (up or down) is shown inverted for 6 seconds. It also writes a small per-session state file. `off` is fully static and writes nothing. The highlight and breathing end on a later frame, so they depend on `refreshInterval` below; without it the last frame stays |
+| `motion` | `on` (default) or `off`. A critical percentage (`crit_at` and above, or a limit predicted to run out very soon) breathes slowly on the filled part; a percentage crossing a threshold (up or down) is shown inverted for 6 seconds. It also writes a small per-session state file. `off` is fully static and writes nothing. The highlight and breathing end on a later frame, so they depend on `refreshInterval` below; without it the last frame stays. An interval that is a multiple of 4 always lands on the same beat, so breathing looks static |
 | `warn_at`, `bad_at`, `ctx_warn`, `ctx_bad`, `crit_at` | thresholds (percent used) |
 | `safe_margin` | columns reserved for Claude Code's own padding (default 4) |
 | `truncate_length` | trailing path segments kept for the directory (default 3) |

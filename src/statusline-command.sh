@@ -196,7 +196,7 @@ fi
 umask 077
 unset CDPATH   # 相对工作目录按调用位置解析，忽略交互 shell 的目录搜索路径
 
-VERSION=1.5.2           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
+VERSION=1.6.0           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
 # ── 可调参数 ────────────────────────────────────────────────────────────
 THEME=auto               # auto | tokyonight | dracula | catppuccin | onedark | nord
 GLYPHS=nerd              # nerd | ascii（终端字体没有 Nerd Font 时用 ascii）
@@ -1057,7 +1057,7 @@ for v in $F_STDIN; do
 done
 # 模式（见头部「费用口径」）：有 5h / 7d → 订阅；否则非官方 ANTHROPIC_BASE_URL → 中转站；都没有 → 订阅
 mode=sub
-daypct=""                 # 日预算 / 日限额的已用百分比（液位用）；先清空，不继承环境变量
+daypct=""; WCALC=0        # 日预算 / 日限额的已用百分比、各组宽度算过没有（液位用）；先清空，不继承环境变量
 [ -z "$q5" ] && [ -z "$q7" ] && relay_env && mode=relay
 # 过期窗口仍能识别订阅模式，旧窗口的百分比与用尽提醒均已失效。
 [ "$q5" = expired ] && q5=""
@@ -1599,7 +1599,7 @@ gpaint() {
 render() {
   local id pg="" t j
   out=""; GA=0
-  [ "$GAUGE_ON" = 1 ] && [ "${WCALC:-0}" != 1 ] && calc_width     # 液位要各组宽度；fit 没算过（宽度未知）时补算
+  [ "$GAUGE_ON" = 1 ] && [ "$WCALC" != 1 ] && calc_width     # 液位要各组宽度；fit 没算过（宽度未知）时补算
   for id in "${ITEMS[@]}"; do
     [ "${LV[$id]}" -lt 0 ] && continue
     t=${V[$id#${LV[$id]}]}

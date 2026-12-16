@@ -842,6 +842,7 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(result['rcost'], '4.0000')
         self.assertEqual(result['rtoday'], '4.0000')
         self.assertNotEqual(result.get('dout'), '用尽')
+        self.assertEqual(result['rpartial'], 'day', '没枚举其它会话时今日金额要标不完整')
 
     def test_other_session_incremental_append_replacement_and_delete(self):
         other = self.write('cfg/projects/b/session.jsonl', [self.row('b')])

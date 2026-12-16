@@ -853,6 +853,8 @@ def local_today(st, day, prices, scan_budget):
                 row = usage_fields(event, True, include_zero=True)[2]
             rows.setdefault(mid, []).append((record, mask, row, source))
 
+    # projects 本身是链接时不枚举（可能是别的配置目录的日志），今日合计因此可能偏低：标不完整，不静默少算
+    partial |= os.path.islink(root)
     active = active_logs()
     if len(st['files']) == 1:
         # Reuse the main checkpoint only when it still represents exactly one source.

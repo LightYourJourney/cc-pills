@@ -2484,6 +2484,12 @@ class RelayGauge(unittest.TestCase):
                 pill = self.pill(sb, '本周', spend={'used_percentage': pct, 'period': 'weekly'}, env=frozen_at(sb, t))
                 self.check(sb, pill, pct, fill)
 
+    def test_inherited_environment_does_not_skip_width_calculation(self):
+        with Sandbox() as sb:
+            sb.env.pop('COLUMNS', None)
+            pill = pill_with(sb.render(sb.stdin('wc', ctx=60), None, env={'WCALC': '1'}), 'ctx')
+            self.assertEqual(fill_count(pill, sb.theme()['F_CTX']), expected_fill(len(pill), 60))
+
     def test_text_is_unchanged_and_cost_pill_stays_plain(self):
         with Sandbox() as on, Sandbox(conf_extra='gauge = off') as off:
             outs = []

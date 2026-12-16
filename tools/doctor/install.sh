@@ -86,7 +86,7 @@ sub_missing=SKIP
 [ -f "$DEST/subagent-statusline.sh" ] && sub_missing=WARN
 keycheck subagentStatusLine subagent-statusline.sh "$sub_missing" \
   "删掉 settings.json 的 subagentStatusLine，改用 mod（/plugin install cc-pills-agent-row --marketplace LightYourJourney/cc-pills）；或 bash install.sh --with-subagent" \
-  "已改用 mod（cc-pills-agent-row）就删掉 $DEST/subagent-statusline.sh；继续用 bash 面板才写入 \"subagentStatusLine\": {\"type\": \"command\", \"command\": \"bash \\\"${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/subagent-statusline.sh\\\"\"}"
+  "已改用 mod（cc-pills-agent-row）就删掉 $DEST/subagent-statusline.sh；继续用 bash 面板才写入 \"subagentStatusLine\": {\"type\": \"command\", \"command\": \"bash \\\"\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/subagent-statusline.sh\\\"\"}"
 
 for f in statusline-command.sh statusline-tokens.py statusline-theme.py statusline-history.py subagent-statusline.sh; do
   dst=$DEST/$f; src=$REPO/src/$f
