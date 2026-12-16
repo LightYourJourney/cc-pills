@@ -33,8 +33,11 @@
 #     $SLT/claude-sl-status.cache          （拉取时刻 epoch \t indicator，全会话共享）
 #     $SLT/claude-sl-seen-<会话键>.cache   （同步路径写：ctx / 5h / 7d 三项的档位与跨档时刻，一行；
 #                                           只在档位变化那一帧写，见「跨档提示」；MOTION=off 不读不写）
+#     $SLT/claude-sl-quota-<7d 重置时刻>.cache  （账号级共享额度，一行 tab 分隔：5h 重置时刻 \t 5h 已用% \t 7d 已用%，
+#                                           没有 5h 时前两项写 -；7d 的 resets_at 充当账号标识。只有后台 python
+#                                           助手持锁（同名 .lock）合并写，同步路径只读、不 fork；见 docs/DECISIONS.md「额度账号级共享」）
 #   并发刷新幂等（同输入同输出 + mv 原子替换）；被 abort 杀掉的刷新进程由下一周期重试补上。
-#   token 缓存仍可读、输入（transcript 属性 / 费用 / 额度及阈值）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
+#   token 缓存仍可读、输入（transcript 属性 / 费用 / 额度及阈值 / 共享额度的整数取整）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
 #
 # 外观契约
 # --------
@@ -83,7 +86,9 @@
 # 【整项隐藏】，绝不显示推算值或占位数字。字段口径：
 #   - ctx：context_window.used_percentage（已用；缺失时回退 100-remaining）；绝对值
 #     total_input_tokens 是「当前上下文」（= input + cache 读写，非累计）。不显示窗口大小。
-#   - 5h / 7d：rate_limits.five_hour / seven_day 的已用 %（账号级）+ resets_at 倒计时；
+#   - 5h / 7d：rate_limits.five_hour / seven_day 的已用 %（账号级）+ resets_at 倒计时。同一账号的多个会话
+#     各自只在收到 API 响应时才拿到新读数，所以显示值来自「本会话刚收到的 stdin」或「各会话合并的共享值」
+#     （逐项决定：stdin 与缓存里助手上次见到的 raw 不同 → stdin，否则共享值；见 quota_shared / 同步路径的合并块）；
 #     节奏告警与「out 预计用完」由 statusline-tokens.py 计算（窗口均速与近期速率取大）。
 #     低信息量时隐藏：5h 的重置倒计时、以及整个 7d，只在已用 ≥ WARN_AT 或节奏告警时出现。
 #     已用 ≥ 100% 判最高级并显示「用尽」。
@@ -146,7 +151,7 @@
 #      （noclobber 即 O_EXCL）建，再 mv 原子替换，这一帧多一个 mv 进程；档位没变的帧一个都不多
 #  18. 外部输入一律容错：stdin 任一字段类型不符只影响该项（jq 里先 objects 过滤）；
 #      配置数值按十进制规范化（10#，免得 08 被当成非法八进制）
-#  19. 缓存读取拒绝符号链接（-L）；生命周期清理只在默认私有根清普通文件（含跨档提示的 seen 文件）与超龄的空/仅含 owner 锁目录，
+#  19. 缓存读取拒绝符号链接（-L）；生命周期清理只在默认私有根清普通文件（含跨档提示的 seen 文件、共享额度的 quota 文件与它的 .lock）与超龄的空/仅含 owner 锁目录，
 #      不递归任意子目录、不碰色板 / 状态页，显式 CLAUDE_SL_TMP 不清理。会话状态
 #      （claude-statusline-*.json）另加 transcript 守卫，见 docs/DECISIONS.md
 #  20. --facts（自述模式）分支及其之前的全部代码保持 bash 3.2 可跑、且没有副作用：仓库里的
@@ -230,7 +235,7 @@ JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
-TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest rstate:r_state hitpart:t_hitpart "
+TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest rstate:r_state hitpart:t_hitpart q5raw:q5raw q7raw:q7raw "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -733,6 +738,49 @@ cost_key() {
   fi
 }
 
+# ── 账号级额度共享（12-16，见 docs/DECISIONS.md）────────────────────────────
+# 5h / 7d 额度是账号级的，但每个会话只在自己收到 API 响应时才从 stdin 拿到新读数。后台 python 助手把各会话
+# 的读数合并进 $SLT/claude-sl-quota-<7d 重置时刻>.cache（一行 tab 分隔：5h 重置 \t 5h 百分比 \t 7d 百分比，
+# 没有 5h 时前两项写 -；百分比截断到三位小数），这里只读：只用内建（约束 17），任何一段不合法整行不用。
+# 依赖 q7arg（"已用,重置时刻"）；成功置 SQ_OK=1 与 sq5r / sq5p / sq7p。
+QPCT_RE='^(100(\.0{1,3})?|[0-9]{1,2}(\.[0-9]{1,3})?)$'
+SQ_OK=0; sq5r=""; sq5p=""; sq7p=""; QD=""; QL=""
+quota_shared() {
+  local qr f line r5 p5 p7 extra
+  SQ_OK=0; sq5r=""; sq5p=""; sq7p=""
+  [ "$SLT_OK" = 1 ] && [[ $q7arg == *,* ]] || return 0
+  qr=${q7arg#*,}
+  [[ $qr =~ ^[1-9][0-9]{0,11}$ ]] || return 0
+  f="${SLT}/claude-sl-quota-${qr}.cache"
+  cache_ok "$f" || return 0
+  IFS= read -r -n 65 line < "$f" || [ -n "$line" ] || return 0     # 限长：合法的一行不到 30 字符，超长的读 65 个就停，下面的校验必然不过
+  IFS=$'\t' read -r r5 p5 p7 extra <<< "$line"
+  [ -z "$extra" ] && [[ $p7 =~ $QPCT_RE ]] || return 0
+  if [ "$r5" = - ] && [ "$p5" = - ]; then :
+  else [[ $r5 =~ ^[1-9][0-9]{0,11}$ && $p5 =~ $QPCT_RE ]] || return 0; sq5r=$r5; sq5p=$p5
+  fi
+  sq7p=$p7; SQ_OK=1
+}
+# qdisp <十进制串> → QD：与 jq 的 pct 同口径（四舍五入；未满 100 的不进位到 100，99.6 显示 99）
+qdisp() {
+  local v=$1 i f=""
+  i=$((10#${v%%.*}))
+  [[ $v == *.* ]] && f=${v#*.}
+  if [ "$i" -ge 100 ]; then QD=100; return; fi
+  case $f in [5-9]*) i=$((i + 1)) ;; esac
+  [ "$i" -gt 99 ] && i=99
+  QD=$i
+}
+# qleft <绝对时刻> → QL：距重置的倒计时，写法同 jq 的 dfmt（已过 / 超过一年不显示）
+qleft() {
+  local s=$(( $1 - now ))
+  if [ "$s" -le 0 ] || [ "$s" -gt 31536000 ]; then QL=""
+  elif [ "$s" -lt 60 ]; then QL=${s}s
+  elif [ "$s" -lt 3600 ]; then QL=$((s / 60))m
+  elif [ "$s" -lt 86400 ]; then printf -v QL '%dh%02dm' "$((s / 3600))" "$((s % 3600 / 60))"
+  else QL="$((s / 86400))d$((s % 86400 / 3600))h"; fi
+}
+
 # ── 后台刷新模式（--refresh <dir> <tp> <sid> <mode> <cost> <q5> <q7> <sp>）──────
 if [ "${1:-}" = "--refresh" ]; then
   dir=${2:-}; tp=${3:-}; sid=${4:-}; mode=${5:-sub}; costraw=${6:--}; q5arg=${7:--}; q7arg=${8:--}; sparg=${9:--}
@@ -847,6 +895,14 @@ if [ "${1:-}" = "--refresh" ]; then
     # 输入都没变、且距上次不足 TOK_MIN_GAP 秒 → 跳过 python
     sig="${TOK_V}|$(transcript_sig "$tp")|${costraw}|${q5arg}|${q7arg}|${sparg}|${relayarg}|${WARN_AT},${BAD_AT}"
     [[ $skey == _h* ]] && sig+="|${sid}"
+    # 共享额度的整数取整进签名：别的会话把读数推到新的整数时，空闲会话要重算预测；小数波动不算，
+    # 所以每个会话最多随显示值变化多跑几十次（而不是每 2 秒一次）。不共享时签名不变。
+    quota_shared
+    if [ "$SQ_OK" = 1 ]; then
+      qdisp "$sq7p"; sigq=$QD; sigr=${sq5r:--}
+      [ -n "$sq5r" ] && { qdisp "$sq5p"; sigr="$sq5r:$QD"; }
+      sig+="|q${sigr}:${sigq}"
+    fi
     skipf="${SLT}/claude-sl-skip-${skey}"
     lsig=""; lts=0
     cache_ok "$skipf" && IFS=$'\t' read -r lsig lts < "$skipf"
@@ -909,6 +965,7 @@ if [ "${1:-}" = "--refresh" ]; then
       find "$SLT" -mindepth 1 -maxdepth 1 -type f \
         \( -name 'claude-sl-tok-*.cache' -o -name 'claude-sl-tok-*.cache.ts' \
            -o -name 'claude-sl-skip-*' -o -name 'claude-sl-git-*.cache' -o -name 'claude-sl-seen-*.cache' \
+           -o -name 'claude-sl-quota-*.cache' -o -name 'claude-sl-quota-*.lock' \
            -o -name '.claude-sl-*' \) \
         -mmin +$((CACHE_MAX_AGE * 24 * 60)) -exec rm -f {} + 2>/dev/null
       # 已结束会话被杀时留下的空刷新锁没人再抢：同一阈值后删掉（只删空目录）。find 判完年龄到删除
@@ -1060,7 +1117,9 @@ mode=sub
 daypct=""; WCALC=0        # 日预算 / 日限额的已用百分比、各组宽度算过没有（液位用）；先清空，不继承环境变量
 [ -z "$q5" ] && [ -z "$q7" ] && relay_env && mode=relay
 # 过期窗口仍能识别订阅模式，旧窗口的百分比与用尽提醒均已失效。
-[ "$q5" = expired ] && q5=""
+# q5=expired 交给助手：本会话的 5h 窗口已过、别的会话已进入新窗口时，预测也要跟到新窗口（见 quota_effective）
+q5exp=0; q5raw=""; q7raw=""        # 先清空，不继承环境变量；缓存里读到才有值
+[ "$q5" = expired ] && { q5=""; q5exp=1; q5arg=expired; }
 [ "$q7" = expired ] && q7=""
 
 # ── 色板缓存（约束 11）→ SGR 片段：truecolor "2;R;G;B"，否则 256 色 "5;N" ──
@@ -1162,7 +1221,7 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
       esac
       [ "${#v}" -le 64 ] || continue
       case "$k" in
-        q5reset|q7reset|spwindow) case "$v" in *[!A-Za-z0-9.,+-]*) continue ;; esac ;; # 指数写法可含正负号，仅作字符串比对
+        q5reset|q7reset|spwindow|q5raw|q7raw) case "$v" in *[!A-Za-z0-9.,+-]*) continue ;; esac ;; # 指数写法可含正负号，仅作字符串比对
         *) case "$v" in 用尽) ;; *[!A-Za-z0-9.\$/]*) continue ;; esac ;;
       esac
       TK[$k]=$v
@@ -1177,7 +1236,29 @@ check_window() {  # 当前百分比、当前标识、缓存标识、等级变量
     printf -v "$4" '%s' ''; printf -v "$5" '%s' ''
   fi
 }
-check_window "$q5" "${q5arg#*,}" "$q5reset" q5lv q5out
+# 账号级额度共享（12-16）：逐项决定显示 stdin 还是共享值。stdin 的 raw（"已用,重置时刻"）与缓存里助手
+# 上次见到的 q5raw / q7raw 不同（刚收到响应、后台还没发布），或缓存没有 raw → 用 stdin；否则用共享值。
+# 5h 另有窗口之分：共享的重置时刻更晚（别的会话已进入新窗口，含本会话的窗口已过期）→ 共享的整窗口；
+# 更早 → stdin。共享的 5h 窗口已过则不用。预测（q5lv / q5out）只属于 q5reset 那个窗口，下面照常核对。
+q5win=${q5arg#*,}                                         # 5h 窗口标识：用共享值时换成共享的重置时刻
+quota_shared
+if [ "$SQ_OK" = 1 ]; then
+  [ -n "$q7" ] && [ "$q7arg" = "$q7raw" ] && { qdisp "$sq7p"; q7=$QD; }
+  if [ -n "$sq5r" ] && [ "$sq5r" -gt "$now" ]; then
+    use=0; own=$q5win
+    if [ "$q5exp" = 1 ]; then use=1
+    elif [ -n "$q5" ] && [[ $own =~ ^[1-9][0-9]{0,11}$ ]]; then
+      if [ "$sq5r" -gt "$own" ]; then use=1
+      elif [ "$sq5r" -eq "$own" ] && [ "$q5arg" = "$q5raw" ]; then use=1; fi
+    fi
+    if [ "$use" = 1 ]; then
+      qdisp "$sq5p"; q5=$QD
+      [ "$sq5r" = "$own" ] || { qleft "$sq5r"; q5r=$QL; }
+      q5win=$sq5r
+    fi
+  fi
+fi
+check_window "$q5" "$q5win" "$q5reset" q5lv q5out
 check_window "$q7" "${q7arg#*,}" "$q7reset" q7lv q7out
 check_window "$sp" "${sparg#*,}" "$spwindow" splv spout
 # 预测用绝对时间。过期预测不代表已用尽，同时清除旧告警，百分比仍由当前帧决定。

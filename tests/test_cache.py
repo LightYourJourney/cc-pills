@@ -623,8 +623,10 @@ class Lifecycle(CacheBase):
         files = {n: os.path.join(p, n) for n in (
             'claude-sl-tok-old.cache', 'claude-sl-tok-old.cache.ts',
             'claude-sl-skip-old', 'claude-sl-git-k.cache', 'claude-sl-seen-old.cache',
+            'claude-sl-quota-1797408000.cache', 'claude-sl-quota-1797408000.lock',
             'claude-statusline-old.json',
-            'claude-sl-tok-live.cache', 'claude-sl-tok-live.cache.ts', 'claude-sl-seen-live.cache')}
+            'claude-sl-tok-live.cache', 'claude-sl-tok-live.cache.ts', 'claude-sl-seen-live.cache',
+            'claude-sl-quota-1797408001.cache')}
         for n, f in files.items():
             with open(f, 'w') as fh:
                 fh.write('x\n')
@@ -637,6 +639,7 @@ class Lifecycle(CacheBase):
         self.old(corrupt)
         for n in ('claude-sl-tok-old.cache', 'claude-sl-tok-old.cache.ts',
                   'claude-sl-skip-old', 'claude-sl-git-k.cache', 'claude-sl-seen-old.cache',
+                  'claude-sl-quota-1797408000.cache', 'claude-sl-quota-1797408000.lock',
                   'claude-statusline-old.json'):
             self.old(files[n])
         # 不在清理名单里的东西即使很旧也不能删
@@ -650,9 +653,11 @@ class Lifecycle(CacheBase):
         self.refresh(self.env)
         for n in ('claude-sl-tok-old.cache', 'claude-sl-tok-old.cache.ts',
                   'claude-sl-skip-old', 'claude-sl-git-k.cache', 'claude-sl-seen-old.cache',
+                  'claude-sl-quota-1797408000.cache', 'claude-sl-quota-1797408000.lock',
                   'claude-statusline-old.json'):
             self.assertFalse(os.path.exists(files[n]), f'{n} 已超 30 天但没有被清理')
-        for n in ('claude-sl-tok-live.cache', 'claude-sl-tok-live.cache.ts', 'claude-sl-seen-live.cache') + tuple(keep):
+        for n in ('claude-sl-tok-live.cache', 'claude-sl-tok-live.cache.ts', 'claude-sl-seen-live.cache',
+                  'claude-sl-quota-1797408001.cache') + tuple(keep):
             self.assertTrue(os.path.exists(os.path.join(p, n)), f'{n} 不该被清理')
         self.assertTrue(os.path.exists(corrupt), '读不出的会话状态被误删（无法确认 transcript 已消失）')
 
@@ -1636,6 +1641,57 @@ exec "$TEST_MKDIR" "$@"
         self.assertEqual(self.calls(marker), 3, '目标被等长文件替换后仍沿用旧统计')
         with open(os.path.join(self.sb.tmp, 'claude-sl-tok-gap.cache')) as f:
             self.assertIn('in=180', f.read().splitlines())
+
+    def test_shared_quota_change_reruns_the_helper_but_only_when_the_display_value_moves(self):
+        """额度共享（12-16）：跳过签名带上共享值的整数取整。别的会话把共享值推到新的整数时，空闲会话要重算预测；
+        同一个整数内的小数波动不算，免得每次响应都让每个会话多跑一次 python。"""
+        import sys
+        tp = os.path.join(self.sb.dir, 'share.jsonl')
+        with open(tp, 'w') as f:
+            f.write(json.dumps({'type': 'assistant', 'timestamp': '2026-10-28T06:00:00Z',
+                                'message': {'id': 'm1', 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn',
+                                            'usage': {'input_tokens': 10, 'output_tokens': 1,
+                                                      'cache_creation_input_tokens': 0,
+                                                      'cache_read_input_tokens': 0}}}) + '\n')
+        env, marker = self.fake_python(f'exec "{sys.executable}" "$@"')
+        r5, r7 = self.now + 7200, self.now + 3 * 86400
+        shared = os.path.join(self.sb.tmp, f'claude-sl-quota-{r7}.cache')
+
+        def run():
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'share', 'sub', '-',
+                            f'24,{r5}', f'40,{r7}'], env=env, capture_output=True, timeout=60)
+
+        def publish(a, b):
+            with open(shared, 'w') as f:
+                f.write(f'{r5}\t{a}\t{b}\n')
+        publish('24', '40')
+        run()
+        self.assertEqual(self.calls(marker), 1)
+        run()
+        self.assertEqual(self.calls(marker), 1, '共享值没变却又跑了一次 token 助手')
+        publish('24.2', '40.3')
+        run()
+        self.assertEqual(self.calls(marker), 1, '整数没变的小数波动不该重跑 token 助手')
+        publish('25', '40.3')
+        run()
+        self.assertEqual(self.calls(marker), 2, '共享的 5h 变了却没有重跑，空闲会话的预测不更新')
+        publish('25', '41')
+        run()
+        self.assertEqual(self.calls(marker), 3, '共享的 7d 变了却没有重跑')
+        os.unlink(shared)
+        publish('25', '41')
+        run()
+        self.assertEqual(self.calls(marker), 3, '共享文件重建成同样的值不该重跑')
+
+    def test_no_shared_quota_leaves_the_skip_signature_alone(self):
+        """没有 7d 重置时刻（不共享）时，签名与此前逐字相同：升级后不会因此让所有会话多算一轮。"""
+        import sys
+        tp, env, marker = self._gap_fixture()
+        subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'nosh', 'sub', '1.5'],
+                       env=env, capture_output=True, timeout=60)
+        with open(os.path.join(self.sb.tmp, 'claude-sl-skip-nosh')) as f:
+            sig = f.read().split('\t')[0]
+        self.assertTrue(sig.endswith('|1.5|-|-|-|-|50,80'), sig)
 
     def _gap_fixture(self):
         """一条 transcript + 假 python（计数后转给真解释器），返回 (tp, env, marker)。"""

@@ -1704,6 +1704,34 @@ class SyncPathProcesses(unittest.TestCase):
             self.assertEqual(self.counted(), (1, 1), 'motion = off 仍多了进程')
 
 
+    def test_shared_quota_forks_nothing_extra(self):
+        """额度共享（12-16）：读共享文件、校验、取整、换新窗口的倒计时全是内建，不多一个进程。"""
+        with Sandbox(conf_extra='motion = on') as sb:
+            env = self.counting_env(sb)
+            probe = os.path.join(sb.dir, 'probe.sh')
+            with open(probe, 'w') as f:
+                f.write('a=$(:)\n/usr/bin/env true\nb=$(jq -n 1)\n')
+            subprocess.run(['bash', probe], env=dict(sb.env, **env), capture_output=True, timeout=60)
+            if self.counted() != (3, 1):
+                self.skipTest('这个 bash 的 CHLD trap 数不出子进程')
+            d = sb.stdin('sq', q5=90, q7=60, cache=360)
+            r5 = d['rate_limits']['five_hour']['resets_at']
+            r7 = d['rate_limits']['seven_day']['resets_at']
+            sb.write_tok('sq', q5lv='ok', q5reset=str(r5), q7reset=str(r7), q5raw=f'90,{r5}', q7raw=f'60,{r7}')
+            sb.refresh(d['cwd'])
+            for window, pct, want in ((r5, 91, '5h 91%'), (r5 + 3 * 3600, 55, '5h 55%')):   # 同窗口 / 换新窗口（倒计时另算）
+                with open(os.path.join(sb.tmp, f'claude-sl-quota-{r7}.cache'), 'w') as f:
+                    f.write(f'{window}\t{pct}\t66.5\n')
+                r = sb.render(d, 220, env=env, raw=True)          # 档位变化的那一帧可以多一个 mv（约束 17 的例外二）
+                self.assertIn(want, strip(r.stdout))
+                self.assertLessEqual(self.counted(), (2, 1))
+                for c in (220, 80, 40):
+                    r = sb.render(d, c, env=env, raw=True)
+                    self.assertEqual((r.returncode, r.stderr), (0, ''))
+                    self.assertIn(want if c > 40 else want.replace(' ', ''), strip(r.stdout))
+                    self.assertEqual(self.counted(), (1, 1), f'共享额度读取多了进程（{window} C={c}）')
+
+
 class OldBash(unittest.TestCase):
     """bash < 4.2（macOS 自带 3.2）走开头的版本守卫：换用新版 bash 重跑，找不到才出最简行。"""
 
@@ -2806,6 +2834,245 @@ class Motion(unittest.TestCase):
         # 没有配置文件时两者都默认开（RENDERER_FACTS 在不存在的配置目录下取自述）
         self.assertEqual((RENDERER_FACTS['gauge'], RENDERER_FACTS['motion']), ('on', 'on'))
         self.assertTrue(RENDERER_FACTS['theme_want'].endswith('/on/v7'), RENDERER_FACTS['theme_want'])
+
+
+class QuotaShareRender(unittest.TestCase):
+    """账号级额度共享（12-16）的同步路径：读 $SLT/claude-sl-quota-<7d 重置时刻>.cache，
+    只用内建、不 fork。逐项决定显示值：stdin 的 raw 与 token 缓存里的 q5raw / q7raw 不同
+    （刚变、后台还没发布）或缓存没有 raw → 用 stdin；否则用共享值。"""
+
+    def setUp(self):
+        self.sb = Sandbox(conf_extra='status_page = off')
+        self.sb.__enter__()
+        self.addCleanup(self.sb.__exit__, None, None, None)
+
+    def case(self, sid='a', q5=24, q7=40, shared=None, raw=True, cache_extra=None, stdin_edit=None):
+        """写好 token 缓存（带本会话上次发布的 raw）与共享文件，返回 (stdin, 渲染结果去色)。"""
+        sb = self.sb
+        d = sb.stdin(sid, q5=q5, q7=q7)
+        if stdin_edit:
+            stdin_edit(d)
+        rl = d['rate_limits']
+        r5, r7 = rl['five_hour']['resets_at'], rl['seven_day']['resets_at']
+        tok = dict(q5lv='ok', q5out='1h10m', q5reset=str(r5), q7reset=str(r7))
+        if raw:
+            tok.update(q5raw=f'{q5},{r5}', q7raw=f'{q7},{r7}')
+        tok.update(cache_extra or {})
+        sb.write_tok(sid, **tok)
+        if shared is not None:
+            self.put(r7, shared if isinstance(shared, str) else f'{r5}\t{shared[0]}\t{shared[1]}\n')
+        return d, strip(sb.render(d, 220))
+
+    def put(self, r7, text):
+        with open(os.path.join(self.sb.tmp, f'claude-sl-quota-{r7}.cache'), 'w') as f:
+            f.write(text)
+
+    def test_idle_session_shows_the_shared_value(self):
+        _, out = self.case(q5=24, q7=60, shared=(30, 66))
+        self.assertIn('5h 30%', out)
+        self.assertIn('7d 66%', out)
+
+    def test_without_a_shared_file_stdin_is_used(self):
+        _, out = self.case(q5=24, q7=60)
+        self.assertIn('5h 24%', out)
+        self.assertIn('7d 60%', out)
+
+    def test_own_new_reading_is_used_at_once(self):
+        """stdin 的 raw 与缓存里的不同（刚收到响应、后台还没发布）：立即用 stdin，不等后台。"""
+        _, out = self.case(q5=31, q7=61, shared=(30, 66), cache_extra=dict(q5raw='24,1', q7raw='60,1'))
+        self.assertIn('5h 31%', out)
+        self.assertIn('7d 61%', out)
+
+    def test_cache_without_raw_uses_stdin(self):
+        _, out = self.case(q5=24, q7=60, shared=(30, 66), raw=False)
+        self.assertIn('5h 24%', out)
+        self.assertIn('7d 60%', out)
+
+    def test_stale_token_cache_ignores_raw_and_shared_ones_alike(self):
+        """token 缓存过期后派生项与 raw 一并丢弃：缓存没有 raw → 用 stdin。"""
+        self.case(q5=24, q7=60, shared=(30, 66))
+        with open(os.path.join(self.sb.tmp, 'claude-sl-tok-a.cache.ts'), 'w') as f:
+            f.write(f'{self.sb.now - 10 * 86400}\n')
+        out = strip(self.sb.render(self.sb.stdin('a', q5=24, q7=60), 220))
+        self.assertIn('5h 24%', out)
+
+    def test_shared_value_rounds_like_stdin(self):
+        for n, (shared, want) in enumerate((('29.6', '30'), ('29.499', '29'), ('29.5', '30'), ('99.6', '99'),
+                                            ('99.999', '99'), ('100', '100'), ('0', '0'), ('0.4', '0'))):
+            with self.subTest(shared=shared):
+                d, out = self.case(sid=f'r{n}', q5=10, q7=10, shared=(shared, '10'))
+                same, out2 = self.case(sid=f's{n}', q5=float(shared), q7=10, raw=False)     # 同一个数从 stdin 来
+                got = re.search(r'5h (\d+)%|5h(\d+)%', out).group(1)
+                self.assertEqual(got, want)
+                self.assertEqual(re.search(r'5h (\d+)%', out2).group(1), want, 'stdin 与共享值取整口径不同')
+
+    def test_exhausted_shared_value_shows_exhausted(self):
+        _, out = self.case(q5=90, q7=60, shared=(100, 66))
+        self.assertIn('5h 100%', out)
+        self.assertIn('用尽', out)
+
+    def test_newer_five_hour_window_replaces_the_old_one(self):
+        """本会话还拿着旧 5h 窗口的读数，别的会话已进入新窗口：显示新窗口的百分比与倒计时。"""
+        sb = self.sb
+        d = sb.stdin('a', q5=90, q7=60)
+        r5 = d['rate_limits']['five_hour']['resets_at']
+        new5 = r5 + 3 * 3600
+        d, out = self.case(q5=90, q7=60, shared=f'{new5}\t55\t66\n')
+        self.assertIn('5h 55%', out)
+        self.assertIn('↺5h13m', out)
+        self.assertNotIn('90%', out)
+
+    def test_expired_own_window_adopts_the_shared_new_one(self):
+        def expire(d):
+            d['rate_limits']['five_hour']['resets_at'] = self.sb.now - 5
+        new5 = self.sb.now + 4 * 3600 + 30
+        d, out = self.case(q5=90, q7=60, shared=f'{new5}\t55\t66\n', stdin_edit=expire)
+        self.assertIn('5h 55%', out)
+
+    def test_expired_own_window_without_a_newer_shared_one_hides_the_item(self):
+        def expire(d):
+            d['rate_limits']['five_hour']['resets_at'] = self.sb.now - 5
+        past = self.sb.now - 3
+        _, out = self.case(q5=90, q7=60, shared=f'{past}\t55\t66\n', stdin_edit=expire)
+        self.assertNotIn('5h', out)
+
+    def test_shared_window_that_is_already_over_is_ignored(self):
+        past = self.sb.now - 3
+        _, out = self.case(q5=24, q7=60, shared=f'{past}\t99\t66\n')
+        self.assertIn('5h 24%', out)
+        self.assertIn('7d 66%', out)
+
+    def test_older_shared_window_does_not_override_stdin(self):
+        r5 = self.sb.stdin('a', q5=1)['rate_limits']['five_hour']['resets_at']
+        _, out = self.case(q5=24, q7=60, shared=f'{r5 - 3600}\t80\t66\n')
+        self.assertIn('5h 24%', out)
+
+    def test_forecast_follows_the_window_it_was_computed_for(self):
+        """缓存里的 out 只属于 q5reset 那个窗口：显示共享的新窗口时，旧窗口的 out 不能挂上去。"""
+        r5 = self.sb.stdin('a', q5=1)['rate_limits']['five_hour']['resets_at']
+        new5 = r5 + 3 * 3600
+        _, out = self.case(q5=90, q7=60, shared=f'{new5}\t55\t66\n')
+        self.assertNotIn('out 1h10m', out)
+        _, out = self.case(sid='b', q5=90, q7=60, shared=f'{new5}\t55\t66\n',
+                           cache_extra=dict(q5reset=str(new5), q5out='45m'))
+        self.assertIn('out 45m', out)
+
+    def test_other_seven_day_reset_is_not_shared(self):
+        d = self.sb.stdin('a', q5=24, q7=60)
+        r5 = d['rate_limits']['five_hour']['resets_at']
+        r7 = d['rate_limits']['seven_day']['resets_at']
+        self.put(r7 + 1, f'{r5}\t99\t99\n')
+        _, out = self.case(q5=24, q7=60)
+        self.assertIn('5h 24%', out)
+
+    def test_five_hour_without_stdin_reading_is_not_invented(self):
+        d = self.sb.stdin('a', q7=60)
+        r7 = d['rate_limits']['seven_day']['resets_at']
+        self.sb.write_tok('a', q7reset=str(r7), q7raw=f'60,{r7}')
+        self.put(r7, f'{self.sb.now + 3600}\t55\t66\n')
+        out = strip(self.sb.render(d, 220))
+        self.assertNotIn('5h', out)
+        self.assertIn('7d 66%', out)
+
+    def test_unusable_shared_files_fall_back_to_stdin(self):
+        d = self.sb.stdin('a', q5=24, q7=60)
+        r5 = d['rate_limits']['five_hour']['resets_at']
+        r7 = d['rate_limits']['seven_day']['resets_at']
+        target = os.path.join(self.sb.dir, 'victim')
+        with open(target, 'w') as f:
+            f.write(f'{r5}\t30\t66\n')
+        path = os.path.join(self.sb.tmp, f'claude-sl-quota-{r7}.cache')
+        good = f'{r5}\t30\t66\n'
+        bads = {'garbage': 'garbage\n', 'pct>100': f'{r5}\t101\t66\n', 'neg': f'{r5}\t-3\t66\n',
+                'word': f'{r5}\tabc\t66\n', 'two fields': f'{r5}\t30\n', 'four fields': good.rstrip() + '\t1\n',
+                'dash 5h reset only': f'-\t30\t66\n', 'empty': '', 'overlong': good.rstrip() + ' ' * 100 + '\n',
+                'no newline overlong': '9' * 200, 'reset 13 digits': f'1234567890123\t30\t66\n',
+                'float reset': f'{r5}.5\t30\t66\n', 'leading zero reset': f'0{r5}\t30\t66\n',
+                'sign': f'+{r5}\t30\t66\n', 'dollar': f'{r5}\t$(true)\t66\n', 'too many decimals': f'{r5}\t30.12345\t66\n',
+                'exp': f'{r5}\t3e1\t66\n', 'missing 7d': f'{r5}\t30\t\n', '7d dash': f'{r5}\t30\t-\n'}
+        self.sb.write_tok('a', q5lv='ok', q5reset=str(r5), q7reset=str(r7), q5raw=f'24,{r5}', q7raw=f'60,{r7}')
+        for name, body in bads.items():
+            with self.subTest(name):
+                if os.path.lexists(path):
+                    os.unlink(path)
+                with open(path, 'w') as f:
+                    f.write(body)
+                r = self.sb.render(d, 220, raw=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''))
+                self.assertIn('5h 24%', strip(r.stdout))
+        for name in ('symlink', 'directory', 'fifo-less other-owner skipped'):
+            if os.path.lexists(path):
+                if os.path.isdir(path) and not os.path.islink(path):
+                    os.rmdir(path)
+                else:
+                    os.unlink(path)
+            if name == 'symlink':
+                os.symlink(target, path)
+            elif name == 'directory':
+                os.mkdir(path)
+            else:
+                continue
+            with self.subTest(name):
+                r = self.sb.render(d, 220, raw=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''))
+                self.assertIn('5h 24%', strip(r.stdout))
+
+    def test_two_real_sessions_converge_through_the_background_helper(self):
+        """端到端（真助手 + 真渲染）：A 空闲（读数 60 / 60），B 更新到 66 / 66；A 的显示立即跟上，
+        A 重新跑一轮后台后预测与 B 一致；A 自己收到新读数时立即用 A 的。"""
+        sb = self.sb
+        tp = os.path.join(sb.dir, 'e2e.jsonl')
+        with open(tp, 'w') as f:
+            f.write(json.dumps({'type': 'assistant', 'timestamp': '2026-10-28T06:00:00Z',
+                                'message': {'id': 'm1', 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn',
+                                            'usage': {'input_tokens': 10, 'output_tokens': 1,
+                                                      'cache_creation_input_tokens': 0,
+                                                      'cache_read_input_tokens': 0}}}) + '\n')
+
+        def helper(sid, q5, q7):
+            d = sb.stdin(sid, q5=q5, q7=q7)
+            rl = d['rate_limits']
+            r = subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, tp, sid, 'sub', '-',
+                                f"{q5},{rl['five_hour']['resets_at']}", f"{q7},{rl['seven_day']['resets_at']}"],
+                               env=sb.env, capture_output=True, timeout=60)
+            self.assertEqual((r.returncode, r.stderr), (0, b''))
+            return d
+
+        def tok(sid):
+            with open(os.path.join(sb.tmp, f'claude-sl-tok-{sid}.cache')) as f:
+                return dict(l.rstrip('\n').split('=', 1) for l in f if '=' in l)
+        a = helper('ea', 60, 60)
+        self.assertIn('5h 60%', strip(sb.render(a, 220)))
+        helper('eb', 66, 66)
+        out = strip(sb.render(a, 220))                       # A 的 stdin 没变
+        self.assertIn('5h 66%', out)
+        self.assertIn('7d 66%', out)
+        self.assertIn('5h 70%', strip(sb.render(sb.stdin('ea', q5=70, q7=66), 220)), '自己的新读数应当立即显示')
+        helper('ea', 60, 60)                                  # 空闲会话的下一轮后台：预测按共享值算
+        self.assertEqual(tok('ea')['q7reset'], tok('eb')['q7reset'])
+        if 'q7eta' in tok('ea') or 'q7eta' in tok('eb'):
+            self.assertLess(abs(int(tok('ea')['q7eta']) - int(tok('eb')['q7eta'])), 60)
+
+    def test_c_locale_renders_the_same(self):
+        d, utf8 = self.case(q5=24, q7=60, shared=(30, 66))
+        out = strip(self.sb.render(d, 220, env={'LC_ALL': 'C', 'LANG': 'C'}))
+        self.assertIn('5h 30%', out)
+        self.assertIn('7d 66%', out)
+
+    def test_gauge_and_hint_follow_the_effective_value(self):
+        """液位与跨档提示都基于有效值：共享值 82 → 红档（≥ BAD_AT）。"""
+        _, out = self.case(q5=24, q7=60, shared=(82, 66))
+        raw = self.sb.render(self.sb.stdin('a', q5=24, q7=60), 220)
+        self.assertEqual(color_of(raw, '82%'), self.sb.theme()['T_BAD'])
+
+    def test_relay_mode_and_sessions_without_rate_limits_are_untouched(self):
+        sb = self.sb
+        d = sb.stdin('r', cache=300)
+        sb.write_tok('r', rcost='3.2100', runpriced='0', rtoday='23.4000', rlimit='50.0000')
+        before = sb.render(d, 220, env={'ANTHROPIC_BASE_URL': 'https://relay.example/v1'})
+        self.put(1797408000, f'{sb.now + 3600}\t55\t66\n')
+        self.assertEqual(sb.render(d, 220, env={'ANTHROPIC_BASE_URL': 'https://relay.example/v1'}), before)
+        self.assertNotIn('5h', strip(before))
 
 
 if __name__ == '__main__':

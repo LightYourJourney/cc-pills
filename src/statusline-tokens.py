@@ -4,7 +4,7 @@
 用法：statusline-tokens.py <transcript_path> <session_id> [key=value ...]
       statusline-tokens.py --provider-state <cc-switch.db>   诊断探针，见 provider_probe
   cost=<美元>            stdin cost.total_cost_usd（订阅模式的等价价值；中转站无账本时的回落）
-  q5=<已用%>,<resets_at>  5 小时额度（rate_limits.five_hour）
+  q5=<已用%>,<resets_at>  5 小时额度（rate_limits.five_hour）；本会话的 5h 窗口已过期时传 q5=expired（见 7）
   q7=<已用%>,<resets_at>  7 天额度（rate_limits.seven_day）
   sp=<已用%>,<resets_at>,<period>  网关花费限额（rate_limits.spend_limit；period = daily|weekly|monthly）
   local=<计价键>         中转站默认按 Transcript 计价，prices 为自定义价，budget 为本地日预算
@@ -63,6 +63,12 @@
      并输出 hitpart=1（主栏加 ~）。缺得更多、或缺口消息没有 ID 而无法剔除时，比例未知：主栏
      回退到 stdin 的 prompt_cache.hit_ratio 并标「进程」；两者皆未知时隐藏。
 
+  7. 额度账号级共享（12-16）：5h / 7d 额度是账号级的，但每个会话只在自己收到 API 响应时才拿到新读数。
+     本会话的 raw 先与共享文件 claude-sl-quota-<7d 重置时刻>.cache 合并（quota_effective，持 flock；规则见其文档与
+     docs/DECISIONS.md），追踪器与 forecast / window_pace 一律用合并后的有效值与有效重置时刻。没有合法的未过期
+     7d 重置时刻、拿不到锁、读写失败时静默用 raw。输出另带本轮见到的 raw（q5raw / q7raw，原文「已用,重置时刻」），
+     渲染侧据此判断 stdin 是否比缓存新。断点里的可选键 qraw 记着本会话上一次见到的 raw。
+
 输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个 FIELDS 指标；拿不到的指标整行不写（不用占位符）。
 bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一行；首行与它的 TOK_V 不符（别的
 版本写的缓存）则整份不读。各键：
@@ -74,7 +80,8 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
   rend 本地计价当日结束时刻（epoch）    ralert 本地预算告警（possible / reached）
   rest 会话费用口径（estimate / ledger / mixed）    rgest 今日合计口径（estimate / ledger）
   rstate 本地计价状态（pending 计算中 / incomplete 今日不全 / error 计价异常）
-  q5reset / q7reset 重置时刻    spwindow 网关重置时刻/周期    rdate 今日费用所属的本地日期
+  q5reset / q7reset 重置时刻（有效值：用了共享的 5h 窗口时是共享的）    spwindow 网关重置时刻/周期    rdate 今日费用所属的本地日期
+  q5raw / q7raw 本会话本轮 stdin 的原始读数「已用,重置时刻」
 末行另有 tp=<主 transcript 路径>：只给诊断工具判断陈旧缓存的会话是否还活跃，不在 FIELDS 里，渲染侧不认。
 （等级 ∈ ok / warn / high / bad，见 5）。transcript 未追平或任何异常时输出空——bash 侧
 保留旧缓存（其约束 10），表现为数字停在上一次的值；超过 TOK_STALE 秒后由 bash 侧丢弃
@@ -112,7 +119,7 @@ from collections import OrderedDict, defaultdict, deque, namedtuple
 from itertools import chain
 from contextlib import contextmanager
 from datetime import datetime
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP, localcontext
 import glob
 import hashlib
 from pathlib import Path
@@ -127,6 +134,10 @@ import tempfile
 import time
 import zlib
 
+try:
+    import fcntl
+except ImportError:  # 没有 flock 的平台：不共享额度，其余照常
+    fcntl = None
 try:
     import sqlite3
 except ImportError:  # 精简 Python 仍可按本地 Transcript 计价
@@ -179,7 +190,7 @@ TMP_PREFIX = '.claude-sl-state.'
 FIELDS = ('in', 'out', 'rate', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
           'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0',
           'q5reset', 'q7reset', 'spwindow', 'rdate', 'rglobal', 'runcertain', 'q5eta', 'q7eta', 'deta', 'speta',
-          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate', 'hitpart')
+          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate', 'hitpart', 'q5raw', 'q7raw')
 
 
 def fmt(n):
@@ -1565,6 +1576,200 @@ def forecast(st, kind, pct, reset, now, th, output):
     return window_pace(st, key, pct, 100, left, win - left, minel, recent, now, th, output)
 
 
+# ── 账号级额度共享（12-16）──────────────────────────────────────────────
+# 5h / 7d 额度是账号级的，但每个会话只在自己收到 API 响应时才从 stdin 拿到新读数：同一时刻各会话
+# 显示 24 / 25 / 29 / 30%，空闲会话一醒来一次跳十几个点，进了自己的 EWMA 追踪器。共享文件
+# $TMP/claude-sl-quota-<7d 重置时刻>.cache 一行 tab 分隔：5h 重置 / 5h 百分比 / 7d 百分比（没有 5h 时
+# 前两项写 -）。7d 的 resets_at 充当账号标识。读写都在锁（claude-sl-quota-<…>.lock，flock）里；
+# 拿不到锁 / 读写失败 / 文件是符号链接或目录 → 静默用本会话的 raw，行为同没有这个功能。
+QUOTA_RESET = re.compile(r'[1-9][0-9]{0,11}')
+QUOTA_PCT = re.compile(r'100(\.0{1,3})?|[0-9]{1,2}(\.[0-9]{1,3})?')
+QUOTA_RAW = re.compile(r'[0-9.eE+,-]{1,64}')
+QUOTA_LINE_MAX = 64            # 共享文件一行的长度上限；bash 侧只读这么多
+QUOTA_LOCK_WAIT = 1.0          # 等锁的上限（秒）；等不到就用 raw，不能卡住后台刷新
+Q_MILLI = Decimal('0.001')
+
+
+def quota_pair(text):
+    """'<已用%>,<resets_at>' → (已用, 重置, 重置原文)；不是一对有限数返回 None。"""
+    try:
+        vals = [float(x) for x in text.split(',')]
+    except (AttributeError, ValueError):
+        return None
+    if len(vals) != 2 or not all(math.isfinite(x) for x in vals):
+        return None
+    return vals[0], vals[1], text.split(',')[1].strip()
+
+
+def quota_trunc(text):
+    """百分比原文 → 截断到三位小数的 Decimal。截断（而不是四舍五入）：整数取整的分界 x.5 在三位小数上
+    精确可表，截断不会越过它，共享值与 raw 取整出同一个整数（29.4999 不能变成 29.5）。"""
+    return min(max(Decimal(text), Decimal(0)), Decimal(100)).quantize(Q_MILLI, rounding=ROUND_DOWN)
+
+
+def quota_text(d):
+    t = format(d, 'f')
+    return t.rstrip('0').rstrip('.') if '.' in t else t
+
+
+def quota_reset(text, now):
+    """重置时刻原文 → 整数；不是合法的未过期整数时刻返回 None。"""
+    return int(text) if QUOTA_RESET.fullmatch(text) and int(text) > now else None
+
+
+def read_quota_file(path):
+    """共享文件 → (5h 重置 | None, 5h 百分比 | None, 7d 百分比)；不存在或内容不合法 → None。
+    不是本人的普通文件（符号链接 / 目录 / FIFO / 别人的文件）抛 OSError：调用方放弃共享、不写。"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise OSError('unsafe quota file')
+        data = f.read(QUOTA_LINE_MAX + 1)
+    first = data.split(b'\n')[0]
+    if len(first) > QUOTA_LINE_MAX:
+        return None
+    try:
+        fields = first.decode('ascii').split('\t')
+    except UnicodeDecodeError:
+        return None
+    if len(fields) != 3:
+        return None
+    r5, p5, p7 = fields
+    if not QUOTA_PCT.fullmatch(p7) or (r5 == '-') != (p5 == '-'):
+        return None
+    if r5 != '-' and not (QUOTA_RESET.fullmatch(r5) and QUOTA_PCT.fullmatch(p5)):
+        return None
+    return (None if r5 == '-' else int(r5), None if p5 == '-' else Decimal(p5), Decimal(p7))
+
+
+def quota_merge_pct(shared, raw, last):
+    """同一窗口内合并百分比（Decimal，已截断）：返回 True = 用 raw，False = 用共享值。
+    - 第一次见到（没有上次记录）：只有更大才胜出——刚启动的会话带着旧读数，不能把共享值拉低。
+    - 没变：用共享值（空闲会话跟着别人走）。
+    - 变了：比自己上次见到的还小 → raw 胜出（中途升级套餐 / 重置修正，允许变小）；不小于共享值 → raw 胜出；
+      介于两者之间（比自己上次大、却低于共享值）说明共享值是更新的读数：自己的响应早于别人的、
+      后台发布却晚了一步，此时让 raw 胜出会把别人刚发布的值退回去。"""
+    if shared is None:
+        return True
+    if last is None:
+        return raw > shared
+    if raw == last:
+        return False
+    return raw < last or raw >= shared
+
+
+def quota_locked(path):
+    """持有共享文件的 flock（O_NOFOLLOW 打开本人的普通锁文件，最多等 QUOTA_LOCK_WAIT 秒）；
+    返回已加锁的 fd，拿不到返回 None。关闭 fd 即释放。"""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise OSError('unsafe quota lock')
+        deadline = time.monotonic() + QUOTA_LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def quota_write(path, r5, p5, p7):
+    fd, tmp = tempfile.mkstemp(dir=TMP, prefix='.claude-sl-quota.', text=True)
+    try:
+        with os.fdopen(fd, 'w', encoding='ascii') as f:
+            f.write(f"{'-' if r5 is None else r5}\t{'-' if p5 is None else quota_text(p5)}\t{quota_text(p7)}\n")
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def quota_effective(st, kv, now):
+    """本会话的 q5 / q7 与共享文件合并 → {键: [已用, 重置, 重置原文]}（有效值，没有读数的键不在）。
+    不共享（没有合法的未过期 7d 重置时刻、没有 flock、拿不到锁、读写失败）时有效值就是 raw。
+    规则（合并在锁里）：
+      q5：重置时刻更晚的窗口胜出（本会话的 5h 窗口已过期、别的会话已进入新窗口时，本会话也跟到新窗口；
+          此时 bash 侧传 q5=expired）；同一窗口内按 quota_merge_pct。
+      q7：同一把钥匙（文件名里的重置时刻）下，同样按 quota_merge_pct。
+    断点里的 st['qraw'] 记着本会话上一次见到的 raw（[重置原文, 百分比原文]），只在合并成功后更新。"""
+    raw = {k: quota_pair(kv.get(k)) for k in ('q5', 'q7')}
+    out = {k: list(v) for k, v in raw.items() if v}
+    r7 = quota_reset(raw['q7'][2], now) if raw['q7'] else None
+    if r7 is None or fcntl is None:
+        return out
+    try:
+        lock_fd = quota_locked(os.path.join(TMP, f'claude-sl-quota-{r7}.lock'))
+    except (OSError, ValueError):
+        return out
+    try:
+        path = os.path.join(TMP, f'claude-sl-quota-{r7}.cache')
+        shared = read_quota_file(path)                    # 不安全的占位抛 OSError：放弃共享
+        sr5, sp5, sp7 = shared if shared else (None, None, None)
+        seen = st.get('qraw') if isinstance(st.get('qraw'), dict) else {}
+
+        def last_of(k, reset_text):                        # 本会话上次见到的 raw（同一窗口才算）
+            v = seen.get(k)
+            if isinstance(v, list) and len(v) == 2 and v[0] == reset_text and isinstance(v[1], str):
+                try:
+                    return quota_trunc(v[1])
+                except (InvalidOperation, ValueError):
+                    return None
+            return None
+
+        # 7d
+        _, reset7, text7 = raw['q7']
+        u7 = quota_trunc(kv['q7'].split(',')[0].strip())
+        if sp7 is not None and not quota_merge_pct(sp7, u7, last_of('q7', text7)):
+            out['q7'] = [float(sp7), reset7, text7]
+            n7 = sp7
+        else:
+            n7 = u7
+        # 5h
+        n5r, n5p = sr5, sp5
+        q5 = raw['q5']
+        r5 = quota_reset(q5[2], now) if q5 else None
+        gone = kv.get('q5') == 'expired' or (q5 is not None and QUOTA_RESET.fullmatch(q5[2]) and r5 is None)
+        if r5 is not None:
+            u5 = quota_trunc(kv['q5'].split(',')[0].strip())
+            if sr5 is None or r5 > sr5:
+                n5r, n5p = r5, u5
+            elif r5 < sr5:                                  # 本会话还在旧窗口：跟到共享的新窗口
+                out['q5'] = [float(sp5), float(sr5), str(sr5)]
+            elif quota_merge_pct(sp5, u5, last_of('q5', q5[2])):
+                n5p = u5
+            else:
+                out['q5'] = [float(sp5), q5[1], q5[2]]
+        elif gone and sr5 is not None and sr5 > now:
+            out['q5'] = [float(sp5), float(sr5), str(sr5)]
+        if shared is None or (n5r, n5p, n7) != (sr5, sp5, sp7):
+            quota_write(path, n5r, n5p, n7)
+        record = st['qraw'] if isinstance(st.get('qraw'), dict) else {}
+        for k in ('q5', 'q7'):
+            if raw[k]:
+                record[k] = [raw[k][2], kv[k].split(',')[0].strip()]
+        st['qraw'] = record
+    except Exception:
+        return {k: list(v) for k, v in raw.items() if v}
+    finally:
+        os.close(lock_fd)
+    return out
+
+
 def day_bounds(now):
     """→ (本地今天零点, 本地明天零点)。夏令时切换那天不是 86400 秒，明天零点要单独算
     （mktime 会把 tm_mday + 1 的溢出规整到下个月）。"""
@@ -1813,13 +2018,11 @@ def main():
             sp = None
     if sp and SP_WINDOW[sp[2]][2]:
         track(st, 'sp', sp[0], now, epoch=sp[1])
-    quota = {}
-    for k in ('q5', 'q7'):
-        v = nums(k)
-        if v and len(v) == 2:
-            if WINDOW[k][2]:
-                track(st, k, v[0], now, epoch=v[1])      # resets_at 变了 = 新窗口
-            quota[k] = v
+    # 额度先与别的会话合并（账号级共享，见 quota_effective），追踪器与预测都用有效值与有效重置时刻
+    quota = quota_effective(st, kv, now)
+    for k, (used, resets, _) in quota.items():
+        if WINDOW[k][2]:
+            track(st, k, used, now, epoch=resets)        # resets_at 变了 = 新窗口
     save(state_path, st)
 
     if not caught_up:
@@ -1835,9 +2038,11 @@ def main():
         if k not in quota or quota[k][1] <= now:
             d[k + 'lv'] = d[k + 'out'] = d[k + 'reset'] = '-'
             continue
-        used, resets = quota[k]
-        d[k + 'reset'] = kv[k].split(',')[1].strip()  # 保留渲染器传来的窗口标识
+        used, resets, d[k + 'reset'] = quota[k]       # 窗口标识：沿用渲染器传来的原文（用共享窗口时是共享的）
         d[k + 'lv'], d[k + 'out'] = forecast(st, k, used, resets, now, th, d)
+    for k in ('q5', 'q7'):                       # 本会话本轮见到的 raw：渲染侧据此判断 stdin 是否比缓存新
+        if quota_pair(kv.get(k)) and QUOTA_RAW.fullmatch(kv[k].strip()):
+            d[k + 'raw'] = kv[k].strip()
     if relay and relay['limit'] is not None and relay['today_cur'] is not None:
         used, cap = relay['today_cur'], relay['limit']
         # 窗口均速 = 供应商今日已用 ÷ 自零点以来时长（文档 5）。近期速率用 day 追踪器，不并本会话

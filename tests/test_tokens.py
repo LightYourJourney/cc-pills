@@ -2,6 +2,7 @@
 from collections import OrderedDict
 import contextlib
 from decimal import Decimal
+import fcntl
 import importlib.util
 import io
 import json
@@ -13,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -2152,6 +2154,238 @@ class OutputEncoding(Base):
         self.assertEqual(lines[1], b'sid=' + 'é'.encode('utf-8') * 50)
         self.assertEqual(lines[-2], b'tp=' + tp.encode('latin-1'))
         self.assertEqual(self.state(self.t.session_key('é' * 50))['sid'], 'é' * 50)
+
+
+class QuotaShare(Base):
+    """账号级额度共享（12-16）：5h / 7d 额度是账号级的，但每个会话只在自己收到 API 响应时才拿到新读数。
+    共享文件 claude-sl-quota-<7d 重置时刻>.cache 一行 tab 分隔：5h 重置 / 5h 百分比 / 7d 百分比（没有 5h 时两项写 -）。"""
+
+    def setUp(self):
+        super().setUp()
+        now = int(time.time())
+        self.r5, self.r7 = now + 2 * 3600 + 600, now + 3 * 86400 + 600
+        self.tp = self.write('q.jsonl', [line('a', 1, 1, 'end_turn')])
+
+    def go(self, sid, q5=None, q7=None, r5=None, r7=None, expired5=False):
+        args = []
+        if q5 is not None:
+            args.append(f'q5={q5},{r5 or self.r5}')
+        elif expired5:
+            args.append('q5=expired')
+        if q7 is not None:
+            args.append(f'q7={q7},{r7 or self.r7}')
+        r = self.run_tok(self.tp, sid, *args)
+        self.assertEqual(r.stderr, '')
+        return dict(zip(FIELDS, self.fields(r.stdout)))
+
+    def state(self, sid):
+        return super().state(self.t.session_key(sid))
+
+    def path(self, r7=None):
+        return os.path.join(self.d, f'claude-sl-quota-{r7 or self.r7}.cache')
+
+    def shared(self, r7=None):
+        try:
+            with open(self.path(r7)) as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def put_shared(self, text, r7=None):
+        with open(self.path(r7), 'w') as f:
+            f.write(text)
+
+    def test_idle_session_follows_the_shared_value_without_a_big_jump(self):
+        """问题证据：同窗口各会话显示 24 / 25 / 29 / 30%，空闲会话一醒来跳 17–22 个点进了自己的追踪器。
+        A 空闲（raw 一直是 24），B 一路涨到 30：A 的有效值跟着共享值走，追踪器里没有大跳。"""
+        self.go('A', q5=24, q7=40)
+        self.assertEqual(self.shared(), f'{self.r5}\t24\t40\n')
+        for v in (26, 28, 30):
+            time.sleep(0.05)
+            self.go('B', q5=v, q7=v + 16)
+            time.sleep(0.05)
+            out = self.go('A', q5=24, q7=40)                      # A 的 stdin 没变
+            self.assertEqual(out['q5raw'], f'24,{self.r5}')
+        self.assertEqual(self.shared(), f'{self.r5}\t30\t46\n')
+        time.sleep(0.05)
+        self.go('A', q5=31, q7=47)                                 # A 醒来拿到自己的新读数
+        changes = [c[1] for c in self.state('A')['trk']['q5']['changes']]
+        self.assertEqual(self.state('A')['trk']['q5']['lv'], 31)
+        self.assertTrue(changes and max(changes) <= 3, f'空闲会话的追踪器出现了大跳：{changes}')
+
+    def test_idle_sessions_agree_on_the_seven_day_forecast(self):
+        """7d 的预测只看窗口均速：各会话的有效值一致，out 就一致（此前一个 2d10h、一个 3d3h）。"""
+        r7 = int(time.time()) + 3 * 86400 + 6 * 3600          # 窗口已过 ~3.75 天
+        a = self.go('A', q5=24, q7=60, r7=r7)
+        b = self.go('B', q5=30, q7=66, r7=r7)
+        self.assertNotEqual(a['q7eta'], b['q7eta'], '前提：不共享时两个会话的 eta 不同')
+        self.assertLess(abs(int(a['q7eta']) - int(b['q7eta'])), 3600 * 20, '前提：差距要够大')
+        a2 = self.go('A', q5=24, q7=60, r7=r7)
+        self.assertLess(abs(int(a2['q7eta']) - int(b['q7eta'])), 60, '空闲会话没有跟上共享的 7d 读数')
+
+    def test_stdin_raw_is_published_for_the_renderer(self):
+        out = self.go('A', q5=24.5, q7=40)
+        self.assertEqual((out['q5raw'], out['q7raw']), (f'24.5,{self.r5}', f'40,{self.r7}'))
+        self.assertEqual(self.shared(), f'{self.r5}\t24.5\t40\n')
+
+    def test_changed_raw_above_shared_wins(self):
+        self.go('A', q5=24, q7=40)
+        self.go('B', q5=30, q7=46)
+        self.go('A', q5=35, q7=50)
+        self.assertEqual(self.shared(), f'{self.r5}\t35\t50\n')
+
+    def test_lower_reading_propagates_within_a_window(self):
+        """中途升级套餐：本会话的读数比自己上次见到的小，照样胜出，别的会话跟着降。"""
+        self.go('A', q5=80, q7=70)
+        self.go('B', q5=80, q7=70)
+        self.go('A', q5=40, q7=35)
+        self.assertEqual(self.shared(), f'{self.r5}\t40\t35\n')
+        out = self.go('B', q5=80, q7=70)                        # B 的 stdin 没变：跟着共享值
+        self.assertEqual(self.shared(), f'{self.r5}\t40\t35\n')
+        self.assertEqual(self.state('B')['trk']['q5']['lv'], 40)
+        self.assertEqual(out['q5raw'], f'80,{self.r5}')
+
+    def test_first_sight_of_a_lower_stale_value_does_not_overwrite(self):
+        self.go('A', q5=30, q7=46)
+        self.go('C', q5=24, q7=40)                              # 刚启动的会话，读数是旧的
+        self.assertEqual(self.shared(), f'{self.r5}\t30\t46\n')
+
+    def test_slightly_higher_reading_below_the_shared_one_does_not_regress_it(self):
+        """A 的响应早于 B 的，但 A 的后台发布晚于 B：A 的读数相对自己上次是涨的、却低于共享值，
+        说明共享值更新，不能把 B 刚发布的 33 退回 31。（读数比自己上次还小才是真降级。）"""
+        self.go('A', q5=24, q7=40)
+        self.go('B', q5=33, q7=49)
+        self.go('A', q5=31, q7=47)
+        self.assertEqual(self.shared(), f'{self.r5}\t33\t49\n')
+
+    def test_later_five_hour_window_wins_and_old_window_sessions_follow(self):
+        new5 = self.r5 + 5 * 3600
+        self.go('A', q5=90, q7=60)
+        self.go('B', q5=3, q7=61, r5=new5)
+        self.assertEqual(self.shared(), f'{new5}\t3\t61\n')
+        out = self.go('A', q5=90, q7=60)                        # A 还拿着旧窗口的读数
+        self.assertEqual(self.shared(), f'{new5}\t3\t61\n', '旧窗口会话把新窗口覆盖了')
+        self.assertEqual(out['q5reset'], str(new5), '旧窗口会话的预测还按旧窗口算')
+        self.assertEqual(out['q5raw'], f'90,{self.r5}')
+
+    def test_session_with_expired_five_hour_window_adopts_the_new_one(self):
+        new5 = self.r5 + 5 * 3600
+        self.go('B', q5=3, q7=61, r5=new5)
+        out = self.go('A', q7=61, expired5=True)
+        self.assertEqual(out['q5reset'], str(new5))
+        self.assertNotEqual(out['q5lv'], '-')
+        out = self.go('Z', q7=61)                                # 本会话没有 5h 读数（也没有过期标记）
+        self.assertEqual((out['q5reset'], out['q5lv']), ('-', '-'))
+
+    def test_older_five_hour_window_does_not_replace_the_shared_one(self):
+        self.go('B', q5=3, q7=61, r5=self.r5 + 5 * 3600)
+        self.go('A', q5=90, q7=60)                              # 第一次见到，但窗口更早
+        self.assertTrue(self.shared().startswith(f'{self.r5 + 5 * 3600}\t3\t'))
+
+    def test_expired_shared_five_hour_window_is_replaced_by_a_live_one(self):
+        self.put_shared(f'{int(time.time()) - 100}\t99\t40\n')
+        self.go('A', q5=2, q7=41)
+        self.assertEqual(self.shared(), f'{self.r5}\t2\t41\n')
+
+    def test_different_seven_day_resets_do_not_interact(self):
+        other = self.r7 + 7 * 86400
+        self.go('A', q5=30, q7=46)
+        self.go('B', q5=10, q7=20, r7=other)
+        self.assertEqual(self.shared(), f'{self.r5}\t30\t46\n')
+        self.assertEqual(self.shared(other), f'{self.r5}\t10\t20\n')
+
+    def test_no_valid_seven_day_reset_means_no_sharing(self):
+        """没有 7d、或 7d 重置时刻不合法：不建文件、有效值就是 raw（行为同改动之前）。"""
+        out = self.go('A', q5=24)
+        self.assertEqual(out['q5reset'], str(self.r5))
+        self.assertNotEqual(out['q5lv'], '-')
+        for bad in ('1.5e9', '0', '-5', '12345678901234'):
+            self.run_tok(self.tp, 'A', f'q5=24,{self.r5}', f'q7=40,{bad}')
+        self.assertEqual([f for f in os.listdir(self.d) if 'quota' in f], [])
+
+    def test_unreadable_shared_file_falls_back_to_raw_silently(self):
+        for name, body in (('corrupt', 'garbage\n'), ('range', f'{self.r5}\t101\t40\n'),
+                           ('fields', f'{self.r5}\t30\n'), ('long', '9' * 100000), ('empty', '')):
+            with self.subTest(name):
+                self.put_shared(body)
+                out = self.go('A', q5=24, q7=40)
+                self.assertEqual(out['q5raw'], f'24,{self.r5}')
+                self.assertEqual(out['q5reset'], str(self.r5))
+                self.assertEqual(self.shared(), f'{self.r5}\t24\t40\n', '坏文件应当被好内容替换')
+
+    def test_symlink_and_directory_placeholders_are_left_alone(self):
+        victim = os.path.join(self.d, 'victim')
+        with open(victim, 'w') as f:
+            f.write('keep\n')
+        os.symlink(victim, self.path())
+        out = self.go('A', q5=24, q7=40)
+        self.assertEqual(out['q5raw'], f'24,{self.r5}')
+        self.assertTrue(os.path.islink(self.path()))
+        with open(victim) as f:
+            self.assertEqual(f.read(), 'keep\n', '写穿了符号链接')
+        os.unlink(self.path())
+        os.mkdir(self.path())
+        out = self.go('A', q5=25, q7=41)
+        self.assertEqual(out['q5raw'], f'25,{self.r5}')
+        self.assertTrue(os.path.isdir(self.path()))
+
+    def test_unchanged_value_does_not_rewrite_the_file(self):
+        self.go('A', q5=24, q7=40)
+        os.utime(self.path(), (1, 1))
+        self.go('A', q5=24, q7=40)
+        self.go('B', q5=20, q7=30)                              # 第一次见到较小：共享值不变
+        self.assertEqual(os.stat(self.path()).st_mtime, 1, '值没变也重写了文件')
+
+    def test_concurrent_helpers_do_not_lose_the_newer_value(self):
+        """读-改-写必须在锁里：A 读完共享值后慢了一拍，B 在这段时间里不能插进来写。"""
+        t = self.t
+        real = t.read_quota_file
+
+        def slow(path):
+            r = real(path)
+            if threading.current_thread().name == 'A':
+                time.sleep(0.4)
+            return r
+        errors = []
+
+        def work(name, v):
+            try:
+                if name == 'B':
+                    time.sleep(0.1)
+                kv = {'q5': f'{v},{self.r5}', 'q7': f'{v + 16},{self.r7}'}
+                t.quota_effective({}, kv, time.time())
+            except Exception as e:  # pragma: no cover
+                errors.append(e)
+        with mock.patch.object(t, 'read_quota_file', slow):
+            ths = [threading.Thread(target=work, args=(n, v), name=n) for n, v in (('A', 40), ('B', 50))]
+            for th in ths:
+                th.start()
+            for th in ths:
+                th.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(self.shared(), f'{self.r5}\t50\t66\n', '并发写丢了较新的值')
+
+    def test_lock_unavailable_falls_back_to_raw_quickly(self):
+        """拿不到锁不能卡住、也不能没有输出：静默用 raw。"""
+        lock = os.path.join(self.d, f'claude-sl-quota-{self.r7}.lock')
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            start = time.time()
+            out = self.go('A', q5=24, q7=40)
+            self.assertLess(time.time() - start, 20)
+            self.assertEqual(out['q5raw'], f'24,{self.r5}')
+            self.assertNotEqual(out['q5lv'], '-')
+            self.assertIsNone(self.shared())
+        finally:
+            os.close(fd)
+
+    def test_precision_keeps_the_display_rounding(self):
+        """共享值按三位小数截断存：四舍五入到整数与 raw 一致（29.4999 不能变成 29.5）。"""
+        self.go('A', q5=29.4999, q7=99.9996)
+        self.assertEqual(self.shared(), f'{self.r5}\t29.499\t99.999\n')
+        self.go('A', q5=29.5, q7=0.00001)
+        self.assertEqual(self.shared().split('\t')[1], '29.5')
 
 
 class TokenProtocol(unittest.TestCase):

@@ -35,6 +35,7 @@ highlight when a threshold is crossed; critical, with the predicted time left. T
 - **Quota pacing, not just percentages.** Projects "will run out in…" from the window average
   and, for the 5h window and daily gateway limit, a recent-rate EWMA; 7d and weekly/monthly
   gateway limits use the window average only. Colours the current state, only warns about the forecast.
+  Sessions of one account share their 5h / 7d readings, so an idle session no longer shows a stale percentage.
 - **Local relay estimates.** The default uses transcripts to calculate session and daily costs.
   Built-in Claude and DeepSeek (peak and standard) rates; override model prices or set a daily budget. Today's total counts only the session's own model category (Claude or third-party). Only `cost_source = ccswitch` enables the optional ledger.
 - **Never invents numbers.** A missing field hides its item. `warm=false` alone is not "cold".
