@@ -9,13 +9,10 @@ responsive, cached, and honest about what it cannot know.
 
 > Not affiliated with Anthropic. "Claude" is a trademark of Anthropic, PBC.
 
-```
- ccchat  main [+?]  Opus 5.5 high  ctx 42% 419k ↻1  5h 60% ↺2h26m out 1h42m
- 7d 82% ↺2d3h out 1d1h  $17.54 $4.9/h  cache 20m hit 97.4% ↑30.1M ↓290k api 52m
-```
+![Four states of the status line: normal use, quota past half, the highlight when a threshold is crossed, and critical](docs/images/pills.png)
 
-(rendered as rounded pills with per-group tints; the plain text above is what the widths are
-measured against)
+From top to bottom: normal use; past half of the quota, with reset times and the 7-day limit shown; the six-second
+highlight when a threshold is crossed; critical, with the predicted time left. The numbers are sample data.
 
 - **One line, degrades by priority.** The default sequence keeps ten items visible.
   When a shorter form frees up space, the renderer restores items that fit.
@@ -26,6 +23,9 @@ measured against)
 - **Seven pill styles, contrast-validated.** `tint` (default), `cool`, `jewel`, `glass`,
   `mono`, `pastel`, `tokyo-glass`. Palettes are generated from your terminal's iTerm profile
   and checked against WCAG contrast on every text/pill pair.
+
+  ![The same line in all seven pill styles](docs/images/styles.png)
+
 - **Level gauge and a little motion.** The `ctx`, `5h`, `7d` and daily budget / gateway limit pills fill
   from the left up to the percentage used, at the same width (`gauge = off` to turn off). In `5h` and `7d`
   one underlined character marks how much of the window has passed: fill beyond it means you are
