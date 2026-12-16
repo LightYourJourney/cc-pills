@@ -3,9 +3,9 @@
 // 一行 = 描述 + 模型 / effort / tok（与实测增速）/ ctx 剩余 / 时长 + 非运行态的状态标签。
 // 数据全部来自引擎的 AgentInfo，不再解析 transcript、不再有共享状态与锁。
 //
-// 分层上色（12-16 用户裁定，并排多行时先看描述和异常）：描述不加色最醒目；模型 / effort / 数值次一级（dim）；
-// 标签、时长、分隔符弱化（亮黑）；增速青、ctx 标签绿、剩余 <30% 黄、<10% 红加粗；状态标签 failed / error 红，
-// waiting / pending 黄，其余弱化。mod 拿不到主栏色板，用户终端深浅都有，所以只用终端自己的 16 色与属性。
+// 分层上色（12-16 用户裁定，并排多行时先看描述和异常）：描述不加色最醒目；模型 / effort / tok / 时长次一级（dim）；
+// 只有分隔符用亮黑——它在 Catppuccin 等主题上对比度只有约 2.5，不能拿来写信息；增速青、ctx 标签绿、剩余 <30% 黄、<10% 红加粗；状态标签 failed / error 红，
+// waiting / pending 黄，其余次一级。mod 拿不到主栏色板，用户终端深浅都有，所以只用终端自己的 16 色与属性。
 // 颜色只来自下面的常量；外部文本里的 ESC 在 oneLine 已剔除。宽度、截断与逐级降级一律按去色文本算：
 // 先把各段（文字, 样式）算好，最后才 paint 成转义序列，dw / cut 从不看到转义。
 //
@@ -163,7 +163,7 @@ export const register: Register = on => {
     const shortModel = model.replace(/^claude-/, '').replace(/\[1m\]$/, '')
     // token 为 0 = 还没读到第一次用量，不显示「tok 0」或「ctx 剩100%」
     const tokCount = tokens !== null && tokens > 0 ? kfmt(tokens) : ''
-    const tok: Span[] = tokCount ? [['tok ', 'weak'], [tokCount, 'sub']] : []
+    const tok: Span[] = tokCount ? [[`tok ${tokCount}`, 'sub']] : []
     let rateText = ''
     if (tokCount && rate !== null && rate >= 1) {
       // 999.5 起就走 k 格式（四舍五入到 0.1k）：否则 999.7 会被 round 成四位的 ↑1000/s
@@ -177,7 +177,7 @@ export const register: Register = on => {
       // 不只靠颜色传达：< 20% 仍带 ⚠
       ctx = [['ctx ', 'green'], [`剩${left}%${left < 20 ? '⚠' : ''}`, left < 10 ? 'redBold' : left < 30 ? 'yellow' : 'sub']]
     }
-    const duration: Span[] = live && started !== null && started > 1e12 ? [[dfmt((now - started) / 1000), 'weak']] : []
+    const duration: Span[] = live && started !== null && started > 1e12 ? [[dfmt((now - started) / 1000), 'sub']] : []
 
     // 只有 running / 空状态不加标签，pending / waiting 仍为活跃态但带状态。
     let tagText = st !== '' && st !== 'running' ? `[${st}]` : ''
@@ -185,8 +185,8 @@ export const register: Register = on => {
       // 上游可能增加任意长度的状态名。先尽可能保留括号，不让仅有状态的行超宽。
       tagText = cols >= 4 ? `[${cut(st, cols - 2) || '…'}]` : cut(st, cols) || (cols >= 1 ? '…' : '')
     }
-    // 颜色按原状态名定（截断只改显示）；未知状态名弱化
-    const tag: Span[] = tagText ? [[tagText, FAILED.has(st) ? 'red' : WAITING.has(st) ? 'yellow' : 'weak']] : []
+    // 颜色按原状态名定（截断只改显示）；未知状态名次一级
+    const tag: Span[] = tagText ? [[tagText, FAILED.has(st) ? 'red' : WAITING.has(st) ? 'yellow' : 'sub']] : []
     const tagSpace = tagText ? dw(tagText) + 1 : 0
     const withRate: Span[] = rateText ? [...tok, [' ', 'sub'], [rateText, 'cyan']] : tok
     // 模型与 effort 是同一件事，之间用空格；其余段之间用「 · 」

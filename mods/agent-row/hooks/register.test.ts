@@ -740,8 +740,8 @@ test('a running row is coloured in layers and its plain text is unchanged', asyn
   tick(2000)
   const over = { ...base, startTime: start + 2000 - 125_000, tokenCount: 104_000 }
   expect(await raw(over)).toBe(
-    'work' + SEP + DIM('opus-5-5 high') + GREY(' · tok ') + DIM('104k ') + CYAN('↑2.0k/s') + DOT
-    + GREEN('ctx ') + DIM('剩89%') + GREY(' · 2m05s'))
+    'work' + SEP + DIM('opus-5-5 high') + DOT + DIM('tok 104k ') + CYAN('↑2.0k/s') + DOT
+    + GREEN('ctx ') + DIM('剩89%') + DOT + DIM('2m05s'))
   expect(await render(over)).toBe('work  — opus-5-5 high · tok 104k ↑2.0k/s · ctx 剩89% · 2m05s')
 })
 
@@ -750,7 +750,7 @@ test('context left turns yellow below 30 percent and red bold below 10, the warn
   const bare = { description: 'w', model: 'm', effort: undefined, startTime: undefined, contextWindowSize: 1_000_000 }
   const left = (n: number) => raw({ ...bare, tokenCount: (100 - n) * 10_000 })
   const tail = (n: number, pct: string) =>
-    'w' + SEP + DIM('m') + GREY(' · tok ') + DIM(kfmt((100 - n) * 10_000)) + DOT + GREEN('ctx ') + pct
+    'w' + SEP + DIM('m') + DOT + DIM(`tok ${kfmt((100 - n) * 10_000)}`) + DOT + GREEN('ctx ') + pct
   expect(await left(31)).toBe(tail(31, DIM('剩31%')))
   expect(await left(30)).toBe(tail(30, DIM('剩30%')))
   expect(await left(29)).toBe(tail(29, YELLOW('剩29%')))
@@ -762,7 +762,7 @@ test('context left turns yellow below 30 percent and red bold below 10, the warn
   expect(await render({ ...bare, tokenCount: 1_250_000 })).toContain('ctx 剩0%⚠')
 })
 
-test('the status tag is red for failures, yellow for waiting states, grey for the rest', async () => {
+test('the status tag is red for failures, yellow for waiting states, dim for the rest', async () => {
   const [, , raw] = direct(1_700_002_300_000)
   const bare = { description: 'w', model: 'm', effort: undefined, tokenCount: 0, startTime: undefined }
   const tagOf = async (status: string) => (await raw({ ...bare, status }))!.slice(('w' + SEP + DIM('m')).length + 1)
@@ -770,16 +770,16 @@ test('the status tag is red for failures, yellow for waiting states, grey for th
   expect(await tagOf('error')).toBe(RED('[error]'))
   expect(await tagOf('waiting')).toBe(YELLOW('[waiting]'))
   expect(await tagOf('pending')).toBe(YELLOW('[pending]'))
-  expect(await tagOf('completed')).toBe(GREY('[completed]'))
-  expect(await tagOf('killed')).toBe(GREY('[killed]'))
-  expect(await tagOf('something-new')).toBe(GREY('[something-new]'))   // 未知状态名：弱化，不猜颜色
+  expect(await tagOf('completed')).toBe(DIM('[completed]'))
+  expect(await tagOf('killed')).toBe(DIM('[killed]'))
+  expect(await tagOf('something-new')).toBe(DIM('[something-new]'))   // 未知状态名：次一级，不猜颜色
   // running 与空状态不加标签
   expect(await raw({ ...bare, status: 'running' })).toBe('w' + SEP + DIM('m'))
   // 仅有状态的行：没有前导空格；超长状态名截断后仍按原状态着色
   expect(await raw({ description: '', model: '', effort: undefined, tokenCount: 0, startTime: undefined,
     status: 'failed' })).toBe(RED('[failed]'))
   expect(await raw({ description: '', model: '', effort: undefined, tokenCount: 0, startTime: undefined,
-    status: '上游自定义状态'.repeat(3), columns: 8 })).toBe(GREY('[上游…]'))
+    status: '上游自定义状态'.repeat(3), columns: 8 })).toBe(DIM('[上游…]'))
 })
 
 test('colour never changes widths: the plain text fits every column count', async () => {
@@ -820,7 +820,7 @@ test('escapes from external text never reach the body, only our own sequences do
   expect(body).not.toContain('\x1b[35m')
   expect(body).not.toContain('\x1b[0m')
   expect(body).not.toContain('\x1b]')
-  expect(body.endsWith(GREY('[s[35mM[0m]8;;http://xL[2J31m]'))).toBe(true)
+  expect(body.endsWith(DIM('[s[35mM[0m]8;;http://xL[2J31m]'))).toBe(true)
 })
 
 test('every coloured row ends closed and a plain row carries no escape at all', async () => {
