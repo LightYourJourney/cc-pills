@@ -2467,21 +2467,35 @@ class TimeTick(unittest.TestCase):
     """时间刻度（12-16）：5h / 7d 胶囊里，窗口时间过了多少就给那一列的字符加下划线。"""
 
     @staticmethod
-    def ticks(out, word):
-        """含 word 的胶囊里带下划线的列（从左端帽算第 0 列，宽字符按起始列）与胶囊总宽。"""
+    def ticks_full(out, word):
+        """含 word 的胶囊里带下划线的列（从左端帽算第 0 列，宽字符按起始列）、胶囊总宽、按列排的字符
+        （宽字符的第二列为空串，两端帽为空串）。"""
         for m in re.finditer(CAP_L + '(.*?)' + CAP_R, out):
             if word not in strip(m.group(1)):
                 continue
-            col, under, res = 1, False, []
+            col, under, res, line = 1, False, [], ['']
             for sgr, ch in re.findall(r'\x1b\[([0-9;]*)m|([^\x1b])', m.group(1)):
                 if ch:
                     if under:
                         res.append(col)
-                    col += 2 if unicodedata.east_asian_width(ch) in 'WF' else 1
+                    wide = unicodedata.east_asian_width(ch) in 'WF'
+                    line += [ch, ''] if wide else [ch]
+                    col += 2 if wide else 1
                 elif sgr in ('4', '24', '0'):
                     under = sgr == '4'
-            return res, col + 1
+            return res, col + 1, line + ['']
         raise AssertionError(strip(out))
+
+    @classmethod
+    def ticks(cls, out, word):
+        """含 word 的胶囊里带下划线的列与胶囊总宽（见 ticks_full）。"""
+        return cls.ticks_full(out, word)[:2]
+
+    @staticmethod
+    def want_col(w, left, window, line):
+        """期望的刻度列：窗口已过占比 × 总宽向下取整、夹在两端帽之间；那一列是空格就顺延一列。"""
+        c = min(w - 2, max(1, w * (window - left) // window))
+        return c + 1 if line[c] == ' ' else c
 
     def frame(self, sb, t, left5=9000, left7=302400, env=None, tok=None, cols=220, **kw):
         d = sb.stdin('tk', **kw)
@@ -2496,19 +2510,18 @@ class TimeTick(unittest.TestCase):
         with Sandbox() as sb:
             for left in (18000, 17999, 13500, 9000, 4321, 60, 1):
                 for env in ({}, {'LC_ALL': 'C'}):
-                    got, w = self.ticks(self.frame(sb, sb.now, left5=left, q5=60, env=env), '5h')
-                    want = min(w - 2, max(1, w * (18000 - left) // 18000))
-                    self.assertEqual(got, [want], (left, w, env))
-            got, w = self.ticks(self.frame(sb, sb.now, left7=100000, q7=60), '7d')
-            self.assertEqual(got, [w * (604800 - 100000) // 604800])
+                    got, w, line = self.ticks_full(self.frame(sb, sb.now, left5=left, q5=60, env=env), '5h')
+                    self.assertEqual(got, [self.want_col(w, left, 18000, line)], (left, w, env))
+            got, w, line = self.ticks_full(self.frame(sb, sb.now, left7=100000, q7=60), '7d')
+            self.assertEqual(got, [self.want_col(w, 100000, 604800, line)])
 
     def test_shared_window_moves_the_tick_too(self):
         """本会话的 5h 窗口已过、显示的是别的会话共享的新窗口时，刻度也按新窗口算。"""
         with Sandbox() as sb:
             with open(os.path.join(sb.tmp, f'claude-sl-quota-{sb.now + 302400}.cache'), 'w') as f:
                 f.write(f'{sb.now + 9000}\t60\t50\n')
-            got, w = self.ticks(self.frame(sb, sb.now, left5=-10, q5=90, q7=50), '5h')
-            self.assertEqual(got, [w * 9000 // 18000])
+            got, w, line = self.ticks_full(self.frame(sb, sb.now, left5=-10, q5=90, q7=50), '5h')
+            self.assertEqual(got, [self.want_col(w, 9000, 18000, line)])
 
     def test_text_and_fill_are_unchanged(self):
         with Sandbox() as on, Sandbox(conf_extra='gauge = off') as off:
@@ -2532,17 +2545,63 @@ class TimeTick(unittest.TestCase):
             self.frame(sb, sb.now, q5=60)
             for left, shown in ((12000, False), (6000, True)):         # 落在反显的数字上时让位，别处照画
                 out = self.frame(sb, sb.now + 2, left5=left, q5=82)
-                got, w = self.ticks(out, '5h')
-                self.assertEqual(got, [w * (18000 - left) // 18000] if shown else [])
+                got, w, line = self.ticks_full(out, '5h')
+                self.assertEqual(got, [self.want_col(w, left, 18000, line)] if shown else [], (left, shown))
                 self.assertIn(f'48;2;{sb.theme()["T_BAD"]}m82%', out)
         with Sandbox() as sb:
             tok = dict(q5lv='bad', q5out='用尽')                       # 不拆宽字符
             for left in range(100, 18000, 900):
                 for env in ({}, {'LC_ALL': 'C'}):
                     out = self.frame(sb, sb.now, left5=left, q5=99, tok=tok, env=env)
-                    got, w = self.ticks(out, '5h')
+                    got, w, line = self.ticks_full(out, '5h')
                     self.assertEqual(len(got), 1, (left, env))
-                    self.assertIn(min(w - 2, max(1, w * (18000 - left) // 18000)) - got[0], (0, 1))
+                    self.assertIn(min(w - 2, max(1, w * (18000 - left) // 18000)) - got[0], (-1, 0, 1))   # 宽字符第二列归起始列；空格顺延 +1
+                    self.assertNotEqual(line[got[0]], ' ', (left, env, line))
+
+
+    # ── 不落在空格上（12-16）：那一列是空格就顺延到下一列，像 `7d 60%_out 2d3h` 里多出来的一条横线才不会出现 ──
+    def test_tick_never_underlines_a_space(self):
+        with Sandbox(conf_extra='motion = off') as sb:
+            tok = dict(q5lv='warn', q5out='1h42m', q7lv='high', q7out='1d1h')
+            sb.write_tok('tk', **tok)
+            seen, shifted, kinds = 0, 0, set()
+            for window, word, key in ((18000, '5h', 'left5'), (604800, '7d', 'left7')):
+                for left in range(60, window, window // 97):
+                    for env in ({}, {'LC_ALL': 'C'}):
+                        out = self.frame(sb, sb.now, **{key: left}, q5=60, q7=82, env=env)
+                        got, w, line = self.ticks_full(out, word)
+                        base = min(w - 2, max(1, w * (window - left) // window))
+                        self.assertEqual(len(got), 1, (word, left, env))
+                        self.assertNotEqual(line[got[0]], ' ', (word, left, env, line))
+                        self.assertEqual(got, [self.want_col(w, left, window, line)], (word, left, env))
+                        seen += 1
+                        if line[base] == ' ':
+                            shifted += 1
+                            self.assertEqual(got[0], base + 1)
+                            kinds.add('label' if line[base - 1] in 'hd' and base <= 4 else 'item')
+            self.assertGreater(seen, 300)
+            self.assertGreater(shifted, 10, '扫过的位置里应当有不少落在空格上，否则这条用例形同虚设')
+            self.assertEqual(kinds, {'label', 'item'}, '标签后的空格与各项之间的空格都要碰到')
+
+    def test_shift_keeps_wide_text_whole_and_stays_between_the_caps(self):
+        with Sandbox(conf_extra='motion = off') as sb:
+            tok = dict(q5lv='bad', q5out='用尽')
+            for left in range(60, 18000, 83):
+                for env in ({}, {'LC_ALL': 'C'}):
+                    out = self.frame(sb, sb.now, left5=left, q5=99, tok=tok, env=env)
+                    got, w, line = self.ticks_full(out, '5h')
+                    out.encode('utf-8')                                  # 输出仍是合法 UTF-8
+                    self.assertEqual(len(got), 1, (left, env))
+                    self.assertTrue(1 <= got[0] <= w - 2, (left, env, got, w))
+                    self.assertNotIn(line[got[0]], (' ', ''), (left, env, line))   # 既不是空格，也不是宽字符的后半列
+
+    def test_text_and_fill_unchanged_by_the_shift(self):
+        with Sandbox() as on, Sandbox(conf_extra='gauge = off') as off:
+            for left in (14000, 9000, 5555, 1200):
+                a, b = (self.frame(sb, on.now, left5=left, q5=60, q7=82) for sb in (on, off))
+                self.assertEqual(strip(a), strip(b), left)
+                pill = pill_with(a, '5h')
+                self.assertEqual(fill_count(pill, on.theme()['F_Q5']), expected_fill(len(pill), 60), left)
 
 
 class RelayGauge(unittest.TestCase):
