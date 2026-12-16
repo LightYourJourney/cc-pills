@@ -1497,6 +1497,7 @@ TURN_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
 TURN_AMOUNT = re.compile(r'-?[0-9]{1,13}(\.[0-9]{1,40})?')
 TURN_MAX = Decimal(10) ** 12                 # 金额上界：超过的不是可信的美元数
 TURN_Q = Decimal('0.000000000001')           # 断点里的金额保留 12 位小数
+TURN_LAG = 5                                 # 日志行从生成到能读到的最长延迟（秒），见 turn_since
 TURN_KEYS = {'id', 'base', 'last', 't', 'ep', 'last_up', 'last_un', 'base_up', 'base_un'}
 
 
@@ -1520,9 +1521,10 @@ def valid_turn(r):
 
 
 def turn_since(st, default=None):
-    """上次采样时刻（整数秒；本轮新增的账本变动只看它之后的）；没有可用记录返回 default。"""
+    """本次采样区间的起点（整数秒）= 上次采样时刻再往前 TURN_LAG 秒；没有可用记录返回 default。
+    日志行的时间戳早于它落盘的时刻：正好夹在上次读日志与上次采样之间的响应，不留余量会被当成历史补记、漏出本轮。"""
     r = st.get('turn')
-    return int(r['t']) if valid_turn(r) else default
+    return max(0, int(r['t']) - TURN_LAG) if valid_turn(r) else default
 
 
 def turn_update(st, pid, cur, epoch, now, fresh=None, unpriced=0, uncertain=0):

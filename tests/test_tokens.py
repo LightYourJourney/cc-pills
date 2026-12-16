@@ -941,7 +941,7 @@ class TurnSpend(Base):
         self.assertIsNone(self.t.turn_since(st))
         self.assertEqual(self.t.turn_since(st, 5), 5)
         self.u(st, None, 1, now=1234.9)
-        self.assertEqual(self.t.turn_since(st), 1234)
+        self.assertEqual(self.t.turn_since(st), 1234 - self.t.TURN_LAG)
 
     # ── 端到端：助手的命令行 ────────────────────────────────────────────────
 

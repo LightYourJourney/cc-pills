@@ -981,6 +981,12 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(self.local('pid=b')['turn'], '8.0000')
         self.assertEqual(self.local('pid=c')['turn'], '0.0000')
 
+    def test_a_line_written_just_after_the_last_read_still_counts(self):
+        """日志行的时间戳早于落盘：响应夹在上次读日志与上次采样之间时，下一轮要算进本轮，不能当成历史补记。"""
+        self.local('pid=a')
+        self.append_row('m2', stamp=int(time.time()) - 2)              # 时间戳早于上次采样，上次却没读到
+        self.assertEqual(self.local('pid=b')['turn'], '4.0000')
+
     def append_row(self, mid, unstamped=False, **kw):
         """追加一条「刚刚」的消息：时间戳取当前时刻（self.now 是 setUp 的时刻，跨秒后会落在上次采样之前，
         被当成补记而不是本轮的新花费）；unstamped = 时间戳写成 unknown（不确定的消息）。"""
