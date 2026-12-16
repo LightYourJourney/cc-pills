@@ -68,9 +68,10 @@ def render_all():
     out = {}
     for st in STYLES:
         with Sandbox(style=st, conf_extra='motion = off') as sb:     # 动效随时间变（呼吸）、跨档提示靠状态文件：金样要确定
+            frozen = frozen_now(sb)           # 时间也钉死：cache 液位的列数按剩余秒数取整，跨秒会在进位边界上抖（12-16）
             for name, d, env in each_scenario(sb):
                 for c in WIDTHS:
-                    out[f'{st}|{name}|{c}'] = sb.render(d, c, env=env)
+                    out[f'{st}|{name}|{c}'] = sb.render(d, c, env=dict(env, BASH_ENV=frozen))
     return out
 
 
@@ -467,7 +468,7 @@ class Robustness(unittest.TestCase):
         with Sandbox() as sb:
             tc = next(os.path.join(sb.tmp, f) for f in os.listdir(sb.tmp) if f.startswith('claude-sl-theme-'))
             with open(tc, 'w') as f:
-                f.write('THEME=dracula/12/tint/on/v7\nP_NEU=08;09;10\nP_CTX=40;40;40;40\nT_NEU=250;250;250\nT_DIM=;\n')
+                f.write('THEME=dracula/12/tint/on/v8\nP_NEU=08;09;10\nP_CTX=40;40;40;40\nT_NEU=250;250;250\nT_DIM=;\n')
             # 四段色值必须被拒收：只剩三段才能进 $((10#…))，否则两种色深都报算术错误
             for ct in ('truecolor', ''):
                 r = sb.render(sb.stdin(), cols='080', env={'COLORTERM': ct}, raw=True)
@@ -2365,11 +2366,11 @@ class Gauge(unittest.TestCase):
             self.assertGreater(inside, 5, '没有一次分界落在非空白字符之间')
 
     def test_other_pills_unchanged(self):
-        """只有 ctx / 5h / 7d 三组画液位：其余胶囊每一列都是同一个底色。"""
+        """只有 ctx / 5h / 7d 与黄色 cache（CacheGauge 另测）画液位：其余胶囊每一列都是同一个底色。"""
         with Sandbox(conf_extra='motion = off') as sb:
             for pill in pills_of(self.render(sb, ctx=42, q5=60, q7=82, cache=300)):
                 word = ''.join(c for c, _ in pill)
-                if not any(w in word for w in ('ctx', '5h', '7d')):
+                if not any(w in word for w in ('ctx', '5h', '7d', 'cache')):
                     self.assertEqual(len({c for _, c in pill}), 1, word)
 
     def test_text_identical_to_gauge_off(self):
@@ -2385,7 +2386,7 @@ class Gauge(unittest.TestCase):
         with Sandbox(conf_extra='gauge = off') as sb:
             th = sb.theme()
             self.assertFalse([k for k in th if k[:2] in ('F_', 'E_', 'B_')])
-            self.assertTrue(th['THEME'].endswith('/off/v7'), th['THEME'])
+            self.assertTrue(th['THEME'].endswith('/off/v8'), th['THEME'])
             pill = pill_with(self.render(sb, ctx=42), 'ctx')
             self.assertEqual(len({c for _, c in pill}), 1)
 
@@ -2608,6 +2609,135 @@ class RelayGauge(unittest.TestCase):
                 outs.append(sb.render(sb.stdin('rg'), 220, env=RELAY))
             self.assertEqual(strip(outs[0]), strip(outs[1]))
             self.assertEqual({bg for _, bg in pill_with(outs[0], '$4.20')}, {on.theme()['P_USD']})
+
+
+class CacheGauge(unittest.TestCase):
+    """cache 将过期的黄色胶囊的液位（12-16）：已填比例 = 剩余秒数 ÷ (TTL/6)，从左填起，往下退；
+    只用于黄色告警，cold（红）与 gauge = off 保持纯色；去掉 SGR 后的文字不变。"""
+
+    TTL = {'1h': 3600, '5m': 300}
+
+    def frame(self, sb, left, ttl='1h', env=None, sid='cg'):
+        """剩余 left 秒（≤ 0 即已过期）的一帧；时间钉在 sb.now，省得跨秒。"""
+        d = sb.stdin(sid)
+        d['prompt_cache'] = {'warm': True, 'caching_observed': True, 'ttl': ttl, 'expires_at': sb.now + left,
+                             'recache_tokens_if_cold': 326000}
+        return sb.render(d, 220, env=dict(frozen_at(sb, sb.now), **(env or {})))
+
+    def want(self, left, ttl):
+        """期望的填充百分比：剩余 ÷ (TTL/6) 向下取整，还有剩余时至少 1。"""
+        p = left * 600 // self.TTL[ttl]
+        return max(p, 1) if left > 0 else 0
+
+    def test_fill_follows_remaining_time_for_both_ttls(self):
+        with Sandbox(conf_extra='motion = off') as sb:
+            th = sb.theme()
+            for ttl, lefts in (('1h', (599, 540, 450, 300, 150, 60, 6, 1)), ('5m', (49, 40, 25, 10, 5, 1))):
+                fills, widths = [], []
+                for left in lefts:
+                    pill = pill_with(self.frame(sb, left, ttl), 'cache')
+                    f, e = fill_count(pill, th['F_NEU']), fill_count(pill, th['E_NEU'])
+                    self.assertEqual(f, expected_fill(len(pill), self.want(left, ttl)), (ttl, left, len(pill)))
+                    self.assertEqual(f + e, len(pill), f'{ttl} {left}s：有列既不是已填色也不是未填色')
+                    fills.append(f)
+                    widths.append(len(pill))
+                self.assertEqual(fills, sorted(fills, reverse=True), f'{ttl}：液面该一直往下退 {fills}')
+                self.assertEqual(fills[0], widths[0] - 1, f'{ttl}：刚出现时接近满（没满，右帽不填）')
+                self.assertEqual(fills[-1], 1, f'{ttl}：没到 0 时至少留一列')
+
+    def test_half_and_full_scale_columns(self):
+        """剩余恰为一半（TTL/12）时填一半；刚出现（TTL/6 − 1 秒）几乎满；剩余不足 1 秒（不到 0）时空。"""
+        with Sandbox(conf_extra='motion = off') as sb:
+            th = sb.theme()
+            for ttl, half, top in (('1h', 300, 599), ('5m', 25, 49)):
+                w = len(pill_with(self.frame(sb, half, ttl), 'cache'))
+                self.assertEqual(fill_count(pill_with(self.frame(sb, half, ttl), 'cache'), th['F_NEU']), (w + 1) // 2, ttl)
+                self.assertEqual(fill_count(pill_with(self.frame(sb, top, ttl), 'cache'), th['F_NEU']), w - 1, ttl)
+            d = sb.stdin('cg')                                   # 剩 0.5 秒：还没过期，已填为 0
+            d['prompt_cache'] = {'warm': True, 'caching_observed': True, 'ttl': '1h', 'expires_at': sb.now + 0.5,
+                                 'recache_tokens_if_cold': 1}
+            pill = pill_with(sb.render(d, 220, env=frozen_at(sb, sb.now)), 'cache 0s')
+            self.assertEqual((fill_count(pill, th['F_NEU']), fill_count(pill, th['E_NEU'])), (0, len(pill)))
+
+    def test_only_the_warning_state_draws_a_level(self):
+        with Sandbox(conf_extra='motion = off') as sb:
+            th = sb.theme()
+            pill = pill_with(self.frame(sb, -5), 'cache cold')              # cold：纯色 P_NEU
+            self.assertEqual({bg for _, bg in pill}, {th['P_NEU']})
+            for left in (600, 1200, 3000):                                   # 未到 TTL/6：不是黄色胶囊
+                out = self.frame(sb, left)
+                self.assertFalse({bg for _, bg in cells(out)} & {th['F_NEU'], th['E_NEU']}, left)
+            tail = pill_with(self.frame(sb, 1000), 'cache 16m')              # 尾段弱化显示：照旧
+            self.assertEqual({bg for _, bg in tail}, {th['P_TAIL']})
+
+    def test_text_is_unchanged_and_gauge_off_is_plain(self):
+        with Sandbox(conf_extra='motion = off') as on, Sandbox(conf_extra='gauge = off\nmotion = off') as off:
+            th = off.theme()
+            self.assertFalse([k for k in th if 'NEU' in k and k[:2] in ('F_', 'E_')])
+            for ttl, left in (('1h', 450), ('1h', 6), ('5m', 25)):
+                a, b = self.frame(on, left, ttl), self.frame(off, left, ttl)
+                self.assertEqual(strip(a), strip(b), (ttl, left))
+                self.assertIn('cache', strip(a))
+                self.assertEqual({bg for _, bg in pill_with(b, 'cache')}, {th['P_NEU']}, 'gauge = off 时仍是纯色')
+
+    def test_no_colour_ascii_and_256_colour(self):
+        with Sandbox(conf_extra='motion = off') as sb:
+            d = {'TERM': 'dumb', 'COLORTERM': ''}
+            o = self.frame(sb, 300, env=d)
+            self.assertNotIn('\x1b', o)
+            bare = lambda x: ' '.join(strip(x).replace('\ue0b6', '').replace('\ue0b4', '').split())   # 去掉端帽 / 多余空格
+            self.assertEqual(bare(o), bare(self.frame(sb, 300)))
+            th = sb.theme()
+            o = self.frame(sb, 300, env={'COLORTERM': ''})
+            self.assertNotRegex(o, r'\x1b\[[0-9;]*;m')
+            f = int(th.get('X_F_NEU') or x256(*map(int, th['F_NEU'].split(';'))))
+            e = int(th.get('X_E_NEU') or x256(*map(int, th['E_NEU'].split(';'))))
+            self.assertNotEqual(f, e)
+            nums = [int(n) for n in re.findall(r'48;5;(\d+)', o)]
+            self.assertIn(f, nums)
+            self.assertIn(e, nums)
+        with Sandbox(conf_extra='motion = off\nglyphs = ascii') as sb, Sandbox(conf_extra='motion = off') as nerd:
+            th = sb.theme()
+            cs = cells(self.frame(sb, 300))
+            text = ''.join(c for c, _ in cs)
+            i, j = text.index('cache 5m'), text.index('+326k') + len('+326k')
+            pill = cs[i - 1:j + 1]                                           # ascii 端帽是带底色的空格，也算一列
+            n = pill_with(self.frame(nerd, 300), 'cache')
+            self.assertEqual(len(pill), len(n))
+            self.assertEqual(fill_count(pill, th['F_NEU']), expected_fill(len(pill), 50))
+            self.assertEqual(fill_count(pill, th['F_NEU']) + fill_count(pill, th['E_NEU']), len(pill))
+
+    def test_separators_and_text_stay_on_the_level(self):
+        """胶囊内的分隔符、黄色文字都按列落在已填 / 未填色上（只有 F_NEU / E_NEU 两种底色，没有串到别的色）。"""
+        with Sandbox(conf_extra='motion = off') as sb:
+            th = sb.theme()
+            for left in (580, 320, 90):
+                pill = pill_with(self.frame(sb, left), 'cache')
+                f = fill_count(pill, th['F_NEU'])
+                self.assertEqual([bg for _, bg in pill], [th['F_NEU']] * f + [th['E_NEU']] * (len(pill) - f), left)
+
+    def test_old_palette_without_the_neutral_pair_falls_back_to_plain(self):
+        """升级前的色板（首行版本不符、没有 F_NEU / E_NEU）：先按胶囊底色显示，不闪无色；版本相符却缺键则整份不用。"""
+        with Sandbox(conf_extra='motion = off') as sb:
+            tc = next(os.path.join(sb.tmp, f) for f in os.listdir(sb.tmp)
+                      if f.startswith('claude-sl-theme-') and f.endswith('.cache'))
+            th = sb.theme()
+            with open(tc) as f:
+                first = f.readline().rstrip('\n')
+            self.assertTrue(first.endswith('/v8'), first)
+            body = ''.join(f'{k}={v}\n' for k, v in th.items() if k not in ('THEME', 'F_NEU', 'E_NEU'))
+            with open(tc, 'w') as f:
+                f.write(first[:-1] + '7\n' + body)                          # 旧版本：缺键回退成 P_NEU
+            o = self.frame(sb, 300)
+            self.assertIn('38;2;', o)
+            self.assertNotRegex(o, r'\x1b\[[0-9;]*;m')
+            self.assertEqual({bg for _, bg in pill_with(o, 'cache')}, {th['P_NEU']})
+            self.assertIn('cache 5m', strip(o))
+            with open(tc, 'w') as f:
+                f.write(first + '\n' + body)                                # 版本相符却缺键：整行无色
+            o = self.frame(sb, 300)
+            self.assertNotIn('\x1b', o)
+            self.assertIn('cache 5m', strip(o))
 
 
 class Motion(unittest.TestCase):
@@ -2841,7 +2971,7 @@ class Motion(unittest.TestCase):
             self.assertEqual((f['gauge'], f['motion'], f['conf_bad']), ('on', 'off', 'gauge motion'))
         # 没有配置文件时两者都默认开（RENDERER_FACTS 在不存在的配置目录下取自述）
         self.assertEqual((RENDERER_FACTS['gauge'], RENDERER_FACTS['motion']), ('on', 'on'))
-        self.assertTrue(RENDERER_FACTS['theme_want'].endswith('/on/v7'), RENDERER_FACTS['theme_want'])
+        self.assertTrue(RENDERER_FACTS['theme_want'].endswith('/on/v8'), RENDERER_FACTS['theme_want'])
 
 
 class QuotaShareRender(unittest.TestCase):

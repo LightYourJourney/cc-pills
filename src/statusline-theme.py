@@ -37,6 +37,12 @@
                    F 明度尽量与该组 P_ 相同、彩度更高（同明度 = 同相对亮度，文字色基本不必变）；
                    E 与终端背景 ΔE ≥ GAUGE_BG_DE，F 与 E 的 ΔE ≥ GAUGE_FE_DE；全部 T_ / L_ 对
                    P_ / F_ / E_ / B_ 都要达标（放法搜索与 256 色复核把它们一并算进去）
+  F_NEU / E_NEU    cache 将过期的黄色告警胶囊（P_NEU）的液位，往下退（已填 = 剩余 ÷ (TTL/6)）：只用中性灰的
+                   深浅（R = G = B，不加彩度——F_ 的「彩度 +8」不套用），F 的明度与 P_NEU 相同、E 往文字更好读的一侧
+                   再偏到 F 与 E 的 ΔE 追到 GAUGE_FE_AIM（退到 GAUGE_FE_DE 为止）；E 与终端背景 ΔE ≥ GAUGE_BG_DE。
+                   会画在上面的文字只有 T_WARN 与 T_DIM（分隔符），所以只对这两个键验收对比度，其余 T_ / L_ 不看它们；
+                   它永远不会强红，所以没有 B_NEU。256 色下 F 与 E 同号或文字不达标时同样给 X_F_NEU / X_E_NEU
+                   （在 T_ 的备用色号定完之后复核，不影响任何已有的键）
   W_ACC            会话费用的字重 SGR：1 加粗 / 22 常规（tokyo-glass 降为二级、不加粗）
 
   1. 终端识别（THEME=auto）：在 iTerm 里（TERM_PROGRAM=iTerm.app 或 LC_TERMINAL=iTerm2，
@@ -136,6 +142,11 @@ GAUGE_E_TINT = 40    # 未填里 P 自身色调的占比（%），其余取中�
 GAUGE_F_DC = 8       # 已填比 P 多出的彩度起点（L* 相同，逐步加到 40）
 GAUGE_F_BACKOFF = (0, 0.5, 1, 2)   # P 无余量时，已填往好读方向退的明度（L*）
 GAUGE_TG_UP = 3      # tokyo-glass：已填往远离背景方向多提的明度上限（L*）
+# cache 将过期的告警胶囊（P_NEU）也画液位，但只用中性灰的深浅：F_NEU 已填 / E_NEU 未填，不加彩度
+# （用户不喜欢发棕发黄的底色，F_ 的「彩度 +8」不套用）。它永远不会 CRIT，所以没有 B_NEU。
+# 会画在上面的文字只有 T_WARN 与 T_DIM（分隔符），所以只对这两个键验收对比度
+NEU_KEYS = ('F_NEU', 'E_NEU')
+NEU_TEXTS = (('T_WARN', MIN_CONTRAST), ('T_DIM', DIM_CONTRAST))
 
 # 各主题：标准背景、标准终端 ANSI 1–6（红绿黄蓝品青，用于识别），以及角色强调色
 THEMES = {
@@ -331,7 +342,8 @@ def x256_overrides(out):
             if x is not None:
                 gx[k + g.upper()] = x
     extra += [('X_' + k, v) for k, v in gx.items()]
-    pills = [xterm_rgb(gx.get(k, q256(c))) for k, c in out if k[:2] in ('P_', 'F_', 'E_', 'B_')]
+    pills = [xterm_rgb(gx.get(k, q256(c))) for k, c in out
+             if k[:2] in ('P_', 'F_', 'E_', 'B_') and k not in NEU_KEYS]
     pill_lums = [lum(p) for p in pills]
     for k, c in out:
         if k[:2] not in ('T_', 'L_') or not pills:
@@ -360,6 +372,18 @@ def x256_overrides(out):
                 hue_best = (d, i)
         pick = hue_best or best or fallback
         extra.append(('X_' + k, pick[1]))
+    if all(k in kv for k in NEU_KEYS):
+        # cache 胶囊的液位：T_ 的备用色号都定完之后再复核（只加行、不影响上面任何键），文字取 256 色下
+        # 实际显示的那个色（有 X_ 的用 X_）。撞色或文字不达标时换邻近色号，与 F_ / E_ 同一套办法
+        ex = {k[2:]: v for k, v in extra if k.startswith('X_')}
+        ntexts = [(xterm_rgb(ex.get(k, q256(kv[k]))), floor) for k, floor in NEU_TEXTS]
+        f, e = kv['F_NEU'], kv['E_NEU']
+        fix = {'F_NEU': _gauge_x256_one(f, ntexts), 'E_NEU': _gauge_x256_one(e, ntexts)}
+        qf = q256(f) if fix['F_NEU'] is None else fix['F_NEU']
+        qe = q256(e) if fix['E_NEU'] is None else fix['E_NEU']
+        if qf == qe:
+            fix['F_NEU'], fix['E_NEU'] = _gauge_x256(f, e, ntexts)
+        extra += [('X_' + k, x) for k, x in fix.items() if x is not None]
     return extra
 
 
@@ -474,18 +498,82 @@ def gauge_colors(out, pills, hues, bgs, e_shift=GAUGE_E_SHIFT, f_up=0, away=1):
         res['F_'].append(('F_' + g.upper(), f))
         res['E_'].append(('E_' + g.upper(), e))
         res['B_'].append(('B_' + g.upper(), mix(f, e, 50)))
-    return res['F_'] + res['E_'] + res['B_']
+    return res['F_'] + res['E_'] + res['B_'] + neu_gauge_colors(out, bgs)
+
+
+def gray(L):
+    """明度 L* 的纯灰（R = G = B）。"""
+    v = lab2rgb(L, 0, 0)[1]
+    return [v, v, v]
+
+
+def neu_gauge_colors(out, bgs):
+    """cache 将过期胶囊的 F_NEU / E_NEU（返回 [(键, RGB)]）：两个都是纯灰（R = G = B），只差明度。
+
+    F：明度与 P_NEU 相同（相对亮度相同，T_DIM 的余量不变）；文字不达标时往好读的一侧退，退不动再往另一侧试几档。
+    E：比 F 往文字更好读的一侧再偏 GAUGE_FE_AIM（追不到再退到 GAUGE_FE_DE）个 L*，与每个终端背景 ΔE ≥ GAUGE_BG_DE，
+       文字达标；那一侧不行再试另一侧。纯灰没有彩度可借，F 与 E 的 ΔE 只能靠明度差。
+    以上都无解（终端背景本身是灰、贴着 P_NEU；近白 / 近黑底上 tokyo-glass 的文字余量很小）时放开范围：
+    在全部明度里取离 P_NEU 最近的可用 E，再取与它 ΔE 刚过线的 F。"""
+    kv = dict(out)
+    texts = [(kv[k], floor) for k, floor in NEU_TEXTS]
+    Lp = lab(kv['P_NEU'])[0]
+    sgn = -1 if lab(kv['T_NEU'])[0] > Lp else 1
+
+    def readable(c):
+        return all(contrast(t, c) >= floor for t, floor in texts)
+
+    def usable(c):
+        return readable(c) and all(math.dist(lab(c), lab(b)) >= GAUGE_BG_DE for b in bgs)
+
+    f = None
+    for target in (GAUGE_FE_AIM, GAUGE_FE_DE):
+        for k in (0, 0.5, 1, 2, 3, 4, 6, 8, -0.5, -1, -2, -3):    # F 相对 P 往好读一侧退 k（负数 = 往另一侧）
+            fc = gray(Lp + sgn * k)
+            if not readable(fc):
+                continue
+            for s in (sgn, -sgn):                                # E 先试更好读的一侧
+                for d in range(target, target + 3):               # gray() 取整后 ΔE 可能略小于 d，放宽两档
+                    ec = gray(lab(fc)[0] + s * d)
+                    if usable(ec) and math.dist(lab(fc), lab(ec)) >= target:
+                        f = (fc, ec)
+                        break
+                if f:
+                    break
+            if f:
+                break
+        if f:
+            break
+    if f is None:
+        # 上面的偏移范围里没有解（终端背景是灰、贴着 P_NEU 时纯灰的 E 拉不开；或 tokyo-glass 在近白 / 近黑底上
+        # 文字余量太小）：放开范围，在全部明度里找离 P_NEU 最近的 E、再找 ΔE 刚过线的 F
+        grays = [gray(L) for L in range(0, 101)]
+        pool_e = sorted((c for c in grays if usable(c)), key=lambda c: abs(lab(c)[0] - Lp))
+        pool_f = [c for c in grays if readable(c)]
+        for target in (GAUGE_FE_AIM, GAUGE_FE_DE):
+            for e in pool_e:
+                cs = [c for c in pool_f if math.dist(lab(c), lab(e)) >= target]
+                if cs:
+                    f = (min(cs, key=lambda c: math.dist(lab(c), lab(e))), e)
+                    break
+            if f:
+                break
+    if f is None:                                            # 真的无解：取与 P_NEU 同明度的灰，由放法搜索判不达标
+        f = (gray(Lp), gray(Lp))
+    return [('F_NEU', f[0]), ('E_NEU', f[1])]
 
 
 def _gauge_worst(out, bgs):
     """液位胶囊的 ΔE 余量（<0 即不达标）：F 与 E、E 与每个终端背景；没有 F_ 键（gauge=off）时为 0。"""
     kv = dict(out)
     worst = None
-    for g in GAUGE_GROUPS:
+    for g in GAUGE_GROUPS + ('neu',):
         f, e = kv.get('F_' + g.upper()), kv.get('E_' + g.upper())
         if f is None or e is None:
             continue
         m = min([math.dist(lab(f), lab(e)) - GAUGE_FE_DE] + [math.dist(lab(e), lab(b)) - GAUGE_BG_DE for b in bgs])
+        if g == 'neu':           # cache 胶囊：文字只有 T_WARN / T_DIM（_style_worst 不看这两个键）
+            m = min([m] + [contrast(kv[k], c) - floor for k, floor in NEU_TEXTS for c in (f, e)])
         worst = m if worst is None else min(worst, m)
     return 0 if worst is None else worst
 
@@ -593,7 +681,7 @@ def style_palette(bg, neu, t, name, style, pc, pill, dark=None, gauge=True):
 
 def _style_worst(out):
     """T_/L_ 相对全部胶囊（P_ 与液位的 F_ / E_ / B_）的最差余量（<0 即不达标）；T_DIM 只需可辨。"""
-    pills = [c for k, c in out if k[:2] in ('P_', 'F_', 'E_', 'B_')]
+    pills = [c for k, c in out if k[:2] in ('P_', 'F_', 'E_', 'B_') and k not in NEU_KEYS]
     return min(contrast(c, p) - (DIM_CONTRAST if k == 'T_DIM' else MIN_CONTRAST)
                for k, c in out if k[:2] in ('T_', 'L_') for p in pills)
 

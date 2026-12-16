@@ -22,7 +22,7 @@ from _util import REPO, THEME, TOKENS, need_system_bash, sandbox_git_env, tok_li
 DOCTOR = os.path.join(REPO, 'tools', 'doctor.sh')
 PAL_KEYS = ('P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT '
             'L_CTX L_QUOTA L_Q7 L_USD T_WARN T_BAD T_MUTED T_DIM '
-            'F_CTX F_Q5 F_Q7 F_USD E_CTX E_Q5 E_Q7 E_USD B_CTX B_Q5 B_Q7 B_USD').split()
+            'F_CTX F_Q5 F_Q7 F_USD E_CTX E_Q5 E_Q7 E_USD B_CTX B_Q5 B_Q7 B_USD F_NEU E_NEU').split()
 DOCTOR_LIB = os.path.join(REPO, 'tools', 'doctor')
 INSTALL = os.path.join(REPO, 'install.sh')
 SRC = os.path.join(REPO, 'src')

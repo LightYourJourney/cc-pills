@@ -55,7 +55,9 @@
 # statusline-theme.py 的 STYLES。色板由 statusline-theme.py 运行时计算并做对比度验收；
 # THEME=auto 时读 iTerm 当前 profile 的 ANSI 色识别终端主题。
 # 液位（GAUGE=on，默认）：ctx / 5h / 7d / 日预算与网关限额胶囊的底色从左填到已用百分比（F_ 已填 / E_ 未填），
-# 总宽不变，其余胶囊照旧；5h / 7d 另用下划线标出窗口时间过了多少（时间刻度）；去掉 SGR 后的文字与 GAUGE=off 逐字相同。动效（MOTION=on，默认）：
+# 总宽不变，其余胶囊照旧；5h / 7d 另用下划线标出窗口时间过了多少（时间刻度）；去掉 SGR 后的文字与 GAUGE=off 逐字相同。
+# cache 将过期的黄色告警胶囊（剩余 < TTL/6）也画液位，但是往下退：已填 = 剩余秒数 ÷ (TTL/6)，刚出现时接近满、到期时空；
+# 只用中性灰（F_NEU / E_NEU），不呼吸、没有时间刻度；cold（红）与尾段弱化的 cache 仍是纯色。动效（MOTION=on，默认）：
 # 百分比为强红（CRIT）时已填色按 (now/2)%2 在 F_ 与 B_ 间切换（呼吸，无状态）；百分比跨档（升降都算）
 # 后 FLASH_SECS 秒内把该项的数字反显。两者的收尾都靠状态栏再刷新一次（refreshInterval），没设时停在最后一帧。
 # 非 truecolor 终端自动降为 256 色（xterm 色块六档 + 24 级灰阶取最近）；无 Nerd Font 时设
@@ -96,7 +98,8 @@
 #   - cache：prompt_cache.expires_at 倒计时（TTL 取 prompt_cache.ttl）。剩余 ≥ TTL/2
 #     时隐藏；TTL/6 ~ TTL/2 在尾段弱化显示；不足 TTL/6 升为黄色胶囊；expires_at 已过才判
 #     cold（红），并附「+<recache_tokens_if_cold>」= 过期后下一轮要按 cache write 重写的
-#     token 数。warm=false 而未到期不显示（它也包含「最近一次响应没报告缓存 token」）。
+#     token 数。黄色胶囊在 GAUGE=on 时画往下退的液位（见「外观契约」）。
+#     warm=false 而未到期不显示（它也包含「最近一次响应没报告缓存 token」）。
 #   - hit：会话级累计命中率，由 statusline-tokens.py 从 transcript 算出（含 subagent）；
 #     stdin 的 prompt_cache.hit_ratio 是每个进程各自的统计，重启后从零开始，仅作回落。
 #     少数（≤ 5%）消息没上报缓存用量时剔除它们再算，数值前加 ~。
@@ -228,9 +231,10 @@ LOCK_STALE=30            # 后台刷新锁超过此秒数视为残锁
 CACHE_MAX_AGE=30         # 默认根内 token / skip / git 缓存、残留临时文件与空/仅含 owner 刷新锁目录的保留天数
                          # （会话状态另外要求记录里的 transcript 已不存在；后台每天清一次）
 PRUNE_GAP=86400          # 两次清理的最小间隔（秒）
-PALETTE_V=7              # 色板缓存格式版本：theme.py 新增 / 改名键时 +1，首行不符即重算
+PALETTE_V=8              # 色板缓存格式版本：theme.py 新增 / 改名键时 +1，首行不符即重算
                          # v5：新增 X_*（256 色复核后的备用色号）
-                         # v6：新增 F_* / E_* / B_*（液位胶囊），首行加 gauge 段；v7：再加 F/E/B_USD（日预算 / 网关限额）
+                         # v6：新增 F_* / E_* / B_*（液位胶囊），首行加 gauge 段；v7：再加 F/E/B_USD（日预算 / 网关限额）；
+                         # v8：再加 F_NEU / E_NEU（cache 将过期胶囊的液位，纯灰）
 JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
@@ -541,8 +545,8 @@ relay_env() {
 }
 # 渲染要用到的全部颜色键：load_palette 判缺键、同步路径改写成 SGR 片段共用这一份。必须写在一行里。
 PAL_KEYS="P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT L_CTX L_QUOTA L_Q7 L_USD T_WARN T_BAD T_MUTED T_DIM"
-# 液位胶囊（gauge=on）另要这十二个：已填 F / 未填 E / 呼吸的另一档 B
-[ "$GAUGE" = on ] && PAL_KEYS="$PAL_KEYS F_CTX F_Q5 F_Q7 F_USD E_CTX E_Q5 E_Q7 E_USD B_CTX B_Q5 B_Q7 B_USD"
+# 液位胶囊（gauge=on）另要这十四个：已填 F / 未填 E / 呼吸的另一档 B；cache 将过期的告警胶囊只有 F / E（不会强红，不呼吸）
+[ "$GAUGE" = on ] && PAL_KEYS="$PAL_KEYS F_CTX F_Q5 F_Q7 F_USD E_CTX E_Q5 E_Q7 E_USD B_CTX B_Q5 B_Q7 B_USD F_NEU E_NEU"
 # 读色板缓存 → P_* / T_* / L_* / W_* / X_*；NC=0 表示本轮可以上色，PAL_OK 是不看终端色深时的结论，
 # CDEPTH 是色深（2 真彩 / 5 256 色 / 0 无色）。同步路径与 --facts 共用这一份判定。
 load_palette() {
@@ -580,6 +584,7 @@ load_palette() {
       if [ "$GAUGE" = on ] && [ "$cache_theme" != "${THEME_WANT#THEME=}" ]; then
         : "${F_CTX:=$P_CTX}" "${E_CTX:=$P_CTX}" "${B_CTX:=$P_CTX}" "${F_Q5:=$P_Q5}" "${E_Q5:=$P_Q5}" "${B_Q5:=$P_Q5}"
         : "${F_Q7:=$P_Q7}" "${E_Q7:=$P_Q7}" "${B_Q7:=$P_Q7}" "${F_USD:=$P_USD}" "${E_USD:=$P_USD}" "${B_USD:=$P_USD}"
+        : "${F_NEU:=$P_NEU}" "${E_NEU:=$P_NEU}"
       fi
       # 回退之后渲染要用的键还有空的（写了一半 / 手工改过的色板，缺 T_SEC、T_DIM 这类没有旧键可退的）
       # → 整份不用、等后台重算：照用的话缺的那一个同样拼出非法 SGR（12-10）
@@ -1580,6 +1585,8 @@ flash_colors() {
 # 0 < p < 100 时夹在 1..总宽-1（有一点用量就看得见，没满就不填右帽），0 为 0，≥ 100 为全宽。
 # 分界可以落在文字中间，所以文字按「段」输出（gput）：整段在分界一侧就一次输出，只有被分界切开的
 # 那一段才逐字符找切点——宽字符（用尽占 2 列）不拆、也不切开 UTF-8 序列（LC_ALL=C 下按字节处理）。
+# 第五组 cache（只在黄色告警时）方向相反：已填 = 剩余秒数 ÷ (TTL/6)（$cachep，往下退），色用 F_NEU / E_NEU，
+# 没有 B_NEU（它不会 CRIT）也没有时间刻度；cold 与未到 TTL/6 时 $cachep 为空，不画。
 # 状态全在全局变量里（约束 8）：GA 本组是否画液位、GW 总宽、GN 已填列数、GX 当前列、GBG 当前底色、GT 时间刻度所在列。
 # 时间刻度（5h / 7d）：窗口已过的时间占比落在哪一列，就给那一列的字符加下划线（SGR 4）。液位越过刻度 = 用得比
 # 时间快。只落在两端帽之间；重置时刻未知、不在本窗口内、已用尽、或正落在反显的数字上时不画。文字与宽度不变。
@@ -1606,6 +1613,7 @@ gauge_begin() {
         p=$daypct; main=day
       fi
       if [ "${LV[spend]:--1}" -ge 0 ] && { [ -z "$p" ] || [ "$sp" -gt "$p" ]; }; then p=$sp; main=spend; fi ;;
+    cache) p=$cachep; GK=NEU; main=cache ;;   # cache 将过期（黄）：从左填到「剩余 ÷ TTL/6」，往下退；cold / 未到时 p 为空，不画
     *) return 0 ;;
   esac
   [ -n "$p" ] || return 0
@@ -1704,7 +1712,7 @@ gpaint() {
 }
 
 # 渲染：胶囊底色按组（pcolor），每一项按自己的角色上色（NEU 中性 / DIR、GIT 点缀 /
-# WARN、BAD 语义色，BAD 加粗；MUTED 弱化）。尾段也包进胶囊。ctx / 5h / 7d / day 四组在 GAUGE_ON 时走液位分支
+# WARN、BAD 语义色，BAD 加粗；MUTED 弱化）。尾段也包进胶囊。ctx / 5h / 7d / day / cache（黄色）五组在 GAUGE_ON 时走液位分支
 render() {
   local id pg="" t j
   out=""; GA=0
@@ -1921,7 +1929,7 @@ if [ -n "$sp" ]; then
 fi
 
 # 告警：cache 将过期（黄）/ 已冷（红）、Claude 故障（major / critical，红）
-ct=""
+ct=""; cachep=""
 case "$cache" in
   '') ;;
   cold) item cache cache BAD "cache cold" "cold"; item recache cache BAD "${recache:++${recache}}" ;;
@@ -1931,6 +1939,8 @@ case "$cache" in
      if [ "$left" -ge 60 ]; then cm="$((left / 60))m"; else cm="${left}s"; fi
      if [ $((left * 6)) -lt "$ttl" ]; then
        item cache cache WARN "cache ${cm}" "c${cm}"; item recache cache WARN "${recache:++${recache}}"
+       # 液位：剩余秒数 ÷ (TTL/6) 的百分比（向下取整，必 < 100），还有一点剩余时至少 1，gauge_begin 再按总宽取列
+       cachep=$(( left * 600 / ttl )); [ "$cachep" -lt 1 ] && [ "$left" -gt 0 ] && cachep=1
      elif [ $((left * 2)) -lt "$ttl" ]; then
        ct=$cm                                   # 过半：尾段弱化；未过半则隐藏
      fi ;;
