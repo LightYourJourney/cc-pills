@@ -2880,6 +2880,19 @@ class Doctor(unittest.TestCase):
             f.write('step = drop api\nstep = shrink model\n')
         self.assertEqual(self.sb.status(self.sb.run(), '安装/配置文件'), 'PASS')
 
+    def test_legacy_step_name_rate_is_not_flagged(self):
+        """费用胶囊的项名从 rate 改成 turn（12-16）：用户配置里已有的 step = drop rate 仍然有效，
+        配置检查不能把它报成非法项名。"""
+        self.sb.install()
+        conf = os.path.join(self.sb.cfg, 'claude-statusline.conf')
+        with open(conf, 'w') as f:
+            f.write('step = drop rate\nstep = drop api\n')
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '安装/配置文件'), 'PASS', self.sb.detail(r, '安装/配置文件'))
+        with open(conf, 'w') as f:
+            f.write('step = drop rates\n')
+        self.assertEqual(self.sb.status(self.sb.run(), '安装/配置文件'), 'WARN')
+
     def test_lock_path_occupied_by_file_warns(self):
         """普通文件占住锁路径：刷新会先清掉它再抢锁、下一轮自愈，状态栏照常工作——WARN 而不是 FAIL。"""
         self.sb.healthy()

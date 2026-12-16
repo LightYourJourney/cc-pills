@@ -36,7 +36,7 @@ def measure(run, check, count):
 def render(columns, count):
     with Sandbox(conf_extra='status_page = off') as sb:
         payload = sb.stdin(q5=21, q7=50, cache=3000)
-        sb.write_tok('t1', **{'in': '30.1M'}, out='290k', rate='$4.9/h', hit='97.4')
+        sb.write_tok('t1', **{'in': '30.1M'}, out='290k', turn='1.8400', hit='97.4')
         if not list(Path(sb.tmp).glob('claude-sl-git-*')):
             raise ValueError('Missing warm Git cache')
 

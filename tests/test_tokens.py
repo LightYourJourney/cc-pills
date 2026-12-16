@@ -378,8 +378,8 @@ class Counting(Base):
         tp = self.write('b.jsonl', [line('a', 10, 5, 'end_turn'), line('b', 20, 7, 'end_turn')])
         self.assertEqual(self.fields(self.run_tok(tp, 'b0').stdout)[IDX['in']], '30')
         cases = [('files', []), ('pend', [['x', [1, 2]]]), ('trk', [1]),
-                 ('trk', {'cost': {'ew': 0.0, 'lt': 0, 't0': 0}}),   # 缺 lv
-                 ('trk', {'cost': {'ew': 0.0, 'lt': 10, 'lv': 1.0, 't0': 100}}),   # lt < t0
+                 ('trk', {'q5': {'ew': 0.0, 'lt': 0, 't0': 0}}),   # 缺 lv
+                 ('trk', {'q5': {'ew': 0.0, 'lt': 10, 'lv': 1.0, 't0': 100}}),   # lt < t0
                  ('in', 'abc'), ('in', float('nan')),
                  ('files', {tp: {'off': -1, 'fp': 0}}),
                  ('files', {tp: {'off': 0, 'fp': 0, 'msgs': 'bad'}}),
@@ -516,7 +516,7 @@ class Counting(Base):
 
     def test_long_session_id_resumes_from_its_checkpoint(self):
         """走摘要文件名的长 sid 要把完整 sid 存进断点：读回时按它核对归属，没存就每轮都对不上，
-        整体重扫、追踪器清空（$/h 永远在预热）。"""
+        整体重扫、追踪器与本轮花费的记录清空。"""
         sid = 'a' * 200
         tp = self.write('long.jsonl', [line('a', 10, 5, 'end_turn')])
         r = self.run_tok(tp, sid, 'cost=10')
@@ -526,8 +526,8 @@ class Counting(Base):
         first = self.state(key)
         self.assertEqual(first.get('sid'), sid)
         self.run_tok(tp, sid, 'cost=11')
-        self.assertEqual(self.state(key)['trk']['cost']['t0'], first['trk']['cost']['t0'],
-                         '第二轮没有沿用断点，追踪器被清空')
+        self.assertEqual(self.state(key)['turn']['base'], first['turn']['base'],
+                         '第二轮没有沿用断点，本轮花费的记录被清空')
 
     def test_hashed_checkpoint_of_another_session_is_discarded(self):
         """摘要文件名可能相撞：断点里的 sid 不是本会话时不能认，否则显示的是别的会话的累计数。"""
@@ -700,14 +700,14 @@ class Incremental(Base):
         """追加只续读：文件变长后 mtime 必然与断点记下的不同，这不是替换，追踪器要保留。"""
         tp = self.write('keep.jsonl', [line('a', 10, 5, 'end_turn')])
         self.run_tok(tp, 'keep', 'cost=10')
-        t0 = self.state('keep')['trk']['cost']['t0']
+        base = self.state('keep')['turn']['base']
         old = os.stat(tp)
         with open(tp, 'a') as f:
             f.write(line('b', 20, 7, 'end_turn') + '\n')
         os.utime(tp, ns=(old.st_atime_ns, old.st_mtime_ns + 1_000_000_000))
         out = self.fields(self.run_tok(tp, 'keep', 'cost=11').stdout)
         self.assertEqual([out[IDX['in']], out[IDX['out']]], ['30', '12'])
-        self.assertEqual(self.state('keep')['trk']['cost']['t0'], t0, '追加一行就整体重扫，追踪器被清空')
+        self.assertEqual(self.state('keep')['turn']['base'], base, '追加一行就整体重扫，本轮花费的记录被清空')
 
     def test_append_during_scan_does_not_leave_a_stale_end_mtime(self):
         """扫描期间又有追加：游标越过了本轮 stat 到的文件尾，断点里上一轮的 end_mtime_ns 已不对应
@@ -738,95 +738,259 @@ class Incremental(Base):
         self.assertNotIn('end_mtime_ns', fs)
         os.utime(tp, ns=(mtime, mtime + 2_000_000_000))
         self.assertEqual(self.io(tp, 'race'), ['130', '13', '3'])
-        self.assertEqual(self.state('race')['trk']['cost']['t0'], first['trk']['cost']['t0'],
-                         '陈旧的 end_mtime_ns 让下一轮整体重扫，追踪器被清空')
+        self.assertEqual(self.state('race')['turn']['base'], first['turn']['base'],
+                         '陈旧的 end_mtime_ns 让下一轮整体重扫，本轮花费的记录被清空')
 
 
 class Trackers(Base):
-    def test_small_drop_decays_rate(self):
-        st = {'trk': {}}
-        for k in range(0, 1801, 60):
-            self.t.track(st, 'cost', 10 + 30 * k / 3600, 1000 + k, epoch='stdin')
-        self.t.track(st, 'cost', st['trk']['cost']['lv'] * 0.98, 10000, epoch='stdin')
-        self.assertLess(self.t.rate(st, 'cost', 10000) * 3600, 1)
+    """track / rate 的 EWMA 本身（用 day 追踪器：半衰期 600 秒、预热 120 秒）。"""
 
     def test_bias_correction_warms_to_true_rate(self):
         st = {'trk': {}}
         for k in range(0, 1201, 10):
-            self.t.track(st, 'cost', 12 * k / 3600, 1000 + k, epoch='stdin')
-        self.assertAlmostEqual(self.t.rate(st, 'cost', 2200) * 3600, 12, delta=0.5)
-
-    def test_cost_half_life_is_1200s(self):
-        """半衰期 600s → 1200s（DECISIONS：把单笔大请求的跳变压到 $7）。
-
-        $12/h 稳态后小幅回落，1200s 后再读是 $4/h（600s 会读到 $2.4/h）——只用公开的
-        track / rate，不碰内部状态。
-        """
-        rate_per_h, drop, ramp = 12.0, 0.98, 1200
-        st = {'trk': {}}
-        for k in range(0, ramp + 1, 10):
-            self.t.track(st, 'cost', rate_per_h * k / 3600, 1000 + k, epoch='stdin')
-        self.t.track(st, 'cost', rate_per_h * ramp / 3600 * drop, 1000 + ramp + 1200, epoch='stdin')
-        self.assertAlmostEqual(self.t.rate(st, 'cost', 1000 + ramp + 1200) * 3600, 4.0, delta=0.1)
+            self.t.track(st, 'day', 12 * k / 3600, 1000 + k, epoch='x')
+        self.assertAlmostEqual(self.t.rate(st, 'day', 2200) * 3600, 12, delta=0.5)
 
     def test_rate_is_hidden_during_warmup(self):
-        """TRACK 的预热期（cost 120s）：预热未满时速率没有意义（样板里 ew 还在爬坡），
-        必须返回 None——否则刚启动的会话会显示一个偏小的速率，比不显示更误导。"""
+        """TRACK 的预热期（day 120s）：预热未满时速率没有意义（样板里 ew 还在爬坡），
+        必须返回 None——否则刚启动的会话会给出一个偏小的速率，比不给更误导。"""
         st = {'trk': {}}
         for k in range(0, 61):
-            self.t.track(st, 'cost', 12 * k / 3600, 1000 + k, epoch='stdin')
-        self.assertIsNone(self.t.rate(st, 'cost', 1110), '预热期（110s < 120s）就输出了速率')
-        self.assertAlmostEqual(self.t.rate(st, 'cost', 1130) * 3600, 12, delta=0.5,
+            self.t.track(st, 'day', 12 * k / 3600, 1000 + k, epoch='x')
+        self.assertIsNone(self.t.rate(st, 'day', 1110), '预热期（110s < 120s）就输出了速率')
+        self.assertAlmostEqual(self.t.rate(st, 'day', 1130) * 3600, 12, delta=0.5,
                                msg='预热期满后应给出真实速率')
 
-    def test_clock_rollback_and_nonfinite_cli_args_are_safe(self):
-        """时钟回拨（now < lt 或 now < t0）重新起算基线且不抛 OverflowError；cost=nan / th=50 不崩溃。"""
+    def test_clock_rollback_is_safe(self):
+        """时钟回拨（now < lt 或 now < t0）重新起算基线且不抛 OverflowError。"""
         st = {'trk': {}}
-        self.t.track(st, 'cost', 10.0, 2000, epoch='stdin')
-        self.t.track(st, 'cost', 12.0, 2600, epoch='stdin')
+        self.t.track(st, 'day', 10.0, 2000, epoch='x')
+        self.t.track(st, 'day', 12.0, 2600, epoch='x')
         # 时钟大幅回拨并伴随小幅回落：不得制造 lt < t0 或 OverflowError
-        self.t.track(st, 'cost', 11.9, 1000, epoch='stdin')
-        self.assertGreaterEqual(st['trk']['cost']['lt'], st['trk']['cost']['t0'])
-        self.assertIsNone(self.t.rate(st, 'cost', 1000))
-        tp = self.write('nan.jsonl', [line('m1', 10, 1, 'end_turn')])
-        out = self.fields(self.run_tok(tp, 'nan', 'cost=nan', 'th=50').stdout)
-        self.assertEqual(out[IDX['rate']], '-', 'cost=nan 不得污染 rate 输出')
+        self.t.track(st, 'day', 11.9, 1000, epoch='x')
+        self.assertGreaterEqual(st['trk']['day']['lt'], st['trk']['day']['t0'])
+        self.assertIsNone(self.t.rate(st, 'day', 1000))
 
-    def test_subsecond_cost_spike_keeps_state_reusable(self):
+    def test_subsecond_spike_keeps_state_reusable(self):
         st = dict(self.t.EMPTY, trk={})
-        self.t.track(st, 'cost', 0.0, 1000)
-        self.t.track(st, 'cost', 1e308, 1000.25)
+        self.t.track(st, 'day', 0.0, 1000)
+        self.t.track(st, 'day', 1e308, 1000.25)
         self.assertTrue(self.t.valid_state(st))
-        self.assertGreater(st['trk']['cost']['ew'], 0)
-
-    def test_huge_cost_does_not_overflow_rate_to_inf(self):
-        """cost 接近 DBL_MAX 时 r 本身有限，但 ×3600 换成 $/h 会溢出成 inf，fmt_usd 就输出
-        「$inf/h」。折算后不有限按「没有速率」处理（与 r 不有限时一致）。
-        复现：预置 t0=now−130、lv=0，再喂 cost=1.7976931348623157e+308。"""
-        tp = self.write('big.jsonl', [line('m1', 1, 1, 'end_turn')])
-        self.run_tok(tp, 'big')                    # 先跑一轮拿到合法的状态文件骨架
-        now = int(time.time())
-        p = os.path.join(self.d, 'claude-statusline-big.json')
-        st = self.state('big')
-        st['trk']['cost'] = {'ew': 0.0, 'lt': now - 130, 'lv': 0.0, 't0': now - 130, 'ep': 'stdin'}
-        with open(p, 'w') as f:
-            json.dump(st, f)
-        out = self.fields(self.run_tok(tp, 'big', 'fmt=1', 'cost=1.7976931348623157e+308').stdout)
-        self.assertEqual(out[IDX['rate']], '-', '溢出成 inf 的速率被当成有效值输出')
-        self.assertNotIn('inf', '\n'.join(out).lower(), '输出里出现了 inf')
+        self.assertGreater(st['trk']['day']['ew'], 0)
 
     def test_clock_rollback_after_window_start_resets_baseline(self):
         """now 落在「窗口起点之后、上次读数之前」（t0 ≤ now < lt）：基线必须重置。
         只拦 now < t0 时，这次回拨被当成正常的增量计算，EWMA 与 t0 仍是回拨前的窗口——
-        回拨多久，$h 就带着一段不存在的时长虚高多久。"""
+        回拨多久，速率就带着一段不存在的时长虚高多久。"""
         st = {'trk': {}}
-        self.t.track(st, 'cost', 10.0, 2000, epoch='stdin')
-        self.t.track(st, 'cost', 12.0, 5000, epoch='stdin')
-        self.assertGreater(st['trk']['cost']['ew'], 0, '前提：两次正常读数后 EWMA 非零')
-        self.t.track(st, 'cost', 13.0, 3000, epoch='stdin')
-        t = st['trk']['cost']
-        self.assertEqual((t['t0'], t['lt'], t['lv'], t['ew']), (3000, 3000, 13.0, 0.0),
+        self.t.track(st, 'day', 10.0, 2000, epoch='x')
+        self.t.track(st, 'day', 12.0, 2600, epoch='x')
+        self.assertGreater(st['trk']['day']['ew'], 0, '前提：两次正常读数后 EWMA 非零')
+        self.t.track(st, 'day', 13.0, 2300, epoch='x')
+        t = st['trk']['day']
+        self.assertEqual((t['t0'], t['lt'], t['lv'], t['ew']), (2300, 2300, 13.0, 0.0),
                          't0 ≤ now < lt 的时钟回拨没有重置基线')
+
+    def test_gap_over_fifteen_minutes_restarts_sampling(self):
+        st = {'trk': {}}
+        self.t.track(st, 'day', 10.0, 2000, epoch='x')
+        self.t.track(st, 'day', 12.0, 2600, epoch='x')
+        self.t.track(st, 'day', 13.0, 3501, epoch='x')
+        self.assertEqual((st['trk']['day']['t0'], st['trk']['day']['changes']), (3501, []))
+
+
+class TurnSpend(Base):
+    """本轮花费（12-16 用户裁定，取代 $/h）：从用户发出当前提问起累计的花费。规则见 turn_update。"""
+
+    def u(self, st, pid, cur, ep='stdin', now=1000, **kw):
+        return self.t.turn_update(st, pid, Decimal(str(cur)), ep, now, **{k: (Decimal(str(v)) if k == 'fresh' else v)
+                                                                          for k, v in kw.items()})
+
+    def test_new_prompt_starts_from_the_last_seen_amount(self):
+        """没设 refreshInterval 时第一帧已含首个响应的花费：起点是「上次见到的金额」，不是当前金额。"""
+        st = {}
+        self.assertIsNone(self.u(st, None, 10), '首次提问前没有 prompt_id：只记金额，不显示')
+        self.assertEqual(self.u(st, 'a', 12), 2)             # 第一帧 12 已含首个响应 2
+        self.assertEqual(self.u(st, 'a', 15), 5)
+        self.assertEqual(self.u(st, 'a', 15), 5)
+        self.assertEqual(self.u(st, 'b', 15.5), Decimal('0.5'))   # 起点 15 = 上次见到的金额，不是 15.5
+        self.assertEqual(self.u(st, 'b', 20), Decimal('5'))
+        self.assertEqual(self.u(st, None, 21), 6, '提问 ID 缺席（字段偶尔不给）时沿用上一问')
+
+    def test_no_old_record_rules(self):
+        """没有旧记录：没有 prompt_id 就记下金额；有 prompt_id 时只有金额为 0 才能以 0 为起点，
+        否则本轮不显示，等下一次提问（中途接手的会话无法归属）。"""
+        st = {}
+        self.assertEqual(self.u(st, 'a', 0), 0)               # 金额为 0：起点就是 0
+        self.assertEqual(self.u(st, 'a', 3), 3)
+        st = {}
+        self.assertIsNone(self.u(st, 'a', 7), '中途接手：起点未知，不能把 7 全算进本轮')
+        self.assertIsNone(self.u(st, 'a', 9))
+        self.assertEqual(st['turn']['base'], None)
+        self.assertEqual(self.u(st, 'b', 11), 2)              # 下一次提问：起点 = 上次见到的 9
+        st = {}
+        self.assertIsNone(self.u(st, None, 7))
+        self.assertEqual(Decimal(st['turn']['base']), 7)
+
+    def test_amount_fall_shifts_the_baseline(self):
+        """金额回落（重启后重算）：起点随之平移，已算出的本轮花费不变，不出现负数。"""
+        st = {}
+        self.u(st, 'a', 0)
+        self.assertEqual(self.u(st, 'a', 5), 5)
+        self.assertEqual(self.u(st, 'a', 3), 5, '回落不能改变已算出的本轮花费')
+        self.assertEqual(self.u(st, 'a', 4), 6)
+        self.assertEqual(self.u(st, 'a', 1), 6)
+        self.assertEqual(Decimal(st['turn']['base']), -5, '起点可以平移到负数，本轮花费仍非负')
+        self.assertEqual(self.u(st, 'b', 0.5), 0, '回落的同一轮出现新提问：起点取回落后的金额')
+        self.assertEqual(self.u(st, 'b', 0.75), Decimal('0.25'))
+
+    def test_backfill_and_repricing_do_not_count(self):
+        """历史补记、调价（cur − fresh 高于上次金额的部分）：平移起点，不算进本轮；fresh 的部分照算。"""
+        st = {}
+        self.u(st, 'a', 0)
+        self.assertEqual(self.u(st, 'a', 4, fresh=4), 4)
+        self.assertEqual(self.u(st, 'a', 30, fresh=2), 6, '补记的 24 不算，新发生的 2 算')
+        self.assertEqual(self.u(st, 'a', 130), 106, '没有 fresh 信息（stdin）时全部算本轮')
+        self.assertEqual(self.u(st, 'a', 130.5, fresh=0.5), Decimal('106.5'))
+        self.assertEqual(self.u(st, 'b', 140, fresh=0), 0, '新提问当帧的补记同样不算：起点是上次的 130.5 加上补记的 9.5')
+        self.assertEqual(self.u(st, 'b', 141, fresh=1), 1)
+        st = {}
+        self.u(st, 'a', 0)
+        self.u(st, 'a', 4, fresh=4)
+        self.assertEqual(self.u(st, 'a', 50, fresh=0), 4, '全是补记 / 调价：本轮花费不变')
+
+    def test_basis_change_drops_the_record(self):
+        """口径 ep 变了（订阅 ↔ 中转站、换价格配置）：丢掉记录，等下一次提问。"""
+        st = {}
+        self.u(st, 'a', 0)
+        self.assertEqual(self.u(st, 'a', 3), 3)
+        self.assertIsNone(self.u(st, 'a', 50, ep='ledger'), '口径换了，两种金额不能相减')
+        self.assertEqual(st['turn']['ep'], 'ledger')
+        self.assertIsNone(self.u(st, 'a', 52, ep='ledger'), '同一次提问内仍不显示')
+        self.assertEqual(self.u(st, 'b', 55, ep='ledger'), 3, '下一次提问：起点是新口径下上次见到的金额')
+        self.assertIsNone(self.u(st, 'b', 60, ep='local1234'), '再换一次')
+        self.assertEqual(self.u(st, 'c', 61, ep='local1234'), 1)
+
+    def test_unpriced_and_uncertain_messages_new_in_the_turn_hide_it(self):
+        """本轮内新增的未定价 / 不确定消息：差额偏低，隐藏；会话里以前就有的不影响。"""
+        for kw in ('unpriced', 'uncertain'):
+            with self.subTest(kw):
+                st = {}
+                self.u(st, 'a', 0, **{kw: 2})
+                self.assertIsNone(self.u(st, 'a', 3, **{kw: 2}), '起点是金额为 0 的那一刻：两条在本轮里')
+                st = {}
+                self.u(st, None, 5, **{kw: 2})                      # 起点 5，已有 2 条
+                self.assertEqual(self.u(st, 'a', 7, **{kw: 2}), 2, '以前就有的不影响')
+                self.assertIsNone(self.u(st, 'a', 8, **{kw: 3}), '本轮新增一条')
+                self.assertIsNone(self.u(st, 'a', 9, **{kw: 3}))
+                self.assertEqual(self.u(st, 'b', 10, **{kw: 3}), 1, '下一次提问：新增的那条已是「以前就有的」')
+                self.assertEqual(self.u(st, 'b', 11, **{kw: 2}), 2, '数量变少（补上了价格）不隐藏')
+                self.assertIsNone(self.u(st, 'b', 12, **{kw: 3}), '起点随数量下降平移：再回到 3 就是新增')
+
+    def test_unpriced_arriving_with_the_first_frame_of_a_prompt_is_new(self):
+        """新提问当帧已含的未定价 / 不确定消息属于本轮（起点的计数取上次见到的，不是当前的）。"""
+        for kw in ('unpriced', 'uncertain'):
+            with self.subTest(kw):
+                st = {}
+                self.u(st, None, 5, **{kw: 1})
+                self.assertIsNone(self.u(st, 'a', 7, **{kw: 2}))
+                st = {}
+                self.u(st, None, 5, **{kw: 1})
+                self.assertEqual(self.u(st, 'a', 7, **{kw: 1}), 2)
+
+    def test_corrupt_records_are_treated_as_absent(self):
+        """断点里的 turn 按不可信磁盘数据处理：认不出就按没有（不报错、不升 STATE_V），并写回合法的记录。"""
+        good = {'id': 'a', 'base': '1.5', 'last': '2.5', 't': 1000, 'ep': 'stdin',
+                'last_up': 0, 'last_un': 0, 'base_up': 0, 'base_un': 0}
+        self.assertTrue(self.t.valid_turn(good))
+        bad = {
+            'not a dict': [1, 2], 'extra key': dict(good, x=1), 'missing key': {k: v for k, v in good.items() if k != 'ep'},
+            'id chars': dict(good, id='a b'), 'id newline': dict(good, id='a\n'), 'id long': dict(good, id='a' * 65),
+            'id empty': dict(good, id=''), 'id type': dict(good, id=5), 'base text': dict(good, base='x'),
+            'base huge': dict(good, base='9' * 20), 'base sci': dict(good, base='1e5'), 'last none': dict(good, last=None),
+            'last long frac': dict(good, last='1.' + '1' * 41), 'last nan': dict(good, last='nan'),
+            't nan': dict(good, t=float('nan')), 't negative': dict(good, t=-1), 't bool': dict(good, t=True),
+            'ep empty': dict(good, ep=''), 'ep long': dict(good, ep='x' * 129), 'ep type': dict(good, ep=3),
+            'count negative': dict(good, last_up=-1), 'count bool': dict(good, base_un=True),
+            'count float': dict(good, last_un=1.5), 'count huge': dict(good, base_up=2 ** 60),
+        }
+        for name, rec in bad.items():
+            with self.subTest(name):
+                self.assertFalse(self.t.valid_turn(rec))
+                st = {'turn': rec}
+                self.assertIsNone(self.t.turn_since(st))
+                self.assertEqual(self.t.turn_since(st, 77), 77)
+                self.assertIsNone(self.u(st, 'a', 5), '坏记录按没有：中途接手，本轮不显示')
+                self.assertTrue(self.t.valid_turn(st['turn']), '没有写回合法的记录')
+                self.assertEqual(self.u(st, 'b', 6), 1)
+
+    def test_absurd_amounts_are_ignored(self):
+        st = {}
+        self.u(st, None, 5)
+        before = dict(st['turn'])
+        for cur in ('1e12', '1e300', 'Infinity', 'NaN'):
+            self.assertIsNone(self.t.turn_update(st, 'a', Decimal(cur), 'stdin', 1000))
+            self.assertEqual(st['turn'], before, '离谱的金额改动了记录')
+        self.assertTrue(self.t.valid_turn(st['turn']))
+        st = {}
+        self.u(st, None, 0)
+        self.assertEqual(self.u(st, 'a', '0.1234567890123456789'), Decimal('0.123456789012'), '金额存 12 位小数')
+
+    def test_sample_start_comes_from_the_record(self):
+        st = {}
+        self.assertIsNone(self.t.turn_since(st))
+        self.assertEqual(self.t.turn_since(st, 5), 5)
+        self.u(st, None, 1, now=1234.9)
+        self.assertEqual(self.t.turn_since(st), 1234)
+
+    # ── 端到端：助手的命令行 ────────────────────────────────────────────────
+
+    def go(self, tp, *args, sid='tn'):
+        r = self.run_tok(tp, sid, *args)
+        self.assertEqual(r.stderr, '')
+        return dict(zip(FIELDS, self.fields(r.stdout)))
+
+    def test_helper_reports_the_turn_in_the_cache_format(self):
+        tp = self.write('t.jsonl', [line('a', 1, 1, 'end_turn')])
+        self.assertEqual(self.go(tp, 'cost=10')['turn'], '-')                       # 没有提问 ID
+        self.assertEqual(self.go(tp, 'cost=12.34567', 'pid=p1')['turn'], '2.34567')
+        out = self.go(tp, 'cost=13.5', 'pid=p1')
+        self.assertEqual(out['turn'], '3.5000')                                   # 起点 10：上次见到的金额
+        out = self.go(tp, 'cost=13.5', 'pid=p2')
+        self.assertEqual(out['turn'], '0.0000', '新提问当帧：起点 = 上次见到的 13.5')
+        self.assertEqual(self.go(tp, 'cost=20', 'pid=p2')['turn'], '6.5000')
+
+    def test_invalid_prompt_ids_are_treated_as_absent(self):
+        tp = self.write('t.jsonl', [line('a', 1, 1, 'end_turn')])
+        self.go(tp, 'cost=10')
+        for bad in ('a b', 'a/b', 'é', 'x' * 65, '', '../x', 'a;b', 'a\nb', 'a.b'):
+            with self.subTest(bad):
+                out = self.go(tp, 'cost=11', f'pid={bad}')
+                self.assertEqual(out['turn'], '-')
+                self.assertIsNone(self.state('tn')['turn']['id'])
+        longest = 'Ab_-9' * 12 + 'abcd'                           # 恰好 64 个字符
+        self.assertEqual(self.go(tp, 'cost=12', 'pid=' + longest)['turn'], '1.0000')
+        self.assertEqual(self.state('tn')['turn']['id'], longest)
+
+    def test_non_finite_and_absurd_costs_give_no_turn(self):
+        """cost=nan / 接近 DBL_MAX：没有本轮花费，不抛、不输出 inf，记录保持合法。"""
+        tp = self.write('t.jsonl', [line('a', 1, 1, 'end_turn')])
+        self.go(tp, 'cost=3')
+        for cost in ('nan', 'inf', '1.7976931348623157e+308', '-5'):
+            out = self.go(tp, f'cost={cost}', 'pid=a', 'th=50')
+            self.assertEqual(out['turn'], '-', cost)
+            self.assertNotIn('inf', ' '.join(out.values()).lower())
+        self.assertTrue(self.t.valid_turn(self.state('tn')['turn']))
+
+    def test_old_cost_tracker_in_a_checkpoint_is_dropped(self):
+        tp = self.write('t.jsonl', [line('a', 1, 1, 'end_turn')])
+        self.go(tp, 'cost=3')
+        st = self.state('tn')
+        st['trk']['cost'] = {'ew': 0.1, 'lt': 5.0, 'lv': 3.0, 't0': 1.0, 'ep': 'stdin'}
+        with open(os.path.join(self.d, 'claude-statusline-tn.json'), 'w') as f:
+            json.dump(st, f)
+        self.go(tp, 'cost=4')
+        self.assertNotIn('cost', self.state('tn')['trk'])
 
 
 class Pace(Base):
@@ -853,7 +1017,7 @@ class Pace(Base):
         不封顶时投影按多出来的时长外推，近期速率把「还没怎么用」的窗口判成 warn。"""
         now = int(time.time())
         tp = self.write('clamp.jsonl', [line('m1', 1, 1, 'end_turn')])
-        for key, win, rate in (('q5', 18000, 0.004), ('sp', 86400, 0.0007)):
+        for key, win, rate in (('sp', 86400, 0.0007),):    # q5 另有 Q5_MIN_USED 与 45 分钟分段，不再走这条外推
             resets = now + 2 * win
             sid = 'clamp' + key
             self.run_tok(tp, sid)
@@ -866,6 +1030,111 @@ class Pace(Base):
             out = self.fields(self.run_tok(tp, sid, arg).stdout)
             self.assertEqual([out[IDX[key + 'lv']], out[IDX[key + 'out']]], ['ok', '-'],
                              f'{key}: 重置时刻在 2 个窗口之外时没有把 left 封顶到窗口长度')
+
+    # ── 5h 预测（12-16 用户裁定）：已用 < 20% 不预测；近期速率可信才外推、且只外推 45 分钟 ──
+
+    def q5_state(self, now, used, rate, changes=((120, 1), (60, 1), (0, 1)), t0_age=1000):
+        """已预热、近期速率为 rate（%/秒）的 q5 追踪器；changes = (距今秒数, 增量)。"""
+        w = 1 - math.exp(-t0_age * math.log(2) / self.t.TRACK['q5'][0])
+        return {'trk': {'q5': {'ew': rate * w, 'lt': now, 'lv': float(used), 't0': now - t0_age, 'ep': 1,
+                               'changes': [[now - ago, v] for ago, v in changes]}}}
+
+    def q5(self, st, used, left, now=1_000_000):
+        out = {}
+        return self.t.q5_pace(st, used, left, 18000 - left, now, [50, 80], out), out
+
+    def test_q5_no_prediction_below_twenty_percent(self):
+        """19% / 20% 边界：不到 20% 即使近期速率与窗口均速都很快也不预测（无 out、等级只由百分比定）。"""
+        now = 1_000_000
+        self.assertEqual(self.t.Q5_MIN_USED, 20)
+        for used, predicted in ((19, False), (19.99, False), (20, True), (20.5, True)):
+            st = self.q5_state(now, used, 0.05)
+            (lvl, eta), out = self.q5(st, used, 8000, now)
+            self.assertEqual(eta != '-', predicted, used)
+            self.assertEqual('q5eta' in out, predicted, used)
+            self.assertEqual(lvl, 'bad' if predicted else 'ok', used)
+        (lvl, eta), _ = self.q5(self.q5_state(now, 19, 0.05), 19, 8000, now)
+        self.assertEqual((lvl, eta), ('ok', '-'))
+        # 低于 20% 但已用 ≥ 阈值（th 可调）仍按百分比判 high
+        self.assertEqual(self.t.q5_pace(self.q5_state(now, 19, 0.05), 19, 8000, 10000, now, [10, 15], None),
+                         ('high', '-'))
+
+    def test_q5_recent_pace_only_extrapolates_for_forty_five_minutes(self):
+        """可信时：base = 已用 ÷ max(已过秒数, 1800)，hi = max(近期速率, base)，需要 need = 100 − 已用。
+        hi × 2700 ≥ need → eta = need ÷ hi；否则 eta = 2700 + (need − hi × 2700) ÷ base。"""
+        now, used, left = 1_000_000, 60.0, 10000            # 窗口已过 8000 秒
+        base, need = used / 8000, 40.0
+        cases = (
+            (0.02, need / 0.02),                             # 54 ≥ 40：45 分钟内用完，纯近期速率
+            (0.01, 2700 + (need - 0.01 * 2700) / base),      # 27 < 40：近期速度只外推 45 分钟，其余按窗口均速
+            (0.001, 2700 + (need - base * 2700) / base),     # 近期慢于窗口均速：hi = base，全程均速
+        )
+        for latest, expected in cases:
+            st = self.q5_state(now, used, latest)
+            (lvl, eta), out = self.q5(st, used, left, now)
+            self.assertAlmostEqual(int(out['q5eta']), now + expected, delta=1, msg=latest)
+            self.assertEqual(eta, self.t.dur(expected), latest)
+        # 连续性：恰在分界上两个公式相等
+        edge = need / 2700
+        st = self.q5_state(now, used, edge)
+        self.assertAlmostEqual(int(self.q5(st, used, left, now)[1]['q5eta']), now + 2700, delta=1)
+        # 窗口刚开（已过 < 1800）：分母取 1800
+        st = self.q5_state(now, 30.0, 0.001)
+        (_, _), out = self.q5(st, 30.0, 17000, now)
+        self.assertAlmostEqual(int(out['q5eta']), now + 2700 + (70 - 0.0166667 * 2700) / (30 / 1800), delta=2)
+
+    def test_q5_untrusted_recent_pace_falls_back_to_the_window_average(self):
+        """近期速率不可信（正增量 < 3 次 / 跨度 < 60 秒 / 单次贡献 > 90% / rate() 没值 / 增量落在两个半衰期之外）
+        时只用窗口均速：已用 ÷ 已过秒数，窗口已过 ≥ 1800 秒才有；不报「偏快」。"""
+        now, used, left = 1_000_000, 60.0, 10000
+        avg_eta = 40.0 / (used / 8000)
+        fast = 0.05
+        scenarios = {
+            'two-steps': dict(changes=((60, 1), (0, 1))),
+            'short-span': dict(changes=((50, 1), (20, 1), (0, 1))),
+            'one-dominates': dict(changes=((120, 20), (60, 1), (0, 1))),
+            'cold': dict(t0_age=200),
+            'old-steps': dict(changes=((3700, 1), (3650, 1), (3600, 1))),
+        }
+        for name, kw in scenarios.items():
+            with self.subTest(name):
+                st = self.q5_state(now, used, fast, **kw)
+                (lvl, eta), out = self.q5(st, used, left, now)
+                self.assertNotEqual(eta, 'risk')
+                self.assertAlmostEqual(int(out['q5eta']), now + avg_eta, delta=1, msg='应只按窗口均速')
+        # 可信的同一份追踪器：快速率生效，eta 明显更短
+        (_, eta), out = self.q5(self.q5_state(now, used, fast), used, left, now)
+        self.assertLess(int(out['q5eta']), now + avg_eta - 1000)
+        # 窗口刚开（已过 < 1800 秒）且近期速率不可信：窗口均速不可用，没有预测
+        st = self.q5_state(now, 30.0, 0.05, changes=((60, 1), (0, 1)))
+        (lvl, eta), out = self.q5(st, 30.0, 17000, now)
+        self.assertEqual((lvl, eta, 'q5eta' in out), ('ok', '-', False))
+
+    def test_q5_never_reports_risk_but_day_still_does(self):
+        """q5 不再输出「偏快」；日限额的行为不变（只有近期速率预测用完时先报 risk，满三次正增量且跨一分钟后报倒计时）。"""
+        now = 4400
+        for key in ('q5', 'day'):
+            state = {'trk': {}}
+            for at, value in [(4000, 0), (4390, 5), (4400, 10)]:
+                self.t.track(state, key, value, at)
+            fields = {}
+            if key == 'day':
+                got = self.t.window_pace(state, 'day', 10, 100, 13600, 4400, 1800, True, now, [50, 80], fields)
+                self.assertEqual(got, ('warn', 'risk'))
+            else:
+                self.assertEqual(self.t.forecast(state, 'q5', 10, 18000, now, [50, 80], fields), ('ok', '-'))
+            self.assertEqual(fields, {})
+
+    def test_q5_eta_after_the_reset_is_not_reported_and_urgent_is_bad(self):
+        now = 1_000_000
+        st = self.q5_state(now, 25.0, 0.0001)                 # 慢：均速 25/10000 → 要 30000 秒
+        (lvl, eta), out = self.q5(st, 25.0, 8000, now)
+        self.assertEqual((lvl, eta, 'q5eta' in out), ('ok', '-', False))
+        (lvl, eta), _ = self.q5(self.q5_state(now, 70.0, 0.04), 70.0, 8000, now)   # 30/0.04 = 750 秒 < 1800
+        self.assertEqual((lvl, eta), ('bad', '12m'))
+        (lvl, eta), _ = self.q5(self.q5_state(now, 70.0, 0.0099), 70.0, 8000, now)   # 2700 + (30 − 26.73) ÷ 0.007 ≈ 3170 秒：只提醒
+        self.assertEqual((lvl, eta), ('warn', '52m'))
+        self.assertEqual(self.q5(self.q5_state(now, 100, 0.01), 100, 8000, now)[0], ('bad', '用尽'))
 
     def test_levels(self):
         p, th = self.t.pace, [50, 80]
@@ -993,24 +1262,6 @@ class Format(Base):
                         (999_949_999_999, '999.9B'), (999_950_000_000, '-')):
             self.assertEqual(self.t.fmt(n), want, n)
 
-    def test_usd_tier_boundaries_do_not_add_a_column(self):
-        """取整后的值决定档位：0.996 落在 $1.0/h 档（不是 $1.00/h），9.96 落在 $10/h 档
-        （不是 $10.0/h）——否则跨过档位边界时那一列会多出一位，与 fmt 的「1000k」同类。"""
-        self.assertEqual(self.t.fmt_usd(0.994), '$0.99/h')
-        self.assertEqual(self.t.fmt_usd(0.996), '$1.0/h')
-        self.assertEqual(self.t.fmt_usd(1.0), '$1.0/h')
-        self.assertEqual(self.t.fmt_usd(9.94), '$9.9/h')
-        self.assertEqual(self.t.fmt_usd(9.96), '$10/h')
-        self.assertEqual(self.t.fmt_usd(10.4), '$10/h')
-        self.assertEqual(self.t.fmt_usd(0.125), '$0.13/h')
-        self.assertEqual(self.t.fmt_usd(12.5), '$13/h')
-
-    def test_usd_rounds_the_decimal_text_half_up(self):
-        """按屏幕上的十进制写法舍入：0.995 的二进制浮点略小于 0.995，直接转 Decimal 会落到
-        下一档并舍成 $0.99/h。"""
-        self.assertEqual(self.t.fmt_usd(0.995), '$1.0/h')
-        self.assertEqual(self.t.fmt_usd(0.015), '$0.02/h')
-
     def usage_row(self, mid, stop, inp, out, cw, cr=None):
         """只带给定用量字段的一行；cr=None 表示不写 cache_read_input_tokens。"""
         usage = {'input_tokens': inp, 'output_tokens': out, 'cache_creation_input_tokens': cw}
@@ -1120,7 +1371,7 @@ class Relay(Base):
         self.run_tok(tp, 'r1', 'cost=20')
         db = os.path.join(self.d, 'cc.db')
         self.run_tok(tp, 'r1', f'relay={db}', 'cost=99')
-        self.assertEqual(self.state('r1')['trk']['cost']['lv'], 20)
+        self.assertEqual(Decimal(self.state('r1')['turn']['last']), 20, '读库失败时不能改喂 stdin 费用')
         self.make_db(now)
         with contextlib.closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("insert into proxy_request_logs values('session:new', 'r1', 'p', 'codex', "
@@ -1139,15 +1390,15 @@ class Relay(Base):
         self.assertAlmostEqual(float(out[IDX['rcost']]), 30 + (1000 * 5 + 100 * 25) / 1e6, places=6,
                                msg='早于库内最早记录的消息不应再自算')
         st = self.state('r1')
-        self.assertEqual(st['trk']['cost']['ep'], 'ledger')
-        # 读库失败时不把 stdin 费用喂进追踪器
+        self.assertEqual(st['turn']['ep'], 'ledger')
+        # 读库失败时不把 stdin 费用喂进本轮花费的记录
         os.rename(db, db + '.bak')
         with open(db, 'w') as f:
             f.write('not a db')
         self.run_tok(tp, 'r1', f'relay={db}', 'cost=999')
         st = self.state('r1')
-        self.assertEqual(st['trk']['cost']['ep'], 'ledger')
-        self.assertLess(st['trk']['cost']['lv'], 100)
+        self.assertEqual(st['turn']['ep'], 'ledger')
+        self.assertLess(Decimal(st['turn']['last']), 100)
 
     def test_session_logged_message_is_not_counted_twice(self):
         """会话日志已入账（request_id = 'session:<message.id>'）的消息要移出未入账集合，
@@ -1485,27 +1736,29 @@ class Relay(Base):
         self.assertNotIn('inf', ' '.join(out), '费用字段里出现了 inf')
         self.assertEqual(out[IDX['rtoday']], '-', '汇总 SUM 溢出被当成 0')
 
-    def test_unreadable_db_hides_rate_instead_of_freezing_it(self):
-        """库读不了时追踪器停在上一次账本读数：不能把那个旧速率当现值输出（bash 侧每轮都
-        刷新 .ts，陈旧判据拦不住它）。"""
+    def test_unreadable_db_hides_turn_instead_of_freezing_it(self):
+        """库读不了时本轮花费的记录停在上一次账本读数：不能把旧差额当现值输出（bash 侧每轮都
+        刷新 .ts，陈旧判据拦不住它）；也不能改喂 stdin 费用（两种口径不能相减）。"""
         now = int(time.time())
         db = self.make_db(now)
         tp = self.write('fz.jsonl', [line('m1', 1, 1, 'end_turn')])
-        self.run_tok(tp, 'fz', f'relay={db}', 'cost=10')
-        p = os.path.join(self.d, 'claude-statusline-fz.json')
+        self.run_tok(tp, 'fz', f'relay={db}', 'pid=a')               # 记下起点（账本金额 30，不是 0：本轮不显示）
         st = self.state('fz')
-        st['trk']['cost'] = {'ew': 0.001, 'lt': now - 60, 'lv': 0.0, 't0': now - 10800, 'ep': 'ledger'}
-        with open(p, 'w') as f:
+        self.assertEqual((type(st['turn']['last_un']), st['turn']['last_un']), (int, 0), '没有候选消息时不确定数是整数 0')
+        st['turn']['t'] -= 30                                         # 新账单的时间要落在上次采样之后
+        with open(os.path.join(self.d, 'claude-statusline-fz.json'), 'w') as f:
             json.dump(st, f)
-        out = self.fields(self.run_tok(tp, 'fz', f'relay={db}', 'cost=10').stdout)
-        self.assertNotEqual(out[IDX['rate']], '-', '前提：库可读时这个追踪器给得出速率')
-        with open(p, 'w') as f:
-            json.dump(st, f)
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("insert into proxy_request_logs values('r2', 'fz', 'p', 'claude', 'proxy', "
+                         "200, ?, 1, 1, 0, 0, '4')", (now,))
+        out = self.fields(self.run_tok(tp, 'fz', f'relay={db}', 'pid=b').stdout)
+        self.assertEqual(out[IDX['turn']], '4.0000', '前提：库可读时给得出本轮花费')
         os.rename(db, db + '.bak')
         with open(db, 'w') as f:
             f.write('not a db')
-        out = self.fields(self.run_tok(tp, 'fz', f'relay={db}', 'cost=10').stdout)
-        self.assertEqual(out[IDX['rate']], '-', '读库失败时输出了冻结的旧速率')
+        out = self.fields(self.run_tok(tp, 'fz', f'relay={db}', 'pid=b', 'cost=999').stdout)
+        self.assertEqual(out[IDX['turn']], '-', '读库失败时输出了冻结的旧差额')
+        self.assertLess(Decimal(self.state('fz')['turn']['last']), 100, '读库失败时改喂了 stdin 费用')
 
     def test_db_path_with_url_metacharacters_stays_read_only(self):
         """库路径拼进 URI：# / ? 会截断 mode=ro，SQLite 改以读写方式打开截断后的路径（约束 7）。"""
@@ -2185,11 +2438,17 @@ class QuotaShare(Base):
         return os.path.join(self.d, f'claude-sl-quota-{r7 or self.r7}.cache')
 
     def shared(self, r7=None):
+        """共享文件的第一行（含换行）；第二行的追踪器见 shared_tracker。"""
         try:
             with open(self.path(r7)) as f:
-                return f.read()
+                return f.readline()
         except FileNotFoundError:
             return None
+
+    def shared_tracker(self, r7=None):
+        """共享文件第二行解析出的追踪器；没有或不合法返回 None。"""
+        res = self.t.read_quota_file(self.path(r7))
+        return res[3] if res else None
 
     def put_shared(self, text, r7=None):
         with open(self.path(r7), 'w') as f:
@@ -2330,10 +2589,11 @@ class QuotaShare(Base):
         self.assertTrue(os.path.isdir(self.path()))
 
     def test_unchanged_value_does_not_rewrite_the_file(self):
-        self.go('A', q5=24, q7=40)
+        """没有 5h 读数时没有追踪器要更新，第一行也没变：不重写（有 5h 读数时追踪器每次都在前进，会重写）。"""
+        self.go('A', q7=40)
         os.utime(self.path(), (1, 1))
-        self.go('A', q5=24, q7=40)
-        self.go('B', q5=20, q7=30)                              # 第一次见到较小：共享值不变
+        self.go('A', q7=40)
+        self.go('B', q7=30)                                     # 第一次见到较小：共享值不变
         self.assertEqual(os.stat(self.path()).st_mtime, 1, '值没变也重写了文件')
 
     def test_concurrent_helpers_do_not_lose_the_newer_value(self):
@@ -2386,6 +2646,160 @@ class QuotaShare(Base):
         self.assertEqual(self.shared(), f'{self.r5}\t29.499\t99.999\n')
         self.go('A', q5=29.5, q7=0.00001)
         self.assertEqual(self.shared().split('\t')[1], '29.5')
+
+    # ── 5h 追踪器共享（共享文件第二行）──────────────────────────────────────
+
+    def merge(self, st, now, q5, q7=None):
+        """进程内跑一次 quota_effective（now 可指定），返回有效值。"""
+        kv = {'q5': f'{q5},{self.r5}', 'q7': f'{q7 if q7 is not None else q5 + 16},{self.r7}'}
+        return self.t.quota_effective(st, kv, now)
+
+    def refresh(self, sid, now, q5, q7):
+        """进程内跑一次 main（time.time 固定为 now），返回助手输出的键值。"""
+        argv = ['tok', self.tp, sid, f'q5={q5},{self.r5}', f'q7={q7},{self.r7}']
+        with mock.patch.object(sys, 'argv', argv), mock.patch.object(self.t.time, 'time', return_value=now), \
+                mock.patch.object(self.t, 'emit') as emit:
+            self.t.main()
+        return dict(l.split('=', 1) for l in emit.call_args.args[0] if '=' in l)
+
+    def test_two_sessions_alternating_share_one_tracker_and_agree(self):
+        """用户裁定：各会话各带一个 EWMA 追踪器，新起算的追踪器除以很小的 w，5% 就报 out 2h28m 而别的会话不报。
+        共享追踪器：A 一路涨、B 空闲（stdin 一直是 40），交替刷新；每次之后会话里的追踪器与文件里的一致，
+        最后同一时刻两边的 q5 等级 / 倒计时 / 绝对时刻完全相同。"""
+        t0 = int(time.time())
+        st = {'A': {'trk': {}}, 'B': {'trk': {}}}
+        raws = {'A': 40, 'B': 40}
+        for k in range(10):
+            sid = 'AB'[k % 2]
+            if sid == 'A':
+                raws['A'] += 2
+            self.merge(st[sid], t0 + 50 * k, raws[sid])
+            self.assertEqual(st[sid]['trk']['q5'], self.shared_tracker(), f'第 {k} 次：会话追踪器与共享文件不一致')
+        end = t0 + 50 * 10
+        self.merge(st['A'], end, raws['A'])
+        self.merge(st['B'], end, raws['B'])
+        results = []
+        for sid in 'AB':
+            used, reset, _ = self.merge(st[sid], end, raws[sid])['q5']
+            fields = {}
+            results.append((self.t.forecast(st[sid], 'q5', used, reset, end, [50, 80], fields), fields))
+        self.assertEqual(results[0], results[1])
+        self.assertNotEqual(results[0][0][1], '-', '前提：近期速率可信、已用 ≥ 20% 时应有预测')
+        self.assertEqual(st['A']['trk']['q5'], st['B']['trk']['q5'])
+
+    def test_main_alternating_refreshes_report_the_same_q5_eta(self):
+        """端到端（main）：A 涨、B 空闲，交替刷新；同一时刻 A、B 的 q5lv / q5out / q5eta 一样。"""
+        t0 = int(time.time())
+        for k in range(10):
+            sid = 'AB'[k % 2]
+            self.refresh(sid, t0 + 50 * k, 40 + 2 * (k // 2 + 1) if sid == 'A' else 40, 60)
+        end = t0 + 500
+        a = self.refresh('A', end, 50, 60)
+        b = self.refresh('B', end, 40, 60)
+        for key in ('q5lv', 'q5out', 'q5eta'):
+            self.assertIn(key, a)
+            self.assertEqual(a[key], b[key], key)
+
+    def test_each_refresh_feeds_the_five_hour_tracker_exactly_once(self):
+        """共享时在锁里喂一次，不能再喂会话自己的；不能共享时（没有 7d）照旧只喂会话的那一个。"""
+        real = self.t.track
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                calls = []
+
+                def spy(st, key, *a, **kw):
+                    calls.append(key)
+                    return real(st, key, *a, **kw)
+                argv = ['tok', self.tp, f'once{shared}', f'q5=40,{self.r5}'] + ([f'q7=50,{self.r7}'] if shared else [])
+                with mock.patch.object(sys, 'argv', argv), mock.patch.object(self.t, 'track', spy), \
+                        mock.patch.object(self.t, 'emit'):
+                    self.t.main()
+                self.assertEqual(calls.count('q5'), 1)
+                self.assertEqual(self.state(f'once{shared}')['trk']['q5']['lv'], 40)
+        self.assertIsNotNone(self.shared_tracker())
+
+    def test_unshared_session_keeps_its_own_tracker(self):
+        """没有 7d：不建共享文件，追踪器就是会话自己的（行为同此前）。"""
+        st = {'trk': {}}
+        kv = lambda v: {'q5': f'{v},{self.r5}'}
+        for k, v in enumerate((40, 42, 44)):
+            self.t.quota_effective(st, kv(v), 1000 + 30 * k)
+        self.assertEqual([c[1] for c in st['trk']['q5']['changes']], [2, 2])
+        self.assertEqual([f for f in os.listdir(self.d) if 'quota' in f], [])
+
+    def test_tracker_time_slightly_ahead_is_the_same_instant(self):
+        """别的会话在本进程等锁 / 扫描期间写入，共享追踪器的 lt 可能比本进程的 now 晚几秒：当作同一时刻，
+        不重置（track 对 now < lt 一律重置）；超过 QUOTA_SKEW 的倒退才是时钟回拨，照旧重置。"""
+        t0 = int(time.time())
+        a = {'trk': {}}
+        for k, v in enumerate((40, 42, 44)):
+            self.merge(a, t0 + 30 * k, v)
+        before = self.shared_tracker()
+        self.assertEqual((before['t0'], before['lt']), (t0, t0 + 60))
+        self.assertEqual(len(before['changes']), 2)
+        b = {'trk': {}}
+        self.merge(b, t0 + 60 - self.t.QUOTA_SKEW, 44)
+        after = self.shared_tracker()
+        self.assertEqual((after['t0'], after['lt'], after['changes']), (t0, t0 + 60, before['changes']))
+        self.assertEqual(b['trk']['q5'], after)
+        self.merge(b, t0 + 60 - self.t.QUOTA_SKEW - 1, 44)
+        rolled = self.shared_tracker()
+        self.assertEqual((rolled['t0'], rolled['lt'], rolled['changes']), (t0 + 49, t0 + 49, []))
+
+    def test_corrupt_second_line_leaves_the_first_line_usable(self):
+        """第二行按不可信数据处理，坏了按没有：第一行照用、追踪器重建、坏行被好内容替换。
+        第一行格式不变，旧版助手与 bash 侧只读它。"""
+        now = int(time.time())
+        good = {'ew': 0.001, 'lt': now - 10, 'lv': 30.0, 't0': now - 400, 'ep': self.r5, 'changes': [[now - 50, 2.0]]}
+        ok = self.t.quota_tracker_text(good)
+        bad = {
+            'garbage': 'garbage', 'keys': '{"ew":1}', 'extra-key': ok[:-1] + ',"x":1}', 'nan': ok.replace('0.001', 'NaN'),
+            'long': '{"x":"' + '9' * 2000 + '"}', 'extra-line': ok + '\nmore', 'percent': ok.replace('30.0', '130.0'),
+            'negative-step': ok.replace('2.0', '-2.0'), 'order': ok.replace(f'"lt":{now - 10}', f'"lt":{now - 500}'),
+            'too-many-steps': ok.replace('"ch":[[', '"ch":[' + '[1,1],' * 9 + '['), 'deep': '[' * 500,
+            'type': ok.replace('"ew":0.001', '"ew":"0.001"'), 'nonascii': ok + '\u00e9',
+        }
+        self.assertIsNotNone(self.t.quota_tracker_parse(ok), '前提：好的追踪器能解析')
+        for name, text in bad.items():
+            with self.subTest(name):
+                self.put_shared(f'{self.r5}\t30\t46\n{text}\n')
+                self.assertIsNone(self.shared_tracker())
+                out = self.go('C', q5=24, q7=40)                   # 刚启动、读数偏旧：第一行的 30 胜出
+                self.assertEqual(out['q5raw'], f'24,{self.r5}')
+                self.assertEqual(self.shared(), f'{self.r5}\t30\t46\n')
+                self.assertEqual(self.state('C')['trk']['q5']['lv'], 30)
+                fixed = self.shared_tracker()
+                self.assertIsNotNone(fixed, '坏的第二行没有被好内容替换')
+                self.assertEqual(fixed, self.state('C')['trk']['q5'])
+                self.assertEqual(fixed['changes'], [])
+        self.put_shared(f'{self.r5}\t30\t46\n{ok}\n')
+        self.assertEqual(self.shared_tracker(), good)
+        self.assertEqual(self.t.quota_tracker_parse(self.t.quota_tracker_text(good)), good)
+
+    def test_oversized_file_keeps_only_the_first_line(self):
+        self.put_shared(f'{self.r5}\t30\t46\n' + 'x' * 5000)
+        self.assertIsNone(self.shared_tracker())
+        res = self.t.read_quota_file(self.path())
+        self.assertEqual(res[:3], (self.r5, Decimal(30), Decimal(46)))
+
+    def test_first_line_format_is_unchanged_when_a_tracker_is_stored(self):
+        """旧版助手只读第一行（读 65 字节、按换行切）、bash 侧 read -n 65 到换行为止：带第二行的文件对它们不变。"""
+        self.go('A', q5=24.5, q7=40)
+        with open(self.path(), 'rb') as f:
+            raw = f.read()
+        first, second, rest = raw.split(b'\n')
+        self.assertEqual((first, rest), (f'{self.r5}\t24.5\t40'.encode(), b''))
+        self.assertTrue(second.startswith(b'{'))
+        self.assertLessEqual(len(raw), self.t.QUOTA_FILE_MAX)
+
+    def test_tracker_of_another_window_is_not_reused(self):
+        """5h 窗口换了（重置时刻变）：追踪器按 ep 重新起算，不把旧窗口的增量带进来。"""
+        self.go('A', q5=40, q7=50)
+        self.go('A', q5=44, q7=52)
+        new5 = self.r5 + 5 * 3600
+        self.go('B', q5=3, q7=53, r5=new5)
+        trk = self.shared_tracker()
+        self.assertEqual((trk['ep'], trk['lv'], trk['changes']), (new5, 3, []))
 
 
 class TokenProtocol(unittest.TestCase):

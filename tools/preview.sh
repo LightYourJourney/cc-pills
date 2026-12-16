@@ -32,9 +32,9 @@ now=$(date +%s)
 # 场景：名称|ctx%|ctx token|5h%|7d%|cache 剩余秒（cold = 已冷）|Claude 状态|假 token 缓存（空格分隔的 键=值，键见
 # statusline-tokens.py 的 FIELDS）
 SCENES=(
-  "常态|35|350000|20|40|3000|none|in=118M out=736k rate=\$4.9/h comp=1 q5lv=ok q7lv=ok hit=98.2 msgs=517"
-  "截图（5h 将提前用完、7d 88%）|18|175000|58|88|3500|none|in=118M out=736k rate=\$13/h comp=1 q5lv=warn q5out=2h00m q7lv=high q7out=16h21m hit=98.6 msgs=517"
-  "告警（ctx 96%、5h 82%、7d 97%、cache 已冷、Claude major）|96|960000|82|97|cold|major|in=118M out=736k rate=\$24/h comp=1 q5lv=warn q5out=36m q7lv=bad q7out=3h42m hit=98.6 msgs=517"
+  "常态|35|350000|20|40|3000|none|in=118M out=736k turn=1.8400 comp=1 q5lv=ok q7lv=ok hit=98.2 msgs=517"
+  "截图（5h 将提前用完、7d 88%）|18|175000|58|88|3500|none|in=118M out=736k turn=3.2100 comp=1 q5lv=warn q5out=2h00m q7lv=high q7out=16h21m hit=98.6 msgs=517"
+  "告警（ctx 96%、5h 82%、7d 97%、cache 已冷、Claude major）|96|960000|82|97|cold|major|in=118M out=736k turn=6.5000 comp=1 q5lv=warn q5out=36m q7lv=bad q7out=3h42m hit=98.6 msgs=517"
 )
 RENDERER=$SRC/statusline-command.sh
 facts=$(CLAUDE_SL_TMP="$work" "$BASH" "$RENDERER" --facts </dev/null) || exit 1

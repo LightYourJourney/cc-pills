@@ -4,6 +4,7 @@
 用法：statusline-tokens.py <transcript_path> <session_id> [key=value ...]
       statusline-tokens.py --provider-state <cc-switch.db>   诊断探针，见 provider_probe
   cost=<美元>            stdin cost.total_cost_usd（订阅模式的等价价值；中转站无账本时的回落）
+  pid=<提问 ID>          stdin prompt_id（只收 [A-Za-z0-9_-]{1,64}，否则按没有；本轮花费的切换依据，见 2）
   q5=<已用%>,<resets_at>  5 小时额度（rate_limits.five_hour）；本会话的 5h 窗口已过期时传 q5=expired（见 7）
   q7=<已用%>,<resets_at>  7 天额度（rate_limits.seven_day）
   sp=<已用%>,<resets_at>,<period>  网关花费限额（rate_limits.spend_limit；period = daily|weekly|monthly）
@@ -19,10 +20,10 @@
   1. session 累计 总输入/输出 tokens：主 transcript + <sid>/subagents/*.jsonl +
      <sid>/subagents/workflows/*/*.jsonl（与 CC Switch 的会话归属一致，subagent 计入）；
      总输入 = input + cache 读 + cache 写。
-  2. 花费速率 $/h：对费用逐次采样做时间加权 EWMA（半衰期 1200s，偏差校正同 Adam——
-     不校正时恒定 $12/h 跑满 20 分钟只显示 $8.8/h）。半衰期从 600s 提到 1200s：实测单笔
-     大请求会让 600s 读数一分钟内跳 $14，1200s 把最大跳变压到 $7、超 $8 的跳变归零
-     （滑动窗口反而更跳：单笔花费进出窗口即阶跃）。
+  2. 本轮花费 turn（12-16，取代 $/h）：从用户发出当前提问起累计的花费 = 当前会话金额 − 本轮起点金额。
+     起点按 pid（stdin 的 prompt_id）切换：见到新的 prompt_id，起点取「上次见到的金额」（见 turn_update 的规则：
+     金额回落、历史补记 / 调价平移起点，口径变了丢记录，本轮新增的未定价 / 不确定消息隐藏）。状态存在断点的可选键
+     st['turn']，读不出按没有，不升 STATE_V。订阅用 stdin 费用（口径 stdin），中转站用账本 / 本地计价的会话金额。
   3. 主对话 compact 次数（主 transcript 的 system/compact_boundary 且非 sidechain）。
   4. 默认对本会话去重用量按模型逐笔估价，本地自然日合计跨项目按消息 ID 去重。
      内置价：Claude（2026-12-14 核对）与 DeepSeek 官方价（2026-12-16 核对，UTC 工作日高峰 / 平时分价，
@@ -42,8 +43,8 @@
      '_session' 是 CC Switch 给会话日志的哨兵（session_usage.rs），无法可靠归属供应商；
      上游的日限额检查同样不把它算进任何供应商。没有 / 多个 is_current 或限额值无效时
      隐藏日限额项与预测——未知不能当 0。供应商切换时 day 追踪器按 provider_id 重置。
-     $/h 的追踪器按来源（账本 / stdin）分 epoch；中转站模式下没追平或读库失败时不再改喂
-     stdin 费用——两种口径共用一个追踪器，切换一次即虚报几百美元每小时。
+     本轮花费的记录按口径（账本 / stdin / 本地计价键）分 ep；中转站模式下没追平或读库失败时不再改喂
+     stdin 费用——两种口径的金额不能相减，口径一变就丢记录、等下一次提问。
   5. 额度节奏（5h / 7d / 中转站日限额 / 网关花费限额）：速率取「窗口均速 = 已用 ÷ 窗口已过
      时长」与「近期速率 = 已用量的 EWMA 斜率」中的较大者（偏保守），得预计用完倒计时
      eta = 剩余额度 ÷ 速率；eta 超过距重置时长 left（重置前用不完）时视为没有 eta。
@@ -54,7 +55,10 @@
      两种速率都不可得时只按已用 ≥ th[1] 判 high。已用 ≥ 100%（用尽）一律判 bad、
      用完倒计时写「用尽」。
      中转站日限额的窗口均速 = 当前供应商可归属今日 ÷ 自零点以来时长；网关日限额仍用
-     网关上报的百分比。日限额的速率不并本会话 $/h（可能来自其它供应商 / '_session'）。
+     网关上报的百分比。日限额的速率只看自己的追踪器（会话费用可能来自其它供应商 / '_session'）。
+     例外：5h 另有一套更保守的规则（12-16，见 q5_pace）：已用 < 20% 不预测；近期速率可信（最近两个半衰期内正增量 ≥ 3 次、
+     跨度 ≥ 60 秒、单次贡献 ≤ 90%、rate() 有值）才用，且只外推 45 分钟、之后按窗口均速（分母至少 1800 秒）；不可信只用窗口均速；
+     不输出 risk（「偏快」）。5h 追踪器由各会话共享（见 7）。
      例外：7d 只用窗口均速，且窗口过满 1 天才外推——周窗口有昼夜节律，开窗头几小时按
      24h 连续外推一整周会系统性高估（实测：开窗 6.9h 用 30% 即被判「16 小时后用完」）。
 
@@ -68,11 +72,13 @@
      docs/DECISIONS.md），追踪器与 forecast / window_pace 一律用合并后的有效值与有效重置时刻。没有合法的未过期
      7d 重置时刻、拿不到锁、读写失败时静默用 raw。输出另带本轮见到的 raw（q5raw / q7raw，原文「已用,重置时刻」），
      渲染侧据此判断 stdin 是否比缓存新。断点里的可选键 qraw 记着本会话上一次见到的 raw。
+     共享文件的第二行（可选，JSON）存 5h 追踪器：quota_effective 持锁时读它、用有效值 track、写回并复制进 st['trk']['q5']，
+     各会话的近期速率因此一致。第一行格式不变；第二行坏了（形状 / 数值 / 长度）按没有。
 
 输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个 FIELDS 指标；拿不到的指标整行不写（不用占位符）。
 bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一行；首行与它的 TOK_V 不符（别的
 版本写的缓存）则整份不读。各键：
-  in / out 总输入、输出    rate $/h    comp compact 次数    hit 命中率%（一位小数）    msgs 消息数
+  in / out 总输入、输出    turn 本轮花费（十进制，写法同 rcost）    comp compact 次数    hit 命中率%（一位小数）    msgs 消息数
   hit0 命中率%（整数，紧凑写法用）    hitpart=1 命中率只含上报完整的消息
   q5lv q5out / q7lv q7out / dlv dout / splv spout   5h、7d、中转站日限额、网关花费限额的等级与用完倒计时
   rcost 中转站会话花费    runpriced 未计价消息数    rtoday 中转站今日    rlimit 日限额
@@ -158,12 +164,19 @@ PROXY_DEDUP_WINDOW = 600      # 与 CC Switch SESSION_PROXY_DEDUP_WINDOW_SECONDS
 TAIL_AGE = 30 * 86400         # 仅约束自算尾部。已入账的明细照常计入。
 
 # 各追踪器：(EWMA 半衰期秒, 预热秒)
-TRACK = {'cost': (1200, 120), 'q5': (900, 300), 'day': (600, 120), 'sp': (900, 300)}
+TRACK = {'q5': (900, 300), 'day': (600, 120), 'sp': (900, 300)}
 # 额度窗口：(窗口秒数, 窗口均速至少需已过的秒数, 是否并用近期速率)
 WINDOW = {'q5': (18000, 1800, True), 'q7': (604800, 86400, False)}
 # 网关花费限额按 period 取窗口（月按 UTC 自然月）；日限额并用近期速率，周 / 月同 7d 只用窗口均速
 SP_WINDOW = {'daily': (86400, 1800, True), 'weekly': (604800, 86400, False),
              'monthly': (None, 86400, False)}
+# 5h 预测（12-16）：已用低于此（%）不预测；近期速率可信需 Q5_STEPS 次正增量、跨度 ≥ Q5_SPAN 秒；
+# 近期速率只外推 Q5_HORIZON 秒（45 分钟），之后按窗口均速（分母至少 Q5_AVG_MIN 秒）
+Q5_MIN_USED = 20
+Q5_STEPS = 3
+Q5_SPAN = 60
+Q5_HORIZON = 2700
+Q5_AVG_MIN = 1800
 # 预计用完倒计时短于此值即判 bad（「很快用完」）
 URGENT = {'q5': 1800, 'q7': 21600, 'day': 3600, 'sp': 3600}
 EXHAUSTED = '用尽'            # 已用 ≥ 100% 时的「用完倒计时」段
@@ -187,7 +200,7 @@ U_MODEL, U_IN, U_OUT, U_CR, U_CW, U_CW1, U_TS, U_INCOMPLETE = range(8)
 # 状态文件的临时名：落在 .claude-sl-* 下，被杀进程的遗留由主栏每日清理收走
 TMP_PREFIX = '.claude-sl-state.'
 # 输出的键（各自一行「键=值」）；bash 侧的 TOK_MAP 要认全这些键，由 tests/test_tokens.py 的契约测试守护
-FIELDS = ('in', 'out', 'rate', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
+FIELDS = ('in', 'out', 'turn', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
           'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0',
           'q5reset', 'q7reset', 'spwindow', 'rdate', 'rglobal', 'runcertain', 'q5eta', 'q7eta', 'deta', 'speta',
           'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate', 'hitpart', 'q5raw', 'q7raw')
@@ -209,15 +222,6 @@ def fmt(n):
         return str(n)
     whole, tenth = divmod((n + scale // 2) // scale, 10)
     return f'{whole}.{tenth}{unit}' if tenth else f'{whole}{unit}'
-
-
-def fmt_usd(r):
-    # 与屏幕上的美元金额同样按十进制四舍五入，先定档，再按最终精度舍入一次。
-    value = Decimal(str(r))
-    places = 2 if value < Decimal('0.995') else 1 if value < Decimal('9.95') else 0
-    with localcontext() as ctx:
-        ctx.rounding = ROUND_HALF_UP
-        return f'${value:.{places}f}/h'
 
 
 def ledger_amount(value):
@@ -511,8 +515,7 @@ def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
     record_blocks(fs, raw)
 
     origin = hashlib.sha256(os.fsencode(path)).hexdigest() if track_unl else None
-    tracker = st['trk'].get('cost') if track_unl and day is None else None
-    cost_after = int(tracker['lt']) if tracker else None
+    cost_after = turn_since(st) if track_unl and day is None else None
     for line in raw.split(b'\n'):
         # 只丢坏行。解析完成前不修改状态，否则异常会卡住持久化游标。
         try:
@@ -1008,21 +1011,22 @@ def fresh_amount(st, mid, last, now, quote):
 
 
 def local_ledger(st, now, day, prices, budget, scan_budget, category=None):
-    last = int(st.get('trk', {}).get('cost', {}).get('lt', now))
+    last = turn_since(st, now)
     total = fresh = Decimal(0)
     unpriced, known = st['anonymous'], 0
-    uncertain = False
+    uncertain = 0
 
     def quote(row):
         return local_quote(row, prices)[0]
 
     for mid, row in st['unl'].items():
         amount, estimated_price = local_quote(row, prices)
-        uncertain |= bool(row[U_INCOMPLETE]) or row[U_TS] < 0
+        unsure = bool(row[U_INCOMPLETE]) or row[U_TS] < 0
         if amount is None:
             unpriced += 1
+            uncertain += unsure
             continue
-        uncertain |= estimated_price
+        uncertain += unsure or estimated_price
         known += 1
         total += amount
         fresh += fresh_amount(st, mid, last, now, quote)
@@ -1036,7 +1040,7 @@ def local_ledger(st, now, day, prices, budget, scan_budget, category=None):
         if budget and today is not None and today >= budget:
             alert = 'reached' if reliable >= budget else 'possible'
         budget = None
-    return dict(cost=total, fresh=fresh, uncertain=uncertain, unpriced=unpriced,
+    return dict(cost=total, fresh=fresh, uncertain=bool(uncertain), uncertain_n=uncertain, unpriced=unpriced,
                 today_global=today, today_cur=today if budget else None, limit=budget,
                 provider_id='local', unknown=bool(unpriced and not known), partial=partial, alert=alert, state=state,
                 category=category)
@@ -1339,7 +1343,7 @@ def reconcile(ledger, sid, rows):
     每轮从同一快照重放，账单延迟写入、删除或换库都不依赖上轮判定。
     """
     if not rows:
-        return {}, False
+        return {}, 0
     signatures = {tuple(e[U_IN:U_CW+1]) for e in rows.values()}
     proxies = defaultdict(list)
     exact = set()
@@ -1356,12 +1360,12 @@ def reconcile(ledger, sid, rows):
 
     groups = defaultdict(list)
     tail = {}
-    uncertain = False
+    uncertain = 0                              # 不确定的消息数（本轮花费只看新增的）
     for mid, e in rows.items():
         if mid in exact:
             continue
         if e[U_TS] < 0 or e[U_INCOMPLETE]:
-            uncertain = True
+            uncertain += 1
             tail[mid] = e
         else:
             groups[tuple(e[U_IN:U_CW+1])].append((e[U_TS], mid))
@@ -1380,7 +1384,7 @@ def reconcile(ledger, sid, rows):
             else:
                 tail[mid] = rows[mid]
                 if mid in unidentified or (loose and loose[0] <= high) or (previous is not None and previous >= low):
-                    uncertain = True
+                    uncertain += 1
     return tail, uncertain
 
 
@@ -1396,7 +1400,7 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
     rows = {mid: e for mid, e in rows.items() if e[U_TS] < 0 or e[U_TS] >= now - TAIL_AGE}
     unl, uncertain = reconcile(ledger, sid, rows)
     cost, unpriced = Decimal(0), st.get('anonymous', 0)
-    last = int(st.get('trk', {}).get('cost', {}).get('lt', now))
+    last = turn_since(st, now)
     fresh = Decimal(0)
     for amount, used, stamp in ledger.session_amounts(sid):
         cost += amount
@@ -1428,7 +1432,8 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
         'estimate': has_estimate,
         'estimated_today': bool(tail_today),
         'fresh': fresh,
-        'uncertain': uncertain,
+        'uncertain': bool(uncertain),
+        'uncertain_n': uncertain,
         'unpriced': int(unpriced),
         'today_global': today_global,
         'today_cur': cur,
@@ -1441,18 +1446,17 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
 
 
 def track(st, key, value, now, epoch=None):
-    """把 value 并入 key 追踪器的 EWMA 斜率。所属窗口（epoch）变化、时钟回拨或 value 回落过半时
-    重新起算；小幅回落（/restart 后 Claude Code 重算费用，实测会略降）只挪基准、不重置——
-    此前任何回落都重置，重启后 $/h 要重新预热。"""
+    """把 value 并入 key 追踪器的 EWMA 斜率。所属窗口（epoch）变化、时钟回拨、超过 900 秒没有采样或
+    value 回落过半时重新起算；小幅回落只挪基准、不重置。"""
     if not (num(value) and value >= 0 and num(now)):
         return
     hl = TRACK[key][0]
     t = st['trk'].get(key)
     if (t is None or t.get('ep') != epoch or value < t['lv'] * RESET_DROP
-            or now < t['t0'] or now < t['lt'] or (key != 'cost' and now - t['lt'] > 900)):
+            or now < t['t0'] or now < t['lt'] or now - t['lt'] > 900):
         st['trk'][key] = {'ew': 0.0, 'lt': now, 'lv': value, 't0': now, 'ep': epoch, 'changes': []}
         return
-    if key != 'cost' and now > t['lt']:
+    if now > t['lt']:
         # 单次突增不足以代表趋势。仅保留最近两个半衰期内的八次正增量。
         changes = t.get('changes', [])
         if value > t['lv']:
@@ -1482,6 +1486,93 @@ def rate(st, key, now):
         return None
     r = t['ew'] / w
     return r if math.isfinite(r) and r >= 0 else None
+
+
+# ── 本轮花费（12-16 用户裁定，取代 $/h；docs/DECISIONS.md「费用胶囊：本轮花费」）──────────────
+# 断点里的可选键 st['turn']（不升 STATE_V：读不出按没有）：从用户发出当前提问起累计的花费。
+#   id 提问 ID（stdin 的 prompt_id，首次提问前没有）  base 本轮起点金额（None = 中途接手、无法归属）
+#   last 上次见到的金额  t 上次采样时刻  ep 金额口径（stdin / ledger / 本地计价键，变了就丢掉记录）
+#   last_up / last_un 上次见到的未定价 / 不确定消息数  base_up / base_un 本轮起点时的计数
+TURN_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
+TURN_AMOUNT = re.compile(r'-?[0-9]{1,13}(\.[0-9]{1,40})?')
+TURN_MAX = Decimal(10) ** 12                 # 金额上界：超过的不是可信的美元数
+TURN_Q = Decimal('0.000000000001')           # 断点里的金额保留 12 位小数
+TURN_KEYS = {'id', 'base', 'last', 't', 'ep', 'last_up', 'last_un', 'base_up', 'base_un'}
+
+
+def turn_amount(text):
+    """断点里的金额文本 → Decimal；形状不对或超界返回 None。"""
+    if not (isinstance(text, str) and TURN_AMOUNT.fullmatch(text)):
+        return None
+    value = Decimal(text)
+    return value if abs(value) < TURN_MAX else None
+
+
+def valid_turn(r):
+    """st['turn'] 的结构校验：认不出就按没有（磁盘数据不可信，约束 9）。"""
+    return (isinstance(r, dict) and r.keys() == TURN_KEYS
+            and (r['id'] is None or (isinstance(r['id'], str) and TURN_ID.fullmatch(r['id'])))
+            and (r['base'] is None or turn_amount(r['base']) is not None)
+            and turn_amount(r['last']) is not None
+            and num(r['t']) and 0 <= r['t'] < TOK_MAX
+            and isinstance(r['ep'], str) and 0 < len(r['ep']) <= 128 and utf8_ok(r['ep'])
+            and all(nn_int(r[k]) and r[k] < TOK_MAX for k in ('last_up', 'last_un', 'base_up', 'base_un')))
+
+
+def turn_since(st, default=None):
+    """上次采样时刻（整数秒；本轮新增的账本变动只看它之后的）；没有可用记录返回 default。"""
+    r = st.get('turn')
+    return int(r['t']) if valid_turn(r) else default
+
+
+def turn_update(st, pid, cur, epoch, now, fresh=None, unpriced=0, uncertain=0):
+    """更新 st['turn'] 并返回本轮花费（Decimal）；本轮没有可信的差额时返回 None（隐藏）。
+    cur = 当前会话金额；fresh = 其中本次采样区间内新发生的部分（账本 / 本地计价才有，stdin 费用没有）；
+    unpriced / uncertain = 当前未定价 / 不确定的消息数。规则：
+      - 见到新的 prompt_id：起点 = 上次见到的金额（不是当前金额：没设 refreshInterval 时第一帧已含首个响应的花费）。
+      - 没有旧记录：当前没有 prompt_id 就记下金额；有 prompt_id 时只有当前金额为 0 才能以 0 为起点，
+        否则本轮不显示、等下一次提问（中途接手的会话无法归属）。
+      - 金额回落（重启后重算）：起点随之平移，已算出的本轮花费不变。
+      - 历史补记、调价（cur − fresh 高于上次金额的部分）：平移起点，不算进本轮。
+      - 口径 ep 变了：丢掉记录。
+      - 本轮新增的未定价 / 不确定消息：隐藏（差额偏低）；以前就有的不影响。
+    没有 prompt_id 的记录不显示（不知道从哪一问算起）。"""
+    if not (cur.is_finite() and 0 <= cur < TURN_MAX):
+        return None
+    cur = cur.quantize(TURN_Q)
+    if fresh is not None:
+        fresh = fresh.quantize(TURN_Q)
+    rec = st.get('turn')
+    if not valid_turn(rec) or rec['ep'] != epoch:
+        if pid is None:
+            base, bu, bc = cur, unpriced, uncertain
+        elif cur == 0:
+            base, bu, bc = Decimal(0), 0, 0
+        else:
+            base, bu, bc = None, 0, 0
+        ident = pid
+    else:
+        last = turn_amount(rec['last'])
+        base = None if rec['base'] is None else turn_amount(rec['base'])
+        if cur < last:                           # 重启后重算：起点跟着掉，已算出的本轮花费不变
+            if base is not None:
+                base -= last - cur
+            last = cur
+        if fresh is not None and (cur - fresh) > last:     # 历史补记 / 调价：不算进本轮
+            bump = (cur - fresh) - last
+            last += bump
+            if base is not None:
+                base += bump
+        if pid is not None and pid != rec['id']:           # 新的提问：从上次见到的金额算起
+            base, bu, bc = last, min(rec['last_up'], unpriced), min(rec['last_un'], uncertain)
+        else:
+            bu, bc = min(rec['base_up'], unpriced), min(rec['base_un'], uncertain)
+        ident = pid if pid is not None else rec['id']
+    st['turn'] = {'id': ident, 'base': None if base is None else format(base, 'f'), 'last': format(cur, 'f'),
+                  't': now, 'ep': epoch, 'last_up': unpriced, 'last_un': uncertain, 'base_up': bu, 'base_un': bc}
+    if ident is None or base is None or unpriced > bu or uncertain > bc or cur < base:
+        return None
+    return cur - base
 
 
 def hit_totals(st, pend, total):
@@ -1573,7 +1664,43 @@ def forecast(st, kind, pct, reset, now, th, output):
         except (ValueError, OverflowError, OSError):
             win = 0
     left = min(reset - now, win)
+    if kind == 'q5':
+        return q5_pace(st, pct, left, win - left, now, th, output)
     return window_pace(st, key, pct, 100, left, win - left, minel, recent, now, th, output)
+
+
+def q5_recent_rate(st, now):
+    """5h 近期速率（%/秒）；不可信返回 None。可信 = 最近两个半衰期内正增量 ≥ Q5_STEPS 次、首末跨度
+    ≥ Q5_SPAN 秒、没有哪一次占总增量的 90% 以上，且 rate() 有值。"""
+    t = st['trk'].get('q5') or {}
+    seen = [(when, v) for when, v in t.get('changes', [])
+            if when <= now + QUOTA_SKEW and now - when <= 2 * TRACK['q5'][0]]
+    if len(seen) < Q5_STEPS or seen[-1][0] - seen[0][0] < Q5_SPAN:
+        return None
+    if max(v for _, v in seen) > 0.9 * sum(v for _, v in seen):
+        return None
+    return rate(st, 'q5', now)
+
+
+def q5_pace(st, used, left, el, now, th, output=None):
+    """5h 额度的节奏 → (等级, 用完倒计时)（12-16 用户裁定，docs/DECISIONS.md「5h 预测更保守」）。
+    已用 < Q5_MIN_USED 不预测，等级只由百分比定。近期速率可信时只外推 Q5_HORIZON 秒，之后按窗口均速：
+    base = 已用 ÷ max(已过秒数, Q5_AVG_MIN)，hi = max(近期速率, base)；hi × 外推时长够用完就按 hi，
+    否则 Q5_HORIZON + 其余额度 ÷ base。不可信时只用窗口均速（窗口已过 ≥ Q5_AVG_MIN 秒才有）。
+    折成一个等效速率交给 pace（分级、超过重置不报、绝对时刻都在那里）；5h 不输出 risk（「偏快」）。"""
+    rates = []
+    if Q5_MIN_USED <= used < 100:
+        need = 100 - used
+        latest = q5_recent_rate(st, now)
+        if latest is not None:
+            base = used / max(el, Q5_AVG_MIN)
+            hi = max(latest, base)
+            eta = need / hi if hi * Q5_HORIZON >= need else Q5_HORIZON + (need - hi * Q5_HORIZON) / base
+            rates = [need / eta]
+        elif el >= Q5_AVG_MIN:
+            rates = [used / el]
+    return pace(used, 100, left, rates, th, URGENT['q5'],
+                deadline=(output, 'q5eta', now) if output is not None else None)
 
 
 # ── 账号级额度共享（12-16）──────────────────────────────────────────────
@@ -1582,11 +1709,15 @@ def forecast(st, kind, pct, reset, now, th, output):
 # $TMP/claude-sl-quota-<7d 重置时刻>.cache 一行 tab 分隔：5h 重置 / 5h 百分比 / 7d 百分比（没有 5h 时
 # 前两项写 -）。7d 的 resets_at 充当账号标识。读写都在锁（claude-sl-quota-<…>.lock，flock）里；
 # 拿不到锁 / 读写失败 / 文件是符号链接或目录 → 静默用本会话的 raw，行为同没有这个功能。
+# 第二行（可选）是 5h 追踪器（JSON，见 quota_tracker_parse）：各会话用同一份追踪器，预测才一致；
+# 第一行的格式一个字不变（bash 侧与旧版助手只读第一行）。第二行按不可信数据处理，坏了按没有。
 QUOTA_RESET = re.compile(r'[1-9][0-9]{0,11}')
 QUOTA_PCT = re.compile(r'100(\.0{1,3})?|[0-9]{1,2}(\.[0-9]{1,3})?')
 QUOTA_RAW = re.compile(r'[0-9.eE+,-]{1,64}')
 QUOTA_LINE_MAX = 64            # 共享文件一行的长度上限；bash 侧只读这么多
 QUOTA_LOCK_WAIT = 1.0          # 等锁的上限（秒）；等不到就用 raw，不能卡住后台刷新
+QUOTA_FILE_MAX = 1024          # 整个共享文件（含第二行追踪器）的长度上限；超了只认第一行
+QUOTA_SKEW = 10                # 共享追踪器的时刻比本进程的 now 晚不超过这么多秒，按「同一时刻」处理（见 quota_merge）
 Q_MILLI = Decimal('0.001')
 
 
@@ -1617,8 +1748,40 @@ def quota_reset(text, now):
     return int(text) if QUOTA_RESET.fullmatch(text) and int(text) > now else None
 
 
+def quota_tracker_parse(text):
+    """共享文件第二行 → track() 用的追踪器 dict；形状不对、数值越界或超长返回 None（按没有）。
+    形状：{"ew":%/秒,"lt":时刻,"lv":已用%,"t0":起算时刻,"ep":5h 重置时刻,"ch":[[时刻,增量],…最多 8 个]}。"""
+    if len(text) > QUOTA_FILE_MAX:
+        return None
+    try:
+        d = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(d, dict) or d.keys() != {'ew', 'lt', 'lv', 't0', 'ep', 'ch'}:
+        return None
+    ew, lt, lv, t0, ep, ch = (d[k] for k in ('ew', 'lt', 'lv', 't0', 'ep', 'ch'))
+    if not all(num(x) for x in (ew, lt, lv, t0, ep)):
+        return None
+    if not (0 <= ew <= 100 and 0 < t0 <= lt < TOK_MAX and 0 <= lv <= 100 and 0 < ep < TOK_MAX):
+        return None
+    if not isinstance(ch, list) or len(ch) > 8:
+        return None
+    for pair in ch:
+        if not (isinstance(pair, list) and len(pair) == 2 and all(num(x) for x in pair)
+                and t0 <= pair[0] <= lt and 0 < pair[1] <= 100):
+            return None
+    return {'ew': float(ew), 'lt': float(lt), 'lv': float(lv), 't0': float(t0), 'ep': ep,
+            'changes': [[float(a), float(b)] for a, b in ch]}
+
+
+def quota_tracker_text(t):
+    return json.dumps({'ew': t['ew'], 'lt': t['lt'], 'lv': t['lv'], 't0': t['t0'], 'ep': t['ep'],
+                       'ch': t.get('changes', [])}, separators=(',', ':'), allow_nan=False)
+
+
 def read_quota_file(path):
-    """共享文件 → (5h 重置 | None, 5h 百分比 | None, 7d 百分比)；不存在或内容不合法 → None。
+    """共享文件 → (5h 重置 | None, 5h 百分比 | None, 7d 百分比, 5h 追踪器 | None)；不存在或第一行不合法 → None。
+    第二行不合法或文件超长只是没有追踪器，第一行照用。
     不是本人的普通文件（符号链接 / 目录 / FIFO / 别人的文件）抛 OSError：调用方放弃共享、不写。"""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -1628,8 +1791,9 @@ def read_quota_file(path):
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
             raise OSError('unsafe quota file')
-        data = f.read(QUOTA_LINE_MAX + 1)
-    first = data.split(b'\n')[0]
+        data = f.read(QUOTA_FILE_MAX + 1)
+    lines = data.split(b'\n')
+    first = lines[0]
     if len(first) > QUOTA_LINE_MAX:
         return None
     try:
@@ -1643,7 +1807,13 @@ def read_quota_file(path):
         return None
     if r5 != '-' and not (QUOTA_RESET.fullmatch(r5) and QUOTA_PCT.fullmatch(p5)):
         return None
-    return (None if r5 == '-' else int(r5), None if p5 == '-' else Decimal(p5), Decimal(p7))
+    tracker = None
+    if len(data) <= QUOTA_FILE_MAX and len(lines) == 3 and lines[2] == b'':   # 第一行 + 第二行，各以换行结尾
+        try:
+            tracker = quota_tracker_parse(lines[1].decode('ascii'))
+        except UnicodeDecodeError:
+            pass
+    return (None if r5 == '-' else int(r5), None if p5 == '-' else Decimal(p5), Decimal(p7), tracker)
 
 
 def quota_merge_pct(shared, raw, last):
@@ -1684,11 +1854,13 @@ def quota_locked(path):
         raise
 
 
-def quota_write(path, r5, p5, p7):
+def quota_write(path, r5, p5, p7, tracker=None):
     fd, tmp = tempfile.mkstemp(dir=TMP, prefix='.claude-sl-quota.', text=True)
     try:
         with os.fdopen(fd, 'w', encoding='ascii') as f:
             f.write(f"{'-' if r5 is None else r5}\t{'-' if p5 is None else quota_text(p5)}\t{quota_text(p7)}\n")
+            if tracker:
+                f.write(quota_tracker_text(tracker) + '\n')
         os.replace(tmp, path)
         tmp = None
     finally:
@@ -1699,8 +1871,9 @@ def quota_write(path, r5, p5, p7):
                 pass
 
 
-def quota_effective(st, kv, now):
-    """本会话的 q5 / q7 与共享文件合并 → {键: [已用, 重置, 重置原文]}（有效值，没有读数的键不在）。
+def quota_merge(st, kv, now):
+    """本会话的 q5 / q7 与共享文件合并 → ({键: [已用, 重置, 重置原文]}, q5 追踪器是否已喂过)。
+    前者是有效值，没有读数的键不在。
     不共享（没有合法的未过期 7d 重置时刻、没有 flock、拿不到锁、读写失败）时有效值就是 raw。
     规则（合并在锁里）：
       q5：重置时刻更晚的窗口胜出（本会话的 5h 窗口已过期、别的会话已进入新窗口时，本会话也跟到新窗口；
@@ -1711,15 +1884,15 @@ def quota_effective(st, kv, now):
     out = {k: list(v) for k, v in raw.items() if v}
     r7 = quota_reset(raw['q7'][2], now) if raw['q7'] else None
     if r7 is None or fcntl is None:
-        return out
+        return out, False
     try:
         lock_fd = quota_locked(os.path.join(TMP, f'claude-sl-quota-{r7}.lock'))
     except (OSError, ValueError):
-        return out
+        return out, False
     try:
         path = os.path.join(TMP, f'claude-sl-quota-{r7}.cache')
         shared = read_quota_file(path)                    # 不安全的占位抛 OSError：放弃共享
-        sr5, sp5, sp7 = shared if shared else (None, None, None)
+        sr5, sp5, sp7, strack = shared if shared else (None, None, None, None)
         seen = st.get('qraw') if isinstance(st.get('qraw'), dict) else {}
 
         def last_of(k, reset_text):                        # 本会话上次见到的 raw（同一窗口才算）
@@ -1756,17 +1929,40 @@ def quota_effective(st, kv, now):
                 out['q5'] = [float(sp5), q5[1], q5[2]]
         elif gone and sr5 is not None and sr5 > now:
             out['q5'] = [float(sp5), float(sr5), str(sr5)]
-        if shared is None or (n5r, n5p, n7) != (sr5, sp5, sp7):
-            quota_write(path, n5r, n5p, n7)
+        # 5h 追踪器：有效的 5h 重置就是共享文件里的窗口时才共享（追踪器的 ep 与它同值）
+        eff5, track5 = out.get('q5'), None
+        if eff5 and n5r is not None and eff5[2] == str(n5r):
+            scratch = {'trk': {}}
+            at = now
+            if strack:
+                scratch['trk']['q5'] = dict(strack, changes=[list(c) for c in strack['changes']])   # track 就地改，留着原件好比较
+                if 0 < strack['lt'] - now <= QUOTA_SKEW:
+                    at = strack['lt']
+            track(scratch, 'q5', eff5[0], at, epoch=eff5[1])
+            track5 = scratch['trk'].get('q5')
+        keep = track5 or strack
+        if shared is None or (n5r, n5p, n7) != (sr5, sp5, sp7) or keep != strack:
+            quota_write(path, n5r, n5p, n7, keep)
         record = st['qraw'] if isinstance(st.get('qraw'), dict) else {}
         for k in ('q5', 'q7'):
             if raw[k]:
                 record[k] = [raw[k][2], kv[k].split(',')[0].strip()]
         st['qraw'] = record
+        if track5:
+            st.setdefault('trk', {})['q5'] = track5
     except Exception:
-        return {k: list(v) for k, v in raw.items() if v}
+        return {k: list(v) for k, v in raw.items() if v}, False
     finally:
         os.close(lock_fd)
+    return out, track5 is not None
+
+
+def quota_effective(st, kv, now):
+    """quota_merge 的有效值，并把 5h 有效值喂进 st['trk']['q5']（共享追踪器喂过就不再喂第二遍）。"""
+    out, fed = quota_merge(st, kv, now)
+    if 'q5' in out and not fed:
+        st.setdefault('trk', {})
+        track(st, 'q5', out['q5'][0], now, epoch=out['q5'][1])
     return out
 
 
@@ -1981,17 +2177,15 @@ def main():
             relay = relay_ledger(db, sid, st, now, midnight, next_midnight)
         except Exception:
             relay = None
+    pid = kv.get('pid')
+    pid = pid if pid and TURN_ID.fullmatch(pid) else None
+    turn = None                                # 本轮花费；没有可信的差额就不输出
+    st['trk'].pop('cost', None)                # 旧断点里 $/h 的追踪器（已删），读入后丢掉
     if relay:
-        # 历史账单补记、价格修正不属于本次采样区间。先平移旧基线，仅对新发生的增量计速。
+        # 历史账单补记、价格修正不属于本轮：fresh 只含本次采样区间内新发生的部分
         epoch = local or 'ledger'
-        prior = st['trk'].get('cost')
-        if prior and prior.get('ep') == epoch and now > prior['lt']:
-            base = float(relay['cost'] - relay['fresh'])
-            prior['lv'] = max(prior['lv'], base)
-        if local and (relay['unpriced'] or relay['uncertain']):
-            st['trk'].pop('cost', None)
-        else:
-            track(st, 'cost', float(relay['cost']), now, epoch=epoch)
+        turn = turn_update(st, pid, Decimal(str(relay['cost'])), epoch, now, relay['fresh'],
+                           relay['unpriced'], relay['uncertain_n'])
         if local and relay['partial']:
             st['trk'].pop('day', None)
         # 本轮已追平并计入追踪器：早于本轮的修正时刻不会再落进下一轮的区间
@@ -2006,7 +2200,7 @@ def main():
                   epoch=f"{int(midnight)}:{local or relay['provider_id']}"
                         + (f":{relay['category']}" if relay.get('category') else ''))
     elif cost is not None and not (relay_path or local):          # 中转站模式下不改喂 stdin 费用（口径不同）
-        track(st, 'cost', cost, now, epoch='stdin')
+        turn = turn_update(st, pid, Decimal(str(cost)), 'stdin', now)
     spv = kv.get('sp', '').split(',')
     sp = None
     if len(spv) == 3 and spv[2] in SP_WINDOW:
@@ -2019,21 +2213,13 @@ def main():
     if sp and SP_WINDOW[sp[2]][2]:
         track(st, 'sp', sp[0], now, epoch=sp[1])
     # 额度先与别的会话合并（账号级共享，见 quota_effective），追踪器与预测都用有效值与有效重置时刻
-    quota = quota_effective(st, kv, now)
-    for k, (used, resets, _) in quota.items():
-        if WINDOW[k][2]:
-            track(st, k, used, now, epoch=resets)        # resets_at 变了 = 新窗口
+    quota = quota_effective(st, kv, now)             # 5h 的追踪器也在里面喂（resets_at 变了 = 新窗口）
     save(state_path, st)
 
     if not caught_up:
         return                                 # 未追平不出数（约束 2）
-    # 中转站读库失败时追踪器停在上一次账本读数，不能当现值输出（与上面喂追踪器同一条件）
-    r = rate(st, 'cost', now) if (relay or (cost is not None and not (relay_path or local))) else None
-    # r 有限也可能在折算 $/h 时溢出（cost 接近 DBL_MAX）：按「没有速率」处理，
-    # 否则 fmt_usd 会把 inf 格式化成「$inf/h」
-    rate_s = fmt_usd(r * 3600) if r is not None and math.isfinite(r * 3600) else '-'
     d = {'in': fmt(st['in'] + st['cw'] + st['cr']), 'out': fmt(st['out']),
-         'rate': rate_s, 'comp': str(st['comp'])}
+         'turn': ledger_amount(turn) if turn is not None else '-', 'comp': str(st['comp'])}
     for k in ('q5', 'q7'):
         if k not in quota or quota[k][1] <= now:
             d[k + 'lv'] = d[k + 'out'] = d[k + 'reset'] = '-'
@@ -2045,8 +2231,8 @@ def main():
             d[k + 'raw'] = kv[k].strip()
     if relay and relay['limit'] is not None and relay['today_cur'] is not None:
         used, cap = relay['today_cur'], relay['limit']
-        # 窗口均速 = 供应商今日已用 ÷ 自零点以来时长（文档 5）。近期速率用 day 追踪器，不并本会话
-        # $/h：它可能来自其它供应商或 '_session'，与当前供应商限额不是同一总体
+        # 窗口均速 = 供应商今日已用 ÷ 自零点以来时长（文档 5）。近期速率只用 day 追踪器，不并会话费用：
+        # 它可能来自其它供应商或 '_session'，与当前供应商限额不是同一总体
         d['dlv'], d['dout'] = window_pace(st, 'day', used, cap, next_midnight - now, now - midnight,
                                           1800, True, now, th, d)
     else:

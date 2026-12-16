@@ -78,7 +78,7 @@
 # step = shrink  dir      # 目录        ccchat/docs/courses → courses       （永不丢弃，只缩短）
 # step = shrink  hit      # 命中率      hit 98.6% → 99%                   （永不丢弃，只缩短）
 # step = drop    q7       # 7d 已用     7d 60%                            7d 已用 ≥50%（有风险时不可丢）
-# step = drop    rate     # 花费速率    $24/h                             预热 2 分钟后
+# step = drop    turn     # 本轮花费    +$1.84                            从发出当前提问起累计（旧名 rate 仍可用）
 # step = shrink  q5out    # 5h 预计用完 out 1h21m → !                     会在重置前用完
 # step = shrink  q7out    # 7d 预计用完 out 19h17m → !
 # step = shrink  dout     # 日限额用完  out 3h10m → !
