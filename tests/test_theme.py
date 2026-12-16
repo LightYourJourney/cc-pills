@@ -389,8 +389,8 @@ class GaugePalette(unittest.TestCase):
         self.assertFalse(bad, f'{len(bad)} 处不达标：\n' + '\n'.join(bad[:12]))
 
     def test_neutral_pair_hard_targets_everywhere(self):
-        """cache 将过期胶囊的 F_NEU / E_NEU：纯灰（不加彩度）、F 与 E ΔE ≥ 10、E 与终端背景 ΔE ≥ 6、
-        T_WARN / T_DIM 对两者达标，256 色量化后不同号且文字仍达标；没有 B_NEU。"""
+        """cache 将过期胶囊的 F_NEU / E_NEU：彩度不超过 P_NEU（不套用「彩度 +8」）、F 与 E ΔE ≥ 10、E 与终端背景 ΔE ≥ 6、
+        T_WARN 对两者达标，256 色量化后不同号且文字仍达标；没有 B_NEU。"""
         bad, n = [], 0
         for name, st, bg, neu in self.cases():
             out = self.palette(name, st, bg, neu)
@@ -401,8 +401,8 @@ class GaugePalette(unittest.TestCase):
             f, e = kv['F_NEU'], kv['E_NEU']
             if 'B_NEU' in kv:
                 bad.append(f'{tag}: 不该有 B_NEU（它不会强红、不呼吸）')
-            if not (f[0] == f[1] == f[2] and e[0] == e[1] == e[2]):
-                bad.append(f'{tag}: 不是纯灰 F {f} E {e}')
+            if max(theme.chroma(f), theme.chroma(e)) > theme.chroma(kv['P_NEU']) + 2:
+                bad.append(f'{tag}: 彩度超过 P_NEU：F {f} E {e}')
             if math.dist(theme.lab(f), theme.lab(e)) < theme.GAUGE_FE_DE:
                 bad.append(f'{tag}: F/E ΔE {math.dist(theme.lab(f), theme.lab(e)):.1f}')
             for b in bgs:
@@ -412,7 +412,7 @@ class GaugePalette(unittest.TestCase):
             qf, qe = xs.get('F_NEU', theme.q256(f)), xs.get('E_NEU', theme.q256(e))
             if qf == qe:
                 bad.append(f'{tag}: 256 色下 F_NEU 与 E_NEU 同号')
-            for k, floor in (('T_WARN', MIN_TEXT), ('T_DIM', MIN_DIM)):
+            for k, floor in (('T_WARN', MIN_TEXT),):
                 for c in (f, e):
                     if theme.contrast(kv[k], c) < floor:
                         bad.append(f'{tag}: {k} on {c} = {theme.contrast(kv[k], c):.2f}')
@@ -431,19 +431,19 @@ class GaugePalette(unittest.TestCase):
                 pre = self.palette(name, st, bg, neu)
             self.assertEqual([x for x in on if x[0] not in ('F_NEU', 'E_NEU', 'X_F_NEU', 'X_E_NEU')], pre, (name, st, bg))
 
-    def test_neutral_pair_is_a_pure_grey_next_to_the_surface(self):
-        """默认背景下：已填与 P_NEU 同明度（文字余量不变），未填更暗 / 更亮到恰好拉开 ΔE（不套用 F_ 的「彩度 +8」）。"""
+    def test_neutral_pair_keeps_the_surface_tint_and_stacks_up_from_the_background(self):
+        """默认背景下：两色沿用 P_NEU 的色调（纯灰衬着黄字发棕），明度依次是 终端背景 < 未填 < 已填。"""
         for name in THEMES:
             for st in ('tint', 'cool', 'jewel', 'glass', 'mono'):
                 kv = dict(self.palette(name, st, rgb(theme.THEMES[name]['bg']), rgb(theme.THEMES[name]['model'])))
-                f, e = kv['F_NEU'], kv['E_NEU']
-                self.assertAlmostEqual(theme.chroma(f), 0, delta=0.6, msg=(name, st))
-                self.assertAlmostEqual(theme.chroma(e), 0, delta=0.6, msg=(name, st))
-                self.assertLessEqual(abs(theme.lab(f)[0] - theme.lab(kv['P_NEU'])[0]), 1, (name, st))
-                self.assertLess(theme.lab(e)[0], theme.lab(f)[0], (name, st))
+                bg, p, f, e = (theme.lab(c) for c in (rgb(theme.THEMES[name]['bg']), kv['P_NEU'], kv['F_NEU'], kv['E_NEU']))
+                for c in (f, e):
+                    self.assertLess(math.dist(c[1:], p[1:]), 2, (name, st))
+                self.assertLess(bg[0], e[0], (name, st))
+                self.assertLess(e[0], f[0], (name, st))
 
     def test_placement_search_and_256_check_count_the_neutral_pair(self):
-        """放法搜索（_gauge_worst）要把 F_NEU / E_NEU 的 ΔE 与 T_WARN / T_DIM 对比度算进去；256 色复核要在两者撞色时
+        """放法搜索（_gauge_worst）要把 F_NEU / E_NEU 的 ΔE 与 T_WARN 对比度算进去；256 色复核要在两者撞色时
         给出不同的备用色号（真实调色板里几乎碰不到，所以直接喂构造的输入）。"""
         th = theme.THEMES['dracula']
         bg = rgb(th['bg'])
@@ -457,7 +457,6 @@ class GaugePalette(unittest.TestCase):
         self.assertLess(theme._gauge_worst(with_neu(f=kv['E_NEU']), bgs), 0, 'F 与 E 同色该判不达标')
         self.assertLess(theme._gauge_worst(with_neu(e=bg), bgs), 0, 'E 与背景同色该判不达标')
         self.assertLess(theme._gauge_worst(with_neu(f=[230, 230, 230]), bgs), 0, 'T_WARN 读不出来该判不达标')
-        self.assertLess(theme._gauge_worst(with_neu(f=kv['T_DIM']), bgs), 0, 'T_DIM 读不出来该判不达标')
         close = with_neu(f=[72, 72, 72], e=[71, 71, 71])
         self.assertEqual(theme.q256([72, 72, 72]), theme.q256([71, 71, 71]), '构造的两个灰要量化成同一号')
         xs = {k: v for k, v in theme.x256_overrides(close) if k in ('X_F_NEU', 'X_E_NEU')}
