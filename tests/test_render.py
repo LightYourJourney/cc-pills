@@ -2501,6 +2501,14 @@ class TimeTick(unittest.TestCase):
             got, w = self.ticks(self.frame(sb, sb.now, left7=100000, q7=60), '7d')
             self.assertEqual(got, [w * (604800 - 100000) // 604800])
 
+    def test_shared_window_moves_the_tick_too(self):
+        """本会话的 5h 窗口已过、显示的是别的会话共享的新窗口时，刻度也按新窗口算。"""
+        with Sandbox() as sb:
+            with open(os.path.join(sb.tmp, f'claude-sl-quota-{sb.now + 302400}.cache'), 'w') as f:
+                f.write(f'{sb.now + 9000}\t60\t50\n')
+            got, w = self.ticks(self.frame(sb, sb.now, left5=-10, q5=90, q7=50), '5h')
+            self.assertEqual(got, [w * 9000 // 18000])
+
     def test_text_and_fill_are_unchanged(self):
         with Sandbox() as on, Sandbox(conf_extra='gauge = off') as off:
             a, b = (self.frame(sb, on.now, q5=60, q7=82) for sb in (on, off))

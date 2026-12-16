@@ -1625,7 +1625,7 @@ gauge_begin() {
   # 呼吸：主项为强红（CRIT）时已填色在 F 与 B 间每 2 秒切换一次（无状态，只看 now）
   if [ "$MOTION" = on ] && [ "${ROLE[$main]:-}" = CRIT ] && [ $(( now / 2 % 2 )) = 1 ]; then k=B_$GK; GFC=${!k}; fi
   GT=-1
-  case "$1" in 5h) gauge_tick "$p" "${q5arg#*,}" 18000 ;; 7d) gauge_tick "$p" "${q7arg#*,}" 604800 ;; esac
+  case "$1" in 5h) gauge_tick "$p" "$q5win" 18000 ;; 7d) gauge_tick "$p" "${q7arg#*,}" 604800 ;; esac
   GA=1; GX=0; GBG=""
 }
 gauge_tick() {   # gauge_tick <已用%> <重置时刻> <窗口秒数>：定时间刻度所在列 GT
