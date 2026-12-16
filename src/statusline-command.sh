@@ -501,11 +501,8 @@ fi
 
 # 约束 12：mtime / size。macOS 直接调 /usr/bin/stat（BSD）；其余先 GNU 后 BSD
 if [ "${OSTYPE#darwin}" != "$OSTYPE" ] && [ -x /usr/bin/stat ]; then
-  mtime() {
-    local m; m=$(/usr/bin/stat -f %m "$1" 2>/dev/null)
-    case $m in ''|*[!0-9]*) m="" ;; esac
-    printf '%s' "$m"
-  }
+  # 函数体只有这一条外部命令：调用处的 $(mtime …) 只 fork 一次（先前函数里再套一层 $() 是两次）。BSD stat 成功时只打印一个整数，失败时无输出
+  mtime() { /usr/bin/stat -f %m "$1" 2>/dev/null; }
   transcript_sig() { /usr/bin/stat -Lf %d:%i:%z:%m -- "$1" 2>/dev/null; }
 else
   mtime() {
@@ -977,7 +974,7 @@ if [ "${1:-}" = "--refresh" ]; then
         \( -name 'claude-sl-tok-*.cache' -o -name 'claude-sl-tok-*.cache.ts' \
            -o -name 'claude-sl-skip-*' -o -name 'claude-sl-git-*.cache' -o -name 'claude-sl-seen-*.cache' \
            -o -name 'claude-sl-quota-*.cache' -o -name 'claude-sl-quota-*.lock' \
-           -o -name '.claude-sl-*' \) \
+           -o -name 'claude-sl-vol-*.json' -o -name '.claude-sl-*' \) \
         -mmin +$((CACHE_MAX_AGE * 24 * 60)) -exec rm -f {} + 2>/dev/null
       # 已结束会话被杀时留下的空刷新锁没人再抢：同一阈值后删掉（只删空目录）。find 判完年龄到删除
       # 之间若恰有那个会话恢复、刚接管残锁，新锁会被删、该会话可能并发跑两次刷新——窗口只有毫秒，
@@ -998,7 +995,7 @@ if [ "${1:-}" = "--refresh" ]; then
         m=$(mtime "$f"); [ -n "$m" ] && [ "$m" -lt "$cutoff" ] || continue
         # NUL 分隔可保留文件名里的换行；只有读到完整列表的结束标记才允许删除。
         while IFS= read -r -d '' p; do
-          if [ -z "$p" ]; then rm -f "$f"; break; fi
+          if [ -z "$p" ]; then rm -f "$f" "${SLT}/claude-sl-vol-${f##*/claude-statusline-}"; break; fi
           [ -e "$p" ] && break
         done < <(jq -sj 'select(length == 1) | .[0].files | objects | keys_unsorted |
           select(all(.[]; startswith("/") and index("\u0000") == null)) |

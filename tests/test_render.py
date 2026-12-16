@@ -1704,7 +1704,7 @@ class Semantics(unittest.TestCase):
                     if os.path.exists(log):
                         with open(log) as f:
                             blocks = [x for x in f.read().split('ARGS\n') if x.endswith('END\n')]
-                        args = next((x.split('\n') for x in blocks if sid in x and 'statusline-tokens' in x), None)
+                        args = next((x.split('\n') for x in blocks if sid in x.split('\n') and 'statusline-tokens' in x), None)
                 self.assertIsNotNone(args, f'prompt_id={pid!r}：助手没有被调用')
                 got = [a for a in args if a.startswith('pid=')]
                 self.assertEqual(got, [f'pid={pid}'] if ok else [], f'prompt_id={pid!r}')

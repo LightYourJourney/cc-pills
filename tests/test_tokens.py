@@ -62,8 +62,8 @@ class Base(unittest.TestCase):
         return [kv.get(k, '-') for k in FIELDS]
 
     def state(self, sid):
-        with open(os.path.join(self.d, f'claude-statusline-{sid}.json')) as f:
-            return json.load(f)
+        """会话断点：大文件与每轮都变的小文件（claude-sl-vol-*）合并后的内容。"""
+        return dict(self.t.read_checkpoint(os.path.join(self.d, f'claude-statusline-{sid}.json')))
 
     def write(self, name, lines):
         p = os.path.join(self.d, name)
@@ -1790,7 +1790,7 @@ class Relay(Base):
         r = subprocess.run([sys.executable, PATH, '--provider-state', db], capture_output=True, text=True,
                            env=self.env, timeout=60)
         self.assertTrue(r.stdout.strip(), '探针读不出路径带 # ? 的库')
-        self.assertEqual(sorted(os.listdir(self.d)), sorted(['a#b?c', 'claude-statusline-ro.json', 'ro.jsonl']),
+        self.assertEqual(sorted(os.listdir(self.d)), sorted(['a#b?c', 'claude-statusline-ro.json', 'claude-sl-vol-ro.json', 'ro.jsonl']),
                          '在截断后的路径上建出了新文件（读写打开）')
 
     def test_double_slash_db_path_reads_and_stays_read_only(self):
@@ -1811,7 +1811,7 @@ class Relay(Base):
                 conn.execute("insert into providers values('x', 'claude', 1, '1', '')")
         finally:
             conn.close()
-        self.assertEqual(sorted(os.listdir(self.d)), sorted(['cc.db', 'claude-statusline-ds.json', 'ds.jsonl']),
+        self.assertEqual(sorted(os.listdir(self.d)), sorted(['cc.db', 'claude-statusline-ds.json', 'claude-sl-vol-ds.json', 'ds.jsonl']),
                          '在双斜杠路径上建出了新文件（读写打开）')
 
     def test_ledger_reads_share_one_snapshot(self):
