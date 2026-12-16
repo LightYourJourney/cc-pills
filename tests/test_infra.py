@@ -343,7 +343,7 @@ class Benchmark(unittest.TestCase):
             benchmark['measure'](lambda: 0, bool, 2)
         result = benchmark['ledger'](5, 2)
         self.assertEqual(set(result), {'ledger_5_global', 'ledger_5_limit'})
-        for stats in [*result.values(), benchmark['render'](80, 2)]:
+        for stats in [*result.values(), benchmark['render'](80, 2), benchmark['render'](220, 2)]:
             self.assertEqual(len(stats['samples_ms']), 2)
             self.assertGreaterEqual(stats['p95_ms'], stats['median_ms'])
 

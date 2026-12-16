@@ -688,6 +688,8 @@ def local_quote(row, prices):
     inp, out, read, write, hour = row[U_IN:U_CW1+1]
     long_context = base == 'claude-haiku-5-5' and inp + read + write > 100000
     table = deepseek_table(model)
+    if table and model not in DEEPSEEK_NAMES:     # 带 -MMDD：配给无后缀名的自定义价同样适用（与 Claude 日期后缀一致）
+        base = model[:-5]
     if table and deepseek_peak(row[U_TS]):
         table += ':peak'
     rates, uncertain = prices.rates(model, base, row[U_TS], long_context, table)
@@ -1401,13 +1403,17 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
     unl, uncertain = reconcile(ledger, sid, rows)
     cost, unpriced = Decimal(0), st.get('anonymous', 0)
     last = turn_since(st, now)
-    fresh = Decimal(0)
+    fresh = recent = Decimal(0)
     for amount, used, stamp in ledger.session_amounts(sid):
         cost += amount
         if type(stamp) in (int, float) and last <= stamp <= now:
             fresh += amount
+            if stamp >= int(now) - TURN_LAG:
+                recent += amount
         if not amount and used:
             unpriced += 1
+    if valid_turn(st.get('turn')):             # 相邻两次采样的区间重叠 TURN_LAG 秒：上次已计入的不再算新发生
+        fresh = max(Decimal(0), fresh - turn_amount(st['turn']['recent']))
     tail_today = Decimal(0)
     has_estimate = False
     for mid, e in unl.items():
@@ -1432,6 +1438,7 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
         'estimate': has_estimate,
         'estimated_today': bool(tail_today),
         'fresh': fresh,
+        'recent': recent,
         'uncertain': bool(uncertain),
         'uncertain_n': uncertain,
         'unpriced': int(unpriced),
@@ -1492,13 +1499,14 @@ def rate(st, key, now):
 # 断点里的可选键 st['turn']（不升 STATE_V：读不出按没有）：从用户发出当前提问起累计的花费。
 #   id 提问 ID（stdin 的 prompt_id，首次提问前没有）  base 本轮起点金额（None = 中途接手、无法归属）
 #   last 上次见到的金额  t 上次采样时刻  ep 金额口径（stdin / ledger / 本地计价键，变了就丢掉记录）
+#   recent 账本里时间戳落在采样前 TURN_LAG 秒内、已计入 last 的金额（下一轮的区间还会扫到，要从 fresh 里扣掉）
 #   last_up / last_un 上次见到的未定价 / 不确定消息数  base_up / base_un 本轮起点时的计数
 TURN_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
 TURN_AMOUNT = re.compile(r'-?[0-9]{1,13}(\.[0-9]{1,40})?')
 TURN_MAX = Decimal(10) ** 12                 # 金额上界：超过的不是可信的美元数
 TURN_Q = Decimal('0.000000000001')           # 断点里的金额保留 12 位小数
 TURN_LAG = 5                                 # 日志行从生成到能读到的最长延迟（秒），见 turn_since
-TURN_KEYS = {'id', 'base', 'last', 't', 'ep', 'last_up', 'last_un', 'base_up', 'base_un'}
+TURN_KEYS = {'id', 'base', 'last', 'recent', 't', 'ep', 'last_up', 'last_un', 'base_up', 'base_un'}
 
 
 def turn_amount(text):
@@ -1514,7 +1522,7 @@ def valid_turn(r):
     return (isinstance(r, dict) and r.keys() == TURN_KEYS
             and (r['id'] is None or (isinstance(r['id'], str) and TURN_ID.fullmatch(r['id'])))
             and (r['base'] is None or turn_amount(r['base']) is not None)
-            and turn_amount(r['last']) is not None
+            and turn_amount(r['last']) is not None and turn_amount(r['recent']) is not None
             and num(r['t']) and 0 <= r['t'] < TOK_MAX
             and isinstance(r['ep'], str) and 0 < len(r['ep']) <= 128 and utf8_ok(r['ep'])
             and all(nn_int(r[k]) and r[k] < TOK_MAX for k in ('last_up', 'last_un', 'base_up', 'base_un')))
@@ -1527,7 +1535,7 @@ def turn_since(st, default=None):
     return max(0, int(r['t']) - TURN_LAG) if valid_turn(r) else default
 
 
-def turn_update(st, pid, cur, epoch, now, fresh=None, unpriced=0, uncertain=0):
+def turn_update(st, pid, cur, epoch, now, fresh=None, unpriced=0, uncertain=0, recent=Decimal(0)):
     """更新 st['turn'] 并返回本轮花费（Decimal）；本轮没有可信的差额时返回 None（隐藏）。
     cur = 当前会话金额；fresh = 其中本次采样区间内新发生的部分（账本 / 本地计价才有，stdin 费用没有）；
     unpriced / uncertain = 当前未定价 / 不确定的消息数。规则：
@@ -1571,7 +1579,7 @@ def turn_update(st, pid, cur, epoch, now, fresh=None, unpriced=0, uncertain=0):
             bu, bc = min(rec['base_up'], unpriced), min(rec['base_un'], uncertain)
         ident = pid if pid is not None else rec['id']
     st['turn'] = {'id': ident, 'base': None if base is None else format(base, 'f'), 'last': format(cur, 'f'),
-                  't': now, 'ep': epoch, 'last_up': unpriced, 'last_un': uncertain, 'base_up': bu, 'base_un': bc}
+                  'recent': format(recent.quantize(TURN_Q), 'f'), 't': now, 'ep': epoch, 'last_up': unpriced, 'last_un': uncertain, 'base_up': bu, 'base_un': bc}
     if ident is None or base is None or unpriced > bu or uncertain > bc or cur < base:
         return None
     return cur - base
@@ -1719,6 +1727,7 @@ QUOTA_RAW = re.compile(r'[0-9.eE+,-]{1,64}')
 QUOTA_LINE_MAX = 64            # 共享文件一行的长度上限；bash 侧只读这么多
 QUOTA_LOCK_WAIT = 1.0          # 等锁的上限（秒）；等不到就用 raw，不能卡住后台刷新
 QUOTA_FILE_MAX = 1024          # 整个共享文件（含第二行追踪器）的长度上限；超了只认第一行
+QUOTA_R5_MAX = WINDOW['q5'][0] + 600   # 5h 重置时刻最多晚于现在这么多秒（留 10 分钟时钟误差）；更晚的不可信，不共享
 QUOTA_SKEW = 10                # 共享追踪器的时刻比本进程的 now 晚不超过这么多秒，按「同一时刻」处理（见 quota_merge）
 Q_MILLI = Decimal('0.001')
 
@@ -1895,6 +1904,8 @@ def quota_merge(st, kv, now):
         path = os.path.join(TMP, f'claude-sl-quota-{r7}.cache')
         shared = read_quota_file(path)                    # 不安全的占位抛 OSError：放弃共享
         sr5, sp5, sp7, strack = shared if shared else (None, None, None, None)
+        if sr5 is not None and sr5 > now + QUOTA_R5_MAX:     # 「更晚的窗口胜出」会让假窗口一直粘着
+            sr5 = sp5 = strack = None
         seen = st.get('qraw') if isinstance(st.get('qraw'), dict) else {}
 
         def last_of(k, reset_text):                        # 本会话上次见到的 raw（同一窗口才算）
@@ -1919,7 +1930,7 @@ def quota_merge(st, kv, now):
         q5 = raw['q5']
         r5 = quota_reset(q5[2], now) if q5 else None
         gone = kv.get('q5') == 'expired' or (q5 is not None and QUOTA_RESET.fullmatch(q5[2]) and r5 is None)
-        if r5 is not None:
+        if r5 is not None and r5 <= now + QUOTA_R5_MAX:
             u5 = quota_trunc(kv['q5'].split(',')[0].strip())
             if sr5 is None or r5 > sr5:
                 n5r, n5p = r5, u5
@@ -2187,7 +2198,7 @@ def main():
         # 历史账单补记、价格修正不属于本轮：fresh 只含本次采样区间内新发生的部分
         epoch = local or 'ledger'
         turn = turn_update(st, pid, Decimal(str(relay['cost'])), epoch, now, relay['fresh'],
-                           relay['unpriced'], relay['uncertain_n'])
+                           relay['unpriced'], relay['uncertain_n'], relay.get('recent', Decimal(0)))
         if local and relay['partial']:
             st['trk'].pop('day', None)
         # 本轮已追平并计入追踪器：早于本轮的修正时刻不会再落进下一轮的区间

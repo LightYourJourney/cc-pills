@@ -900,14 +900,14 @@ class TurnSpend(Base):
 
     def test_corrupt_records_are_treated_as_absent(self):
         """断点里的 turn 按不可信磁盘数据处理：认不出就按没有（不报错、不升 STATE_V），并写回合法的记录。"""
-        good = {'id': 'a', 'base': '1.5', 'last': '2.5', 't': 1000, 'ep': 'stdin',
+        good = {'id': 'a', 'base': '1.5', 'last': '2.5', 'recent': '0', 't': 1000, 'ep': 'stdin',
                 'last_up': 0, 'last_un': 0, 'base_up': 0, 'base_un': 0}
         self.assertTrue(self.t.valid_turn(good))
         bad = {
             'not a dict': [1, 2], 'extra key': dict(good, x=1), 'missing key': {k: v for k, v in good.items() if k != 'ep'},
             'id chars': dict(good, id='a b'), 'id newline': dict(good, id='a\n'), 'id long': dict(good, id='a' * 65),
             'id empty': dict(good, id=''), 'id type': dict(good, id=5), 'base text': dict(good, base='x'),
-            'base huge': dict(good, base='9' * 20), 'base sci': dict(good, base='1e5'), 'last none': dict(good, last=None),
+            'base huge': dict(good, base='9' * 20), 'base sci': dict(good, base='1e5'), 'last none': dict(good, last=None), 'recent text': dict(good, recent='x'),
             'last long frac': dict(good, last='1.' + '1' * 41), 'last nan': dict(good, last='nan'),
             't nan': dict(good, t=float('nan')), 't negative': dict(good, t=-1), 't bool': dict(good, t=True),
             'ep empty': dict(good, ep=''), 'ep long': dict(good, ep='x' * 129), 'ep type': dict(good, ep=3),
@@ -2518,7 +2518,7 @@ class QuotaShare(Base):
         self.assertEqual(self.shared(), f'{self.r5}\t33\t49\n')
 
     def test_later_five_hour_window_wins_and_old_window_sessions_follow(self):
-        new5 = self.r5 + 5 * 3600
+        new5 = self.r5 + 2 * 3600
         self.go('A', q5=90, q7=60)
         self.go('B', q5=3, q7=61, r5=new5)
         self.assertEqual(self.shared(), f'{new5}\t3\t61\n')
@@ -2528,7 +2528,7 @@ class QuotaShare(Base):
         self.assertEqual(out['q5raw'], f'90,{self.r5}')
 
     def test_session_with_expired_five_hour_window_adopts_the_new_one(self):
-        new5 = self.r5 + 5 * 3600
+        new5 = self.r5 + 2 * 3600
         self.go('B', q5=3, q7=61, r5=new5)
         out = self.go('A', q7=61, expired5=True)
         self.assertEqual(out['q5reset'], str(new5))
@@ -2537,14 +2537,25 @@ class QuotaShare(Base):
         self.assertEqual((out['q5reset'], out['q5lv']), ('-', '-'))
 
     def test_older_five_hour_window_does_not_replace_the_shared_one(self):
-        self.go('B', q5=3, q7=61, r5=self.r5 + 5 * 3600)
+        self.go('B', q5=3, q7=61, r5=self.r5 + 2 * 3600)
         self.go('A', q5=90, q7=60)                              # 第一次见到，但窗口更早
-        self.assertTrue(self.shared().startswith(f'{self.r5 + 5 * 3600}\t3\t'))
+        self.assertTrue(self.shared().startswith(f'{self.r5 + 2 * 3600}\t3\t'))
 
     def test_expired_shared_five_hour_window_is_replaced_by_a_live_one(self):
         self.put_shared(f'{int(time.time()) - 100}\t99\t40\n')
         self.go('A', q5=2, q7=41)
         self.assertEqual(self.shared(), f'{self.r5}\t2\t41\n')
+
+    def test_impossible_five_hour_window_is_dropped_not_followed(self):
+        """重置时刻晚于 5 小时之后的共享窗口不可信：「更晚的窗口胜出」会让它一直粘着。按没有处理，并被真实读数替换；
+        本会话自己的离谱重置时刻同样不发布。"""
+        far = int(time.time()) + 30 * 86400
+        self.put_shared(f'{far}\t3\t40\n')
+        out = self.go('A', q5=62, q7=41)
+        self.assertEqual(self.shared(), f'{self.r5}\t62\t41\n')
+        self.assertEqual(out['q5reset'], str(self.r5))
+        self.go('B', q5=3, q7=41, r5=far)
+        self.assertEqual(self.shared(), f'{self.r5}\t62\t41\n')
 
     def test_different_seven_day_resets_do_not_interact(self):
         other = self.r7 + 7 * 86400
@@ -2796,7 +2807,7 @@ class QuotaShare(Base):
         """5h 窗口换了（重置时刻变）：追踪器按 ep 重新起算，不把旧窗口的增量带进来。"""
         self.go('A', q5=40, q7=50)
         self.go('A', q5=44, q7=52)
-        new5 = self.r5 + 5 * 3600
+        new5 = self.r5 + 2 * 3600
         self.go('B', q5=3, q7=53, r5=new5)
         trk = self.shared_tracker()
         self.assertEqual((trk['ep'], trk['lv'], trk['changes']), (new5, 3, []))

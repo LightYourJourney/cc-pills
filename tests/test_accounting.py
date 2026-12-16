@@ -246,6 +246,16 @@ class Accounting(fixtures.Base):
         out = self.read_turn('b')
         self.assertGreater(float(out['turn']), 5)                       # 补全的 400000 输出 ≈ $10
 
+    def test_overlapping_samples_do_not_count_a_billed_row_twice(self):
+        """相邻采样区间重叠 TURN_LAG 秒：上次已计入的账本行不能再算新发生，否则同一轮里的历史补记会漏进本轮花费。"""
+        self.append(self.row(age=1600))
+        self.proxy('old', age=1600, amount='5')
+        self.read_turn('a')
+        self.proxy('r1', age=self.now - int(time.time()) + 1, amount='1')
+        first = self.read_turn('b')
+        self.proxy('late', age=7200, amount='2')
+        self.assertEqual((first['turn'], self.read_turn('b')['turn']), ('1.0000', '1.0000'))
+
     def test_rotating_history_and_duplicate_across_files(self):
         self.write('a.jsonl', [self.row('one'), ' '*300000, self.row('two')])
         self.assertEqual(self.read()['msgs'], '2')
@@ -660,7 +670,10 @@ class LocalAccounting(fixtures.Base):
     def test_custom_price_overrides_deepseek_builtin_with_a_flat_rate(self):
         row = ['deepseek-v4.1-flash', 1000000, 1000000, 1000000, 0, 0, self.utc(18, '02:00:00'), 0]
         self.assertEqual(self.quote_full(row, 'deepseek-v4.1-flash,1,2,3,4,5'), (Decimal(6), False))
-        row[0] = 'deepseek-v4.1-flash-1214'      # 自定义价只认完整模型名，别名与日期后缀照走内置价
+        row[0] = 'deepseek-v4.1-flash-1214'      # 日期后缀同样用配给无后缀名的价（与 Claude 一致）；配了完整名的优先
+        self.assertEqual(self.quote_full(row, 'deepseek-v4.1-flash,1,2,3,4,5'), (Decimal(6), False))
+        self.assertEqual(self.quote(row, 'deepseek-v4.1-flash,1,2,3,4,5;deepseek-v4.1-flash-1214,2,2,2,2,2'), Decimal(6))
+        row[0] = 'deepseek-flash'                # 别名之间不互相套用
         self.assertEqual(self.quote(row, 'deepseek-v4.1-flash,1,2,3,4,5'), Decimal('1.506'))
 
     def test_old_price_file_gains_deepseek_prices_and_stays_readable_by_older_readers(self):

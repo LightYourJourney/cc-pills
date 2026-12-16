@@ -1257,7 +1257,7 @@ q5win=${q5arg#*,}                                         # 5h 窗口标识：�
 quota_shared
 if [ "$SQ_OK" = 1 ]; then
   [ -n "$q7" ] && [ "$q7arg" = "$q7raw" ] && { qdisp "$sq7p"; q7=$QD; }
-  if [ -n "$sq5r" ] && [ "$sq5r" -gt "$now" ]; then
+  if [ -n "$sq5r" ] && [ "$sq5r" -gt "$now" ] && [ "$sq5r" -le $((now + 18600)) ]; then   # 上限同助手的 QUOTA_R5_MAX
     use=0; own=$q5win
     if [ "$q5exp" = 1 ]; then use=1
     elif [ -n "$q5" ] && [[ $own =~ ^[1-9][0-9]{0,11}$ ]]; then

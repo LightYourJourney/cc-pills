@@ -10,7 +10,7 @@
 
 会话金额覆盖主日志和子任务中可读取的全部历史。按消息 ID 去重，每条消息分别将输入、输出、缓存读、5 分钟写入和 1 小时写入乘以对应单价，合计后除以一百万。总缓存写入包含 1 小时写入，5 分钟部分为总写入扣除 1 小时写入后的余量；缺少时长明细时按 5 分钟估算。金额以十进制相加，最后显示到分。
 
-内置价有两张表，运行时都不联网更新。Claude 取自 2026-12-14 核对的 [Anthropic 标准 API 价格](https://platform.claude.com/docs/en/about-claude/pricing)：Haiku 5.5 的单次输入总量含缓存读写，超过 100,000 token 时整条消息使用长上下文价。DeepSeek 取自 2026-12-16 核对的[官方价格页](https://api-docs.deepseek.com/quick_start/pricing/)：Flash（`deepseek-flash`、`deepseek-v4.1-flash`，以及官方页仍列出的旧名 `deepseek-v4-flash`、`deepseek-v4-flash-vision-exp`）与 `deepseek-v4-pro`，缓存写入没有单独价格，按未命中价计。自定义价格优先，且是不分高峰的固定单价。模型名忽略大小写、末尾 `[1m]`，Claude 另认标准日期后缀，DeepSeek 另认 `-MMDD` 后缀（如 `-1214`、`-0813`），不猜测代理前缀或相似名称，其余名字仍显示「未定价」。价格不含工具费、批量折扣、加速、地域和代理倍率。
+内置价有两张表，运行时都不联网更新。Claude 取自 2026-12-14 核对的 [Anthropic 标准 API 价格](https://platform.claude.com/docs/en/about-claude/pricing)：Haiku 5.5 的单次输入总量含缓存读写，超过 100,000 token 时整条消息使用长上下文价。DeepSeek 取自 2026-12-16 核对的[官方价格页](https://api-docs.deepseek.com/quick_start/pricing/)：Flash（`deepseek-flash`、`deepseek-v4.1-flash`，以及官方页仍列出的旧名 `deepseek-v4-flash`、`deepseek-v4-flash-vision-exp`）与 `deepseek-v4-pro`，缓存写入没有单独价格，按未命中价计。自定义价格优先，且是不分高峰的固定单价；配给无日期后缀名字的价格也用于带后缀的名字。模型名忽略大小写、末尾 `[1m]`，Claude 另认标准日期后缀，DeepSeek 另认 `-MMDD` 后缀（如 `-1214`、`-0813`），不猜测代理前缀或相似名称，其余名字仍显示「未定价」。价格不含工具费、批量折扣、加速、地域和代理倍率。
 
 DeepSeek 分高峰与平时：UTC 周一到周五 01:00–04:00、06:00–10:00（左闭右开）为高峰，其余时间为平时价。高峰与否按该消息的计价时刻（首个有效事件的时间）判断，时间未知时按平时价并标 `?`。不内置节假日日历，中国法定节假日官方全天按平时价，这些日子的高峰时段会按高峰价多算，金额本来就带 `~`。
 

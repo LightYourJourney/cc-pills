@@ -43,7 +43,7 @@ def render(columns, count):
         def check(result):
             line = result.stdout
             required = ['demo', 'main', 'Opus 5.5', 'ctx 42% 419k', '5h 21%', '$17.54', '↑30.1M']
-            required += ['97%'] if columns == 80 else ['7d 50%', '$4.9/h', 'hit 97.4%', '↓290k', 'api 52m']
+            required += ['97%'] if columns == 80 else ['7d 50%', '+$1.84', 'hit 97.4%', '↓290k', 'api 52m']
             return (result.returncode == 0 and not result.stderr and len(line.splitlines()) == 1
                     and all(label in strip(line) for label in required) and width(line) <= columns - 4)
 

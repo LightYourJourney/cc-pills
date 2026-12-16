@@ -1803,7 +1803,7 @@ class SyncPathProcesses(unittest.TestCase):
             r7 = d['rate_limits']['seven_day']['resets_at']
             sb.write_tok('sq', q5lv='ok', q5reset=str(r5), q7reset=str(r7), q5raw=f'90,{r5}', q7raw=f'60,{r7}')
             sb.refresh(d['cwd'])
-            for window, pct, want in ((r5, 91, '5h 91%'), (r5 + 3 * 3600, 55, '5h 55%')):   # 同窗口 / 换新窗口（倒计时另算）
+            for window, pct, want in ((r5, 91, '5h 91%'), (r5 + 2 * 3600, 55, '5h 55%')):   # 同窗口 / 换新窗口（倒计时另算）
                 with open(os.path.join(sb.tmp, f'claude-sl-quota-{r7}.cache'), 'w') as f:
                     f.write(f'{window}\t{pct}\t66.5\n')
                 r = sb.render(d, 220, env=env, raw=True)          # 档位变化的那一帧可以多一个 mv（约束 17 的例外二）
@@ -3216,10 +3216,10 @@ class QuotaShareRender(unittest.TestCase):
         sb = self.sb
         d = sb.stdin('a', q5=90, q7=60)
         r5 = d['rate_limits']['five_hour']['resets_at']
-        new5 = r5 + 3 * 3600
+        new5 = r5 + 2 * 3600
         d, out = self.case(q5=90, q7=60, shared=f'{new5}\t55\t66\n')
         self.assertIn('5h 55%', out)
-        self.assertIn('↺5h13m', out)
+        self.assertIn('↺4h13m', out)
         self.assertNotIn('90%', out)
 
     def test_expired_own_window_adopts_the_shared_new_one(self):
@@ -3242,6 +3242,11 @@ class QuotaShareRender(unittest.TestCase):
         self.assertIn('5h 24%', out)
         self.assertIn('7d 66%', out)
 
+    def test_impossible_shared_window_is_ignored(self):
+        _, out = self.case(q5=24, q7=60, shared=f'{self.sb.now + 30 * 86400}\t3\t66\n')
+        self.assertIn('5h 24%', out)
+        self.assertIn('7d 66%', out)
+
     def test_older_shared_window_does_not_override_stdin(self):
         r5 = self.sb.stdin('a', q5=1)['rate_limits']['five_hour']['resets_at']
         _, out = self.case(q5=24, q7=60, shared=f'{r5 - 3600}\t80\t66\n')
@@ -3250,7 +3255,7 @@ class QuotaShareRender(unittest.TestCase):
     def test_forecast_follows_the_window_it_was_computed_for(self):
         """缓存里的 out 只属于 q5reset 那个窗口：显示共享的新窗口时，旧窗口的 out 不能挂上去。"""
         r5 = self.sb.stdin('a', q5=1)['rate_limits']['five_hour']['resets_at']
-        new5 = r5 + 3 * 3600
+        new5 = r5 + 2 * 3600
         _, out = self.case(q5=90, q7=60, shared=f'{new5}\t55\t66\n')
         self.assertNotIn('out 1h10m', out)
         _, out = self.case(sid='b', q5=90, q7=60, shared=f'{new5}\t55\t66\n',
