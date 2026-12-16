@@ -526,10 +526,11 @@ class LocalAccounting(fixtures.Base):
         for key, value in [('v', self.t.STATE_V-1), ('missing', {'b': self.t.ALL_BITS+1}),
                            ('unl', {'b': ['claude-opus-5-5', 1, 0, 0, 0, 0, self.now, 0],
                                     'orphan': ['claude-opus-5-5', 1, 0, 0, 0, 0, self.now, 0]})]:
-            old = self.t.read_checkpoint(path)
+            old = dict(self.t.read_checkpoint(path))
             old[key] = value
             old['unl']['b'][self.t.U_IN] = 9000000
-            self.t.save(path, old)
+            with open(path, 'w') as f:                       # 手工改坏的文件没有摘要：走完整校验（save 写出的带摘要，会被信任）
+                json.dump(old, f)
             self.assertEqual(self.local()['rtoday'], '8.0000')
             self.assertEqual(self.t.read_checkpoint(path)['v'], self.t.STATE_V)
 

@@ -120,8 +120,8 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
      「用尽」或非 ASCII 的 sid / 路径在 Latin-1 的 stdout 上中途抛 UnicodeEncodeError（被约束 3 吞掉），
      已缓冲的前几行照常刷出，bash 侧就拿半截输出覆盖了完整的旧缓存（12-10）。
 """
-import calendar
 from collections import OrderedDict, defaultdict, deque, namedtuple
+from functools import lru_cache
 from itertools import chain
 from contextlib import contextmanager
 from datetime import datetime
@@ -136,7 +136,6 @@ import os
 import re
 import stat
 import sys
-import tempfile
 import time
 import zlib
 
@@ -391,7 +390,8 @@ def parse_ts(s):
                 pass
         if stamp is None:
             stamp = datetime.fromisoformat(wall)
-        return calendar.timegm(stamp.utctimetuple())
+        from calendar import timegm            # 延迟导入：calendar 连带 locale，没有新行要解析的轮次不付这 3 ms
+        return timegm(stamp.utctimetuple())
     except (ValueError, OverflowError):
         return None
 
@@ -584,25 +584,152 @@ def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
     return caught_up
 
 
-def save(state_path, st):
-    """原子写；mkstemp 保证临时文件 0600 且不会跟随预置的符号链接。"""
+# 断点分两份落盘：大文件（游标、累计量、去重队列、unl 等，动一次才重写）与小文件 claude-sl-vol-<会话键>.json
+# （每轮都在变的追踪器 trk、本轮花费 turn、额度原始读数 qraw、日校验轮次 day_verify、cost_changes、各日志的 verify 指针）。
+# 两份都带内容摘要（statusline-history.py 的 seal：紧凑 JSON 末尾多一项 "sum"，仍是合法 JSON，旧版照常解析）。
+# 摘要相符 = 本程序写出后没被动过，读入时免去 valid_state；小文件另带 "of" = 大文件的摘要，对不上（大文件被重建 / 删除 /
+# 别的版本改写过）就整份不用小文件——追踪器重新预热、本轮花费等下一次提问，宁缺勿假。
+# 大文件里仍有空的 trk，旧版（1.7.0）读到它照常通过校验，只是没有追踪器。
+VOLATILE = ('trk', 'turn', 'qraw', 'day_verify', 'cost_changes')
+
+
+class State(dict):
+    """断点内容。trusted：大文件摘要相符，免校验；disk：{'big' / 'vol': (摘要, 文件身份)}，save 据此跳过没变的文件。"""
+    trusted = False
+    disk = None
+
+
+def seal(data):
+    text = json.dumps(data, separators=(',', ':'))[:-1]
+    return f'{text},"sum":"{hashlib.blake2b(text.encode(), digest_size=16).hexdigest()}"}}'
+
+
+def sealed(raw):
+    return (len(raw) > 42 and raw[-42:-34] == b',"sum":"' and raw[-2:] == b'"}'
+            and hashlib.blake2b(raw[:-42], digest_size=16).hexdigest().encode() == raw[-34:-2])
+
+
+def vol_path(state_path):
+    """会话断点 claude-statusline-<键>.json 的小文件；日断点没有。"""
+    folder, name = os.path.split(state_path)
+    if name.startswith('claude-statusline-'):
+        return os.path.join(folder, 'claude-sl-vol-' + name[len('claude-statusline-'):])
+
+
+def slurp(path):
+    """整份读入 → (字节, 文件身份)；与 bash 侧 cache_ok 同一条：O_NOFOLLOW、本人的普通文件、非阻塞打开。"""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as f:
+        info = os.fstat(f.fileno())
+        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+            raise OSError
+        return f.read(), (info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def read_checkpoint(path):
+    raw, ident = slurp(path)
+    data = json.loads(raw.decode('utf-8'))
+    if not isinstance(data, dict):
+        return data
+    digest = data.pop('sum', None)
+    st = State(data)
+    if sealed(raw):
+        st.trusted, st.disk = True, {'big': (digest, ident)}
+        vol = vol_path(path)
+        if vol:
+            try:
+                raw, ident = slurp(vol)
+                small = json.loads(raw.decode('utf-8'))
+                if sealed(raw) and small.pop('of', None) == digest:
+                    for p, index in small.pop('verify', {}).items():
+                        if p in st['files']:
+                            st['files'][p]['verify'] = index
+                    st.update({k: v for k, v in small.items() if k in VOLATILE})
+                    st.disk['vol'] = (small.pop('sum'), ident)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                pass
+    return st
+
+
+def state_ok(d):
+    """摘要相符的只核对版本（以后升 STATE_V 时，旧版本写的带摘要断点不能因此免检）；其余走 valid_state。"""
+    if getattr(d, 'trusted', False):
+        return d.get('v') == STATE_V
+    return valid_state(d)
+
+
+def split_state(st):
+    """→ (大文件内容, 小文件内容)。verify 指针从各日志的记录里拿出来，按路径放进小文件。"""
+    big = {k: v for k, v in st.items() if k not in VOLATILE}
+    big['trk'] = {}
+    verify, big['files'] = {}, {}
+    for p, fs in st['files'].items():
+        if 'verify' in fs:
+            verify[p] = fs['verify']
+            fs = {k: v for k, v in fs.items() if k != 'verify'}
+        big['files'][p] = fs
+    small = {k: st[k] for k in VOLATILE if k in st}
+    small['verify'] = verify
+    return big, small
+
+
+def mkstemp(folder, prefix):
+    """同 tempfile.mkstemp（O_EXCL 的随机名、0600、不跟随预置的符号链接），但不为它导入 tempfile（约 5 ms）。"""
+    while True:
+        name = os.path.join(folder, prefix + os.urandom(6).hex())
+        try:
+            return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), name
+        except FileExistsError:
+            continue
+
+
+def atomic_write(path, text):
     tmp = None
     try:
-        d = os.path.dirname(state_path) or '.'
-        os.makedirs(d, mode=0o700, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=d, prefix=TMP_PREFIX, text=True)
+        fd, tmp = mkstemp(os.path.dirname(path) or '.', TMP_PREFIX)
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            f.write(json.dumps(st))           # dumps 走 C 编码器；流式 dump 是纯 Python，慢一个量级
-        os.replace(tmp, state_path)
+            f.write(text)
+        os.replace(tmp, path)
         tmp = None
-    except Exception:
-        pass
     finally:
         if tmp:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+
+
+def file_ident(path):
+    info = os.lstat(path)
+    return info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def save(state_path, st):
+    """原子写；mkstemp 保证临时文件 0600 且不会跟随预置的符号链接。
+    内容与盘上（读入或上次写出时的摘要与文件身份）相同的文件不重写：空闲会话每轮只重写小文件。"""
+    try:
+        os.makedirs(os.path.dirname(state_path) or '.', mode=0o700, exist_ok=True)
+        vol = vol_path(state_path)
+        big, small = split_state(st) if vol else (st, None)
+        disk = st.disk if isinstance(st, State) and st.disk else {}
+        for key, path, data in (('big', state_path, big), ('vol', vol, small)):
+            if data is None:
+                continue
+            if key == 'vol':
+                data = dict(of=disk['big'][0], **data)       # 摘要成对：大文件刚写完，这里一定有
+            text = seal(data)
+            digest = text[-34:-2]
+            try:
+                same = disk.get(key, (None,))[0] == digest and disk[key][1] == file_ident(path)
+            except OSError:
+                same = False
+            if not same:
+                atomic_write(path, text)
+                disk[key] = (digest, file_ident(path))
+        if isinstance(st, State):
+            st.disk = disk
+    except Exception:
+        pass
 
 
 # ── 本地计价。标准 API 美元/百万 token，2026-12-14 核对 ─────────────────
@@ -655,6 +782,7 @@ DEEPSEEK_NAMES = {'deepseek-flash': 'deepseek-flash', 'deepseek-v4.1-flash': 'de
                   'deepseek-v4-pro': 'deepseek-v4-pro'}
 
 
+@lru_cache(maxsize=None)
 def deepseek_table(model):
     """小写并去掉 [1m] 的模型名 → DEEPSEEK_PRICES 的平时价键；认不出返回 None。"""
     dated = re.fullmatch(r'(.*)-(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])', model)
@@ -748,17 +876,8 @@ def project_logs(root, midnight):
                         yield from logs(group.path)
 
 
-def read_checkpoint(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, encoding='utf-8') as f:
-        info = os.fstat(f.fileno())
-        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
-            raise OSError
-        return json.load(f)
-
-
 def new_state():
-    return {k: v.copy() if isinstance(v, (dict, list)) else v for k, v in EMPTY.items()}
+    return State({k: v.copy() if isinstance(v, (dict, list)) else v for k, v in EMPTY.items()})
 
 
 def checkpoint_matches(path, info, fs, rotation=None):
@@ -822,10 +941,12 @@ def daily_file(path, info, day, scan_budget, rotation):
     checkpoint = daily_checkpoint(path)
     try:
         state = read_checkpoint(checkpoint)
-        if (not valid_state(state) or state.get('day') != list(day)
+        if (not state_ok(state) or state.get('day') != list(day)
                 or state['files'].keys() != {path}
                 or not checkpoint_matches(path, info, state['files'][path], rotation)):
             state = None
+        elif not state.trusted:
+            save(checkpoint, state)                # 旧版写的断点：校验过一遍就补上摘要，以后免校验
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         state = None
     if state is None:
@@ -869,6 +990,7 @@ def fork_usage(mid, copies):
     return row, conflict, daily_quality(event.stop, mask, row)
 
 
+@lru_cache(maxsize=None)
 def model_category(model):
     """今日按模型类别分开算：名字含 claude 的是 Claude，其余有名字的是第三方（'other'）。
     空名与 <synthetic>（Claude Code 自造的占位消息）没有类别。"""
@@ -969,7 +1091,7 @@ def local_today(st, day, prices, scan_budget, category=None):
             row, conflict, rank = fork_usage(mid, copies)
         winner = copies[-1][3]                     # fork_usage 已按优先级排序，最后一个提供读数
         key = hashlib.sha256(mid.encode()).hexdigest()
-        if len({model_category(copy[2][U_MODEL]) for copy in copies} - {None}) > 1:
+        if len(copies) > 1 and len({model_category(copy[2][U_MODEL]) for copy in copies} - {None}) > 1:
             undecided.add(key)
         stamps = [copy[2][U_TS] for copy in copies if copy[2][U_TS] >= 0]
         if not stamps:
@@ -1674,8 +1796,9 @@ def forecast(st, kind, pct, reset, now, th, output):
     win, minel, recent = WINDOW[kind] if key != 'sp' else SP_WINDOW[kind]
     if win is None:
         try:
+            from calendar import monthrange
             previous = time.gmtime(reset - 1)
-            win = calendar.monthrange(previous.tm_year, previous.tm_mon)[1] * 86400
+            win = monthrange(previous.tm_year, previous.tm_mon)[1] * 86400
         except (ValueError, OverflowError, OSError):
             win = 0
     left = min(reset - now, win)
@@ -1871,7 +1994,7 @@ def quota_locked(path):
 
 
 def quota_write(path, r5, p5, p7, tracker=None):
-    fd, tmp = tempfile.mkstemp(dir=TMP, prefix='.claude-sl-quota.', text=True)
+    fd, tmp = mkstemp(TMP, '.claude-sl-quota.')
     try:
         with os.fdopen(fd, 'w', encoding='ascii') as f:
             f.write(f"{'-' if r5 is None else r5}\t{'-' if p5 is None else quota_text(p5)}\t{quota_text(p7)}\n")
@@ -2142,7 +2265,7 @@ def main():
     try:
         # 与 bash 侧同一条：只读本人的普通文件，不跟随符号链接（O_NOFOLLOW）。
         loaded = read_checkpoint(state_path)
-        if valid_state(loaded) and (not hashed or loaded.get('sid') == sid):
+        if state_ok(loaded) and (not hashed or loaded.get('sid') == sid):
             st = loaded
     except Exception:
         pass
