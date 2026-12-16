@@ -19,7 +19,7 @@
 | `cost_source` | Relay pricing defaults to `local`. Set `ccswitch` for the legacy read-only ledger |
 | `daily_budget_usd` | Optional positive daily budget in USD, up to six integer and two fractional digits |
 | `model_price` | Repeatable model ID and five nonnegative prices, each up to six integer and nine fractional digits |
-| `step = drop/shrink <item>` | The first valid step replaces the default sequence. Further steps run in order. |
+| `step = drop/shrink <item>` | The first valid step replaces the default sequence. Further steps run in order. The turn-spend item is `turn`; the old name `rate` is still accepted. |
 
 Dropping a parent item also hides the values that depend on it. For example, `step = drop ctx`
 hides the context percentage, token count and compaction count together. The renderer keeps

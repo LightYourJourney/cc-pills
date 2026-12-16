@@ -5,9 +5,9 @@
 #
 # 渲染示例（去色；( ) 为胶囊圆角端帽）：
 #   宽  (ccchat  main [+?]) (Opus 5.5 high) (ctx 42% 419k ↻1) (5h 60% ↺2h26m out 1h42m)
-#       (7d 82% ↺2d3h out 1d1h) ($17.54 $4.9/h) (cache 20m hit 97.4% ↑30.1M ↓290k api 52m)
+#       (7d 82% ↺2d3h out 1d1h) ($17.54 +$1.84) (cache 20m hit 97.4% ↑30.1M ↓290k api 52m)
 #   窄  (ccchat  main) (O5.5·H) (ctx42% 419k) (5h60%) (99% ↑30.1M)
-#   中转站：($3.21 $1.8/h) ($23.40/$50.00 out 3h10m)；估算 $17.54*、下限 $0.42+
+#   中转站：($3.21 +$0.62) ($23.40/$50.00 out 3h10m)；估算 $17.54*、下限 $0.42+
 #   告警胶囊：(cache 8m +275k) (claude major)
 #
 # 设计原因与沿革见 docs/DECISIONS.md；这里只写改代码必须遵守的契约。
@@ -37,7 +37,7 @@
 #                                           没有 5h 时前两项写 -；7d 的 resets_at 充当账号标识。只有后台 python
 #                                           助手持锁（同名 .lock）合并写，同步路径只读第一行、不 fork；可选的第二行是助手共享的 5h 追踪器；见 docs/DECISIONS.md「额度账号级共享」）
 #   并发刷新幂等（同输入同输出 + mv 原子替换）；被 abort 杀掉的刷新进程由下一周期重试补上。
-#   token 缓存仍可读、输入（transcript 属性 / 费用 / 额度及阈值 / 共享额度的整数取整）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
+#   token 缓存仍可读、输入（transcript 属性 / 费用 / 额度及阈值 / 共享额度的整数取整 / 提问 ID）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
 #
 # 外观契约
 # --------
@@ -47,7 +47,7 @@
 #   - 标签（ctx / 5h / 7d / hit / api）用组色：ctx 绿、额度紫、费用青、尾段弱化；
 #     降饱和且避开黄红色相，彩度封顶在告警色的 75%，标签再多也不压过告警。
 #   - 主值（百分比）前景色加粗；会话费用用费用组色（字重 W_ACC）；次值（ctx 量、↻、
-#     重置倒计时、$/h）灰；三级统计（hit、io、api）更弱。
+#     重置倒计时、本轮花费）灰；三级统计（hit、io、api）更弱。
 #   - 语义色只给需要注意的那一项：提醒（out 预测、cache 将过期、ctx ≥ CTX_WARN）黄；
 #     危险（额度已用 ≥ BAD_AT、很快用完、cache 已冷、ctx ≥ CTX_BAD、Claude major）红且加粗；
 #     out 按紧迫度单独定色：已用 ≥ BAD_AT 只让百分比变红，很快用完 out 才红。
@@ -92,7 +92,8 @@
 #     节奏告警与「out 预计用完」由 statusline-tokens.py 计算（窗口均速与近期速率取大；5h 另有更保守的规则：已用 < 20% 不预测）。
 #     低信息量时隐藏：5h 的重置倒计时、以及整个 7d，只在已用 ≥ WARN_AT 或节奏告警时出现。
 #     已用 ≥ 100% 判最高级并显示「用尽」。
-#   - $/h：statusline-tokens.py 对费用做半衰期 20 分钟的 EWMA。
+#   - 本轮花费（+$1.84）：从用户发出当前提问起累计的花费，由 statusline-tokens.py 按 stdin 的 prompt_id 切换起点
+#     （规则见其 turn_update 与 docs/DECISIONS.md「费用胶囊：本轮花费」）；会话费用隐藏、缓存过期、四舍五入后是 $0.00 时隐藏。
 #   - cache：prompt_cache.expires_at 倒计时（TTL 取 prompt_cache.ttl）。剩余 ≥ TTL/2
 #     时隐藏；TTL/6 ~ TTL/2 在尾段弱化显示；不足 TTL/6 升为黄色胶囊；expires_at 已过才判
 #     cold（红），并附「+<recache_tokens_if_cold>」= 过期后下一轮要按 cache write 重写的
@@ -235,7 +236,7 @@ JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
 # token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
-TOK_MAP=" in:t_in out:t_out rate:p_rate comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest rstate:r_state hitpart:t_hitpart q5raw:q5raw q7raw:q7raw "
+TOK_MAP=" in:t_in out:t_out turn:p_turn comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest rstate:r_state hitpart:t_hitpart q5raw:q5raw q7raw:q7raw "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -296,14 +297,14 @@ valid_ts() {
 # 配置文件里写了任何 step 行，就整体替换这份默认序列。
 STEPS=(                                               # 逐项裁定去留，见 docs/DECISIONS.md
   "drop api" "drop msgs" "drop today" "drop claudem" "drop q7r" "shrink io" "drop q5r" "drop cachet"
-  "drop comp" "drop recache" "shrink git" "shrink dir" "shrink hit" "drop q7" "drop rate"
+  "drop comp" "drop recache" "shrink git" "shrink dir" "shrink hit" "drop q7" "drop turn"
   "shrink q5out" "shrink q7out" "shrink dout" "shrink q5" "shrink q7" "shrink spend" "shrink spout" "drop day" "drop spend" "drop cost"
   "shrink claude" "drop claude" "drop dout" "drop spout" "drop q7out" "drop q5out"
   "shrink ctx" "shrink cache" "shrink model" "shrink model" "shrink model"
 )
 # 合法的项名（配置文件里写错的项名会被忽略）。必须写在一行里：判定按「空格 + 项名 + 空格」
 # 匹配，折行会让行尾那一项后面跟的是换行——today 曾因此被当成非法项名。
-ITEM_IDS=" dir git gitst model ctx ctxin q5 q5r q5out q7 q7r q7out cost rate day dout today spend spout cache recache claude claudem comp cachet hit io api msgs "
+ITEM_IDS=" dir git gitst model ctx ctxin q5 q5r q5out q7 q7r q7out cost turn day dout today spend spout cache recache claude claudem comp cachet hit io api msgs "
 
 # ── 用户配置文件（覆盖上面的参数与优先级；不存在则全用默认）──────────────
 # 格式：每行「键 = 值」，# 开头为注释。只认白名单里的键，值不合法则忽略——
@@ -353,6 +354,7 @@ if [ -f "$SL_CONF" ] && [ -r "$SL_CONF" ]; then
           pill_chroma) if [ "$v" -le 40 ]; then PILL_CHROMA=$v; else CONF_BAD="$CONF_BAD $k"; fi ;; esac ;; esac ;;
       step)
         read -r act sid_ extra <<< "$rv"
+        [ "$sid_" = rate ] && sid_=turn                   # 旧项名：$/h 改成本轮花费后，配置里的 step = drop rate 继续有效
         case "$act" in
           drop|shrink) if [ -z "$extra" ] && [[ "$ITEM_IDS" == *" $sid_ "* ]]; then CONF_STEPS+=("$act $sid_")
                        else CONF_BAD="$CONF_BAD step($act $sid_)"; fi ;;
@@ -781,9 +783,10 @@ qleft() {
   else QL="$((s / 86400))d$((s % 86400 / 3600))h"; fi
 }
 
-# ── 后台刷新模式（--refresh <dir> <tp> <sid> <mode> <cost> <q5> <q7> <sp>）──────
+# ── 后台刷新模式（--refresh <dir> <tp> <sid> <mode> <cost> <q5> <q7> <sp> <prompt_id>）──────
 if [ "${1:-}" = "--refresh" ]; then
   dir=${2:-}; tp=${3:-}; sid=${4:-}; mode=${5:-sub}; costraw=${6:--}; q5arg=${7:--}; q7arg=${8:--}; sparg=${9:--}
+  pidarg=${10:--}                          # 提问 ID：jq 里已按 [A-Za-z0-9_-]{1,64} 过滤，助手收参数时再核一次
   printf -v now '%(%s)T' -1
   session_key "$sid"
   # 私有缓存目录：默认位置不存在则创建（0700）；已存在但不是我们的就整轮放弃写缓存。
@@ -894,6 +897,7 @@ if [ "${1:-}" = "--refresh" ]; then
   if [ -n "$tp" ] && [ "$tp" != "-" ] && [ -n "$sid" ] && [ "$sid" != "-" ]; then
     # 输入都没变、且距上次不足 TOK_MIN_GAP 秒 → 跳过 python
     sig="${TOK_V}|$(transcript_sig "$tp")|${costraw}|${q5arg}|${q7arg}|${sparg}|${relayarg}|${WARN_AT},${BAD_AT}"
+    [ "$pidarg" != - ] && sig+="|p${pidarg}"       # 换提问立即重算本轮花费；没有提问 ID 时签名与此前逐字相同
     [[ $skey == _h* ]] && sig+="|${sid}"
     # 共享额度的整数取整进签名：别的会话把读数推到新的整数时，空闲会话要重算预测；小数波动不算，
     # 所以每个会话最多随显示值变化多跑几十次（而不是每 2 秒一次）。不共享时签名不变。
@@ -914,6 +918,7 @@ if [ "${1:-}" = "--refresh" ]; then
       [ "$q5arg" != "-" ] && args+=("q5=${q5arg}")
       [ "$q7arg" != "-" ] && args+=("q7=${q7arg}")
       [ "$sparg" != "-" ] && args+=("sp=${sparg}")
+      [ "$pidarg" != "-" ] && args+=("pid=${pidarg}")
       if [ "$mode" = relay ]; then
         if [ "$COST_SOURCE" = ccswitch ]; then
           args+=("relay=$CCSWITCH_DB")
@@ -1051,7 +1056,9 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
               expires: ($cache.expires_at | num), ttl: (if $cache.ttl == "1h" then 3600 else 300 end),
               recache: ($cache.recache_tokens_if_cold | nn), hit: ($cache.hit_ratio | nn)},
       transcript: ((.transcript_path | strings | select(index("\u0000") == null) | @uri) // "-"),
-      sid: ((.session_id | strings | select(test("\\p{Cc}") | not)) // "-")
+      sid: ((.session_id | strings | select(test("\\p{Cc}") | not)) // "-"),
+      # 提问 ID：只收 [A-Za-z0-9_-]{1,64}（任何别的字符、含换行，整个按没有；首次提问前字段不存在）
+      prompt: ((.prompt_id | strings | select(length >= 1 and length <= 64 and (test("[^A-Za-z0-9_-]") | not))) // "-")
     };
   def quota($q):                              # → [已用%, 重置倒计时, "已用,resets_at"]
     if $q.percent == null then ["-", "-", "-"]
@@ -1097,14 +1104,15 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
           and ((($sl.amount >= $sl.cap) != ($sl.percent >= 100))
                or (($sl.amount / $sl.cap * 100 - $sl.percent) | fabs) > 1)
      then "-" else ($sl.amount | usd) end),
-    (if $sl.cap == null or $sl.cap <= 0 then "-" else ($sl.cap | usd) end)
+    (if $sl.cap == null or $sl.cap <= 0 then "-" else ($sl.cap | usd) end),
+    $in.prompt
   ] | map(tostring | gsub("[\t\n]"; " ") | gsub("\\p{Cc}"; "")   # 约束 16：按 Unicode 剔除控制字符（含 C1，
          | if . == "" then "-" else . end)                         # C locale 下 bash 的 [[:cntrl:]] 认不出）；空串也占位
     | join("\t")' 2>/dev/null <<< "$input")
 
 # 变量名单只写一份，顺序与上面 jq 数组一致；read 与占位符清空共用
 F_STDIN="dir model eff ctx ctxlv ctxin q5 q5r q5arg q7 q7r q7arg costraw apidur cache recache hit hit0 tp sid
-  sp sparg spper spusd splim"
+  sp sparg spper spusd splim promptid"
 # shellcheck disable=SC2229  # 有意展开成变量名单
 IFS=$'\t' read -r $F_STDIN <<< "$fields"
 # @uri 已将原文中的百分号和反斜杠编码；%b 只会解释由编码生成的 \xHH。
@@ -1187,7 +1195,7 @@ declare -A TK=()                                  # 缓存里读到的「键 →
 tokf="${SLT}/claude-sl-tok-${skey}.cache"
 tok_ok=1
 tok_loaded=0                                     # 读到本版格式的 token 缓存（区分「尚未刷新」与「刷新失败」）
-# 新鲜度：生产者写 <cache>.ts。超过 TOK_STALE 秒不读派生值（$/h、out、等级、hit、io、
+# 新鲜度：生产者写 <cache>.ts。超过 TOK_STALE 秒不读派生值（本轮花费、out、等级、hit、io、
 # msgs、comp），只保留 stdin 的额度百分比；没有 .ts 的旧缓存 / 预览假缓存按新鲜处理。
 if [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && { [ -e "${tokf}.ts" ] || [ -L "${tokf}.ts" ]; }; then
   if [ -f "${tokf}.ts" ] && [ ! -L "${tokf}.ts" ] && cache_ok "${tokf}.ts"; then
@@ -1287,16 +1295,16 @@ elif [ -n "$rdate" ]; then
   printf -v today '%(%Y%m%d)T' "$now"
   [ "$rdate" = "$today" ] || { r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; r_state=""; }
 fi
-# rate 与同一份缓存里的 rcost 同源。模式刚切换时隐藏另一种口径的速率。
+# turn 与同一份缓存里的 rcost 同源。模式刚切换时隐藏另一种口径的本轮花费。
 if [ "$mode" = sub ]; then
-  [ -n "$r_cost" ] && p_rate=""
+  [ -n "$r_cost" ] && p_turn=""
   r_cost=""; r_today=""; r_limit=""
 else
   cost_key
   if [ "$r_source" != "$COST_KEY" ]; then
     r_cost=""; r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; r_state=""
   fi
-  [ -n "$r_cost" ] || p_rate=""
+  [ -n "$r_cost" ] || p_turn=""
 fi
 # comp 要进 [ -gt ]：非数字、超过 9 位（19 位会让 [ ] 报「需要整数」写 stderr）按没有处理，
 # 其余按十进制规范化（007 → 7，约束 18）
@@ -1379,11 +1387,11 @@ money() {
 # LB[id] = 标签（写法以它开头时，这段用组标签色 L_*，其余按角色上色）。
 # 取舍顺序见「默认降级序列」（可被配置文件替换）；风险态由调用方置 NODROP。
 declare -A GRP ROLE NODROP NV LV V VW LB FLASH
-# 附属项 → 主项：附属项的文字自己不带标签（↺12m、out 3h、$24/h、今日金额），主项不在时看不出它属于谁。
+# 附属项 → 主项：附属项的文字自己不带标签（↺12m、out 3h、+$1.84、今日金额），主项不在时看不出它属于谁。
 # 回填时主项仍被丢就不恢复它（见 fit）。后六项的主项（5h / ctx / cache / git）默认序列永不丢弃，
 # 配置里写了 step = drop q5 这类才会被丢。claudem / cachet 与 claude / cache 互斥且自带标签，不列。
 declare -A DEPS=()
-declare -A MAIN=([q7r]=q7 [q7out]=q7 [rate]=cost [today]=cost [dout]=day [spout]=spend
+declare -A MAIN=([q7r]=q7 [q7out]=q7 [turn]=cost [today]=cost [dout]=day [spout]=spend
                 [q5r]=q5 [q5out]=q5 [ctxin]=ctx [comp]=ctx [recache]=cache [gitst]=git)
 ITEMS=()
 item() {
@@ -1514,7 +1522,7 @@ fit() {
   for (( i = ${#applied[@]} - 2; i >= 0; i-- )); do
     set -- ${applied[i]}; id=$1; old=$2; new=$3
     [ "${LV[$id]}" = "$new" ] || continue
-    # 主项太宽放不回来时，较窄的附属项也不能单独恢复，否则会只剩「↺12m」「$24/h」。
+    # 主项太宽放不回来时，较窄的附属项也不能单独恢复，否则会只剩「↺12m」「+$1.84」。
     m=${MAIN[$id]:-}; [ "$new" -lt 0 ] && [ -n "$m" ] && [ "${LV[$m]:-0}" -lt 0 ] && continue
     setlv "$id" "$old"; [ "$W" -le "$budget" ] || setlv "$id" "$new"
   done
@@ -1843,8 +1851,12 @@ if [ -n "$q7" ] && { [ "$q7" -ge "$WARN_AT" ] || risky "$q7lv" "$q7"; }; then
 fi
 
 # 费用（见头部「费用口径」）
-# $/h 自身整数部分 ≥7 位（≥100 万美元每小时）或不是「$数字/h」写法按不可信隐藏；会话费用被隐藏时 $/h 跟着隐藏（12-11 用户裁定）
-[[ -z $p_rate || $p_rate =~ ^\$[0-9]{1,6}(\.[0-9]+)?/h$ ]] || p_rate=""
+# 本轮花费：缓存里是十进制金额（写法同 rcost），整数部分 ≥7 位或写法不对按不可信隐藏；四舍五入后是 $0.00 也隐藏；
+# 会话费用被隐藏时它跟着隐藏（12-11 用户裁定）。money 与会话费用同一套舍入，下面各分支都在它之后才重新调用。
+if [ -n "$p_turn" ]; then
+  if [[ $p_turn =~ ^[0-9]{1,6}(\.[0-9]+)?$ ]]; then money "$p_turn"; else MONEY=""; fi
+  case $MONEY in ''|\$0.00) p_turn="" ;; *) p_turn="+$MONEY" ;; esac
+fi
 if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   money "$r_cost"; c=$MONEY; [ -n "$c" ] && [ "${r_unpriced:-0}" -gt 0 ] 2>/dev/null && c="${c}+"
   [ -n "$c" ] && [ "$r_uncertain" = 1 ] && c="${c}?"
@@ -1853,7 +1865,7 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   fi
   if [ "$r_partial" = unknown ] || [ "$r_partial" = both ]; then c=未定价; fi
   item cost usd ACC "$c"
-  item rate usd SEC "${c:+$p_rate}"
+  item turn usd SEC "${c:+$p_turn}"
   # 网关与本地预算独立。手动回退时网关优先于供应商限额，日网关还会隐藏供应商今日金额。
   if [ -n "$sp" ] && [ "$spper" = daily ] && [ "$COST_SOURCE" = ccswitch ]; then
     :
@@ -1893,7 +1905,7 @@ elif [ -n "$costraw" ]; then
   money "$costraw"
   if [ "$mode" = sub ]; then item cost usd ACC "$MONEY"
   else                       item cost usd ACC "${MONEY:+${MONEY}*}"; fi
-  item rate usd SEC "${MONEY:+$p_rate}"
+  item turn usd SEC "${MONEY:+$p_turn}"
 fi
 if [ "$mode" = relay ] && [ -z "$r_cost" ]; then
   if [ "$tok_ok" = 0 ]; then item today usd SEC "已过期"
@@ -2023,6 +2035,6 @@ printf '%s' "$out"                     # 约束 16：%s 而非 %b，外部文本
 
 # ── 脱钩后台刷新（慢段下一周期更新；abort 杀掉也无害，下轮重试）──────────
 [ -n "${CLAUDE_SL_NO_REFRESH:-}" ] || \
-( "$BASH" "$SELF" --refresh "$dir" "${tp:--}" "${sid:--}" "$mode" "${costraw:--}" "${q5arg:--}" "${q7arg:--}" "${sparg:--}" >/dev/null 2>&1 & ) 2>/dev/null   # 测试 / 预览设 CLAUDE_SL_NO_REFRESH=1：不派生后台刷新，结果确定、无残留进程
+( "$BASH" "$SELF" --refresh "$dir" "${tp:--}" "${sid:--}" "$mode" "${costraw:--}" "${q5arg:--}" "${q7arg:--}" "${sparg:--}" "${promptid:--}" >/dev/null 2>&1 & ) 2>/dev/null   # 测试 / 预览设 CLAUDE_SL_NO_REFRESH=1：不派生后台刷新，结果确定、无残留进程
 
 true

@@ -231,10 +231,10 @@ else
   elif [ "$tok_unreadable" -gt 0 ]; then
     res WARN 缓存/token "$tok_n 个缓存里有 $tok_unreadable 个不可读（权限），会被跳过" "chmod 600 \"$SLT\"/claude-sl-tok-*"
   elif [ "$tok_tsbad" -gt 0 ]; then
-    res WARN 缓存/token "有 $tok_tsbad 个新鲜度时间戳损坏或不属于本人：渲染侧会判陈旧，\$/h、out、hit、io、msgs 被隐藏" \
+    res WARN 缓存/token "有 $tok_tsbad 个新鲜度时间戳损坏或不属于本人：渲染侧会判陈旧，本轮花费、out、hit、io、msgs 被隐藏" \
       "删掉对应的 .ts，让后台刷新重写"
   elif [ "$tok_old_ts" -gt 0 ]; then
-    res WARN 缓存/token "有 $tok_old_ts 个缓存超过 TOK_STALE=${TOK_STALE}，其会话仍在活跃（transcript 近 ${TOK_STALE}s 内有写入）或无法判断：\$/h、out、hit、io、msgs 会被隐藏" \
+    res WARN 缓存/token "有 $tok_old_ts 个缓存超过 TOK_STALE=${TOK_STALE}，其会话仍在活跃（transcript 近 ${TOK_STALE}s 内有写入）或无法判断：本轮花费、out、hit、io、msgs 会被隐藏" \
       "回到那个会话让它刷新；若持续不更新，看 数据/stdin 与 缓存/后台刷新"
   elif [ "$tok_no_ts_old" -gt 0 ]; then
     res WARN 缓存/token "有 $tok_no_ts_old 个缓存没有新鲜度时间戳、且已超过 TOK_STALE：本轮仍沿用旧值，后台刷新按 mtime 回填 .ts 后派生项会被隐藏" \

@@ -232,7 +232,7 @@ class ContentSafety(CacheBase):
         os.makedirs(slt, mode=0o700)
         with open(os.path.join(slt, 'claude-sl-tok-inj.cache'), 'w') as f:
             f.write(tok_line(**{'in': '30M\x1b]52;c;SGVsbG8=\x07', 'out': '290k',
-                                'rate': '$4.9/h', 'hit': '97.4', 'msgs': '1'}))
+                                'turn': '1.8400', 'hit': '97.4', 'msgs': '1'}))
         out = self.render('inj', {'CLAUDE_SL_TMP': slt})
         self.assertNotIn('\x1b]52;', out, '缓存内容里的 OSC 序列进入了状态栏')
         self.assertIn('hit 97.4%', out, '合法内容不应被整段丢弃')
@@ -241,12 +241,12 @@ class ContentSafety(CacheBase):
         """缓存里的值只按生产者会写的形状收（宁缺勿假）：字母数字加 . $ / 或「用尽」，形状不对
         的那一项按没有处理，别的项照常显示。"""
         with Sandbox() as sb:
-            sb.write_tok('shape', **{'in': '30M', 'out': '290k', 'rate': '$4.9/h', 'hit': '97.4',
+            sb.write_tok('shape', **{'in': '30M', 'out': '290k', 'turn': '1.8400', 'hit': '97.4',
                                      'msgs': 'a[$(id)]', 'comp': '1 2', 'q5out': '$(id)'})
             out = strip(sb.render(sb.stdin('shape', q5=40), cols=240))
         for bad in ('id)', 'a[', '1 2'):
             self.assertNotIn(bad, out, '形状不对的缓存值上了屏')
-        for good in ('↑30M', '↓290k', '$4.9/h', 'hit 97.4%', '5h 40%'):
+        for good in ('↑30M', '↓290k', '+$1.84', 'hit 97.4%', '5h 40%'):
             self.assertIn(good, out, '形状正确的值不应受牵连')
 
     def test_token_cache_values_have_a_length_cap(self):
@@ -284,15 +284,15 @@ class ContentSafety(CacheBase):
                     self.assertNotIn('↻', o, f'comp={comp!r} 仍被展示')
 
     def test_malformed_money_does_not_take_down_the_cost_group(self):
-        """1.2.3 能过取值形状检查，进算术就报错，整个费用组（会话费用、$/h、今日）一起消失。
-        会话费用本身隐藏时 $/h 跟着隐藏（12-11 用户裁定：附属项不单独出现），今日照常。"""
+        """1.2.3 能过取值形状检查，进算术就报错，整个费用组（会话费用、本轮花费、今日）一起消失。
+        会话费用本身隐藏时本轮花费跟着隐藏（12-11 用户裁定：附属项不单独出现），今日照常。"""
         with Sandbox() as sb:
-            sb.write_tok('money', **{'rcost': '1.2.3', 'rate': '$1.8/h', 'rtoday': '23.4000'})
+            sb.write_tok('money', **{'rcost': '1.2.3', 'turn': '1.8400', 'rtoday': '23.4000'})
             r = sb.render(sb.stdin('money'), cols=240, raw=True,
                           env={'ANTHROPIC_BASE_URL': 'https://relay.example'})
         out = strip(r.stdout)
         self.assertIn('$23.40', out, '一个金额坏了，同组的其他项也跟着消失')
-        self.assertNotIn('/h', out, '会话费用隐藏了，$/h 却单独留下')
+        self.assertNotIn('+$', out, '会话费用隐藏了，本轮花费却单独留下')
         self.assertEqual(r.stderr, '', '金额形状不对时报了错')
 
     def test_unknown_level_renders_like_no_level(self):
@@ -496,16 +496,29 @@ class ContentSafety(CacheBase):
             sb.write_tok('t1', hitpart='1')                 # 只有标记、没有会话值：进程读数不加 ~
             self.assertIn('进程 hit 50.0%', strip(sb.render(d, 240)))
 
-    def test_subscription_mode_hides_relay_rate(self):
-        """模式刚切换时缓存里还留着中转站口径的 rcost + rate：订阅模式下 $/h 与中转站金额
-        都必须隐藏，否则会显示不属于当前模式的 $1.8/h。"""
+    def test_subscription_mode_hides_relay_turn(self):
+        """模式刚切换时缓存里还留着中转站口径的 rcost + turn：订阅模式下本轮花费与中转站金额
+        都必须隐藏，否则会显示不属于当前模式的 +$1.84。"""
         with Sandbox() as sb:
-            sb.write_tok('rr', rcost='3.2100', rate='$1.8/h')
+            sb.write_tok('rr', rcost='3.2100', turn='1.8400')
             o = strip(sb.render(sb.stdin('rr')))
             self.assertIn('$17.54', o)
-            self.assertNotIn('$1.8/h', o, '订阅模式显示了中转站口径的 $/h')
+            self.assertNotIn('+$1.84', o, '订阅模式显示了中转站口径的本轮花费')
             o = strip(sb.render(sb.stdin('rr'), env={'ANTHROPIC_BASE_URL': 'https://relay.example'}))
-            self.assertIn('$1.8/h', o, '对照失效：中转站模式本应显示 $/h')
+            self.assertIn('+$1.84', o, '对照失效：中转站模式本应显示本轮花费')
+
+    def test_relay_mode_hides_a_turn_without_a_matching_ledger_cost(self):
+        """中转站模式下缓存里没有（或口径对不上的）rcost，会话费用回落到 stdin 的「$x*」：缓存里残留的本轮花费
+        （订阅口径的 stdin 差额）不能挂在它后面。"""
+        relay = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+        with Sandbox() as sb:
+            sb.write_tok('rt', turn='1.8400')
+            o = strip(sb.render(sb.stdin('rt'), env=relay))
+            self.assertIn('$17.54*', o)
+            self.assertNotIn('+$1.84', o)
+            sb.write_tok('rt', rcost='3.2100', rsource='local-stale', turn='1.8400')    # 口径（计价配置）对不上
+            o = strip(sb.render(sb.stdin('rt'), env=relay))
+            self.assertNotIn('+$1.84', o)
 
     def test_leading_zero_hit_ratio_is_decimal(self):
         """hit=08.5 要按十进制读成 8.5（短写法 9%），不能让它进算术展开时报非法八进制。"""
@@ -911,7 +924,7 @@ class Hardening(CacheBase):
         """.ts 是符号链接时不信任（指向的时间戳再新也不算）：派生项隐藏，只留 stdin 的值；
         换成同内容的普通文件才显示——对照证明隐藏确实来自符号链接。"""
         with Sandbox() as sb:
-            sb.write_tok('lnk', rate='$99/h', msgs='517')
+            sb.write_tok('lnk', turn='9.9000', msgs='517')
             fresh = os.path.join(sb.dir, 'fresh-ts')
             with open(fresh, 'w') as f:
                 f.write(f'{int(time.time())}\n')
@@ -919,23 +932,23 @@ class Hardening(CacheBase):
             os.symlink(fresh, ts)
             out = strip(sb.render(sb.stdin('lnk', q5=20)))
             self.assertIn('5h 20%', out)
-            for item in ('$99/h', 'm517'):
+            for item in ('+$9.90', 'm517'):
                 self.assertNotIn(item, out, f'符号链接的 .ts 被信任了：{item!r} 仍在展示')
             os.unlink(ts)
             shutil.copy(fresh, ts)
             out = strip(sb.render(sb.stdin('lnk', q5=20)))
-            for item in ('$99/h', 'm517'):
+            for item in ('+$9.90', 'm517'):
                 self.assertIn(item, out, '对照失效：普通文件的新鲜 .ts 应当显示')
 
     def test_dangling_ts_symlink_is_treated_as_stale(self):
         """悬空的 .ts 符号链接也算「有 .ts」：目标不存在时仍不能信任缓存（派生值隐藏）；
         按「没有时间戳 = 新鲜」处理会让它一直冒充当前值。"""
         with Sandbox() as sb:
-            sb.write_tok('dang', rate='$99/h', msgs='517')
+            sb.write_tok('dang', turn='9.9000', msgs='517')
             os.symlink(os.path.join(sb.dir, 'nowhere'),
                        os.path.join(sb.tmp, 'claude-sl-tok-dang.cache.ts'))
             o = strip(sb.render(sb.stdin('dang', q5=20)))
-            for item in ('$99/h', 'm517'):
+            for item in ('+$9.90', 'm517'):
                 self.assertNotIn(item, o, f'悬空 .ts 被当成「没有时间戳」：{item!r} 仍在展示')
             self.assertIn('5h 20%', o)
 

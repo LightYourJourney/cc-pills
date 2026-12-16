@@ -37,7 +37,7 @@ def scenarios(sb):
     """(名称, stdin, token 缓存字段, 额外环境变量, Claude 状态)。"""
     cjk = os.path.join(sb.repo, '课程资料', '量子力学作业')
     os.makedirs(cjk, exist_ok=True)
-    tok = dict(**{'in': '30.1M'}, out='290k', rate='$4.9/h', comp='1', hit='97.4')
+    tok = dict(**{'in': '30.1M'}, out='290k', turn='1.8400', comp='1', hit='97.4')
     return [
         ('常态', sb.stdin('s1', q5=20, q7=40, cache=3000), dict(tok, q5lv='ok', q7lv='ok'), {}, 'none'),
         ('提前用完', sb.stdin('s2', ctx=18, ctx_tok=175000, q5=58, q7=88, cache=500),
@@ -186,16 +186,16 @@ class WidthProperty(unittest.TestCase):
         """后降级的（优先级高的）先恢复：110 列时完整模型名回来，低优先级的额度间距仍是紧凑写法。"""
         with Sandbox() as sb:
             d = sb.stdin('bf', q5=60, q7=82, cache=360, model='Claude Opus 5.5 (1M context)')
-            sb.write_tok('bf', **{'in': '30.1M'}, out='290k', rate='$4.9/h', comp='2', hit='97.4',
+            sb.write_tok('bf', **{'in': '30.1M'}, out='290k', turn='1.8400', comp='2', hit='97.4',
                          q5lv='warn', q5out='1h42m', q7lv='high', q7out='1d1h')
             self.assertNotIn('(1M context)', strip(sb.render(d, 100)))
             o = strip(sb.render(d, 110))
             self.assertIn('Claude Opus 5.5 (1M context)', o)
             self.assertIn('5h60%', o)
 
-    # 附属项的文字自己不带标签（↺12m、out 3h、$24/h、+275k）：主项不在时看不出它属于谁
+    # 附属项的文字自己不带标签（↺12m、out 3h、+$1.84、+275k）：主项不在时看不出它属于谁
     # （DECISIONS「信息项与降级」）。所以任何胶囊的第一项都不该是这种写法。
-    DEPENDENT = re.compile(r'↺|out |!|用尽|\+|\$[0-9.]+/h')
+    DEPENDENT = re.compile(r'↺|out |!|用尽|\+')
 
     def assert_no_orphan(self, o, where, pairs=()):
         """pairs：同一胶囊里靠位置区分、正则认不出的附属项 → (附属项文字, 主项文字)。"""
@@ -208,7 +208,7 @@ class WidthProperty(unittest.TestCase):
 
     def test_backfill_does_not_restore_a_dependent_without_its_main_item(self):
         """回填按逆序撤销降级步骤：主项（7d 百分比 / 会话费用）太宽放不回来时，更窄的附属项
-        （重置倒计时 / $/h / 今日金额）此前会单独回来，行里只剩一个「↺12m」「$24/h」（12-10）。"""
+        （重置倒计时 / 本轮花费 / 今日金额）此前会单独回来，行里只剩一个「↺12m」「+$1.84」（12-10）。"""
         relay = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
         with Sandbox() as sb:
             d = sb.stdin('bo1', q5=20, q7=62, cost=1234.56)
@@ -216,25 +216,25 @@ class WidthProperty(unittest.TestCase):
             self.assertRegex(strip(sb.render(d, 400)), r'7d 62% ↺1\dm', '前提：宽屏时倒计时跟在 7d 后面')
             for c in (64, 65, 75, 76):
                 self.assert_no_orphan(sb.render(d, c), f'订阅 7d C={c}')
-            sb.write_tok('bo2', rate='$24/h')
+            sb.write_tok('bo2', turn='2.4000')
             d = sb.stdin('bo2', cost=27.35)
-            self.assertIn('$27.35 $24/h', strip(sb.render(d, 400)))
+            self.assertIn('$27.35 +$2.40', strip(sb.render(d, 400)))
             for c in range(50, 70):
-                self.assert_no_orphan(sb.render(d, c), f'订阅 $/h C={c}')
-            sb.write_tok('bo3', rcost='1234.56', rate='$1.8/h', rtoday='23.40')
-            sb.write_tok('bo4', rcost='1234.56', rate='$1.8/h', rtoday='23.40',
+                self.assert_no_orphan(sb.render(d, c), f'订阅 本轮花费 C={c}')
+            sb.write_tok('bo3', rcost='1234.56', turn='1.8400', rtoday='23.40')
+            sb.write_tok('bo4', rcost='1234.56', turn='1.8400', rtoday='23.40',
                          **{'in': '30.1M'}, out='290k', hit='97.4')
-            self.assertIn('$1234.56 $1.8/h $23.40', strip(sb.render(sb.stdin('bo4'), 400, env=relay)))
+            self.assertIn('$1234.56 +$1.84 $23.40', strip(sb.render(sb.stdin('bo4'), 400, env=relay)))
             for sid, widths in (('bo3', (57, 58)), ('bo4', (70, 71))):
                 for c in widths:
                     self.assert_no_orphan(sb.render(sb.stdin(sid), c, env=relay), f'中转站 {sid} C={c}',
                                           [('$23.40', '$1234.56')])
             # 主项在场时附属项照常回填：86 列时模型名已缩短（说明走到了序列后段），7d 放不回来，
-            # 会话费用回来了，$/h 跟着回来（把规则写成「附属项一律不恢复」时这里只剩 $27.35）
-            sb.write_tok('bo5', rate='$24/h', **{'in': '30.1M'}, out='290k', hit='97.4', msgs='517')
+            # 会话费用回来了，本轮花费跟着回来（把规则写成「附属项一律不恢复」时这里只剩 $27.35）
+            sb.write_tok('bo5', turn='2.4000', **{'in': '30.1M'}, out='290k', hit='97.4', msgs='517')
             d = sb.stdin('bo5', q5=55, q7=62, cost=27.35, model='Claude Opus 5.5 (1M context)')
             o = strip(sb.render(d, 86))
-            self.assertIn('\ue0b6$27.35 $24/h\ue0b4', o)
+            self.assertIn('\ue0b6$27.35 +$2.40\ue0b4', o)
             self.assertNotIn('(1M context)', o)
             self.assertNotIn('7d', o)
 
@@ -268,15 +268,15 @@ class WidthProperty(unittest.TestCase):
             cases = []
             d = sb.stdin('ia', q5=20, q7=62, cost=1234.56, cache=1200)
             d['rate_limits']['seven_day']['resets_at'] = soon
-            sb.write_tok('ia', rate='$24/h', comp='2', **tail)
+            sb.write_tok('ia', turn='2.4000', comp='2', **tail)
             cases.append(('订阅 7d + 四位数费用', d, {}, []))
             d = sb.stdin('ib', q5=55, q7=62, cost=1234.56, model='Claude Opus 5.5 (1M context)')
             d['rate_limits']['seven_day']['resets_at'] = soon
-            sb.write_tok('ib', rate='$24/h', **tail)
+            sb.write_tok('ib', turn='2.4000', **tail)
             cases.append(('订阅 长模型名', d, {}, []))
-            sb.write_tok('ic', rcost='1234.56', rate='$1.8/h', rtoday='23.40', **tail)
+            sb.write_tok('ic', rcost='1234.56', turn='1.8400', rtoday='23.40', **tail)
             cases.append(('中转站 今日', sb.stdin('ic'), relay, [('$23.40', '$1234.56')]))
-            sb.write_tok('id', rcost='1234.56', rate='$1.8/h', rtoday='923.40', rlimit='5000.00',
+            sb.write_tok('id', rcost='1234.56', turn='1.8400', rtoday='923.40', rlimit='5000.00',
                          dlv='ok', **tail)
             cases.append(('中转站 日限额', sb.stdin('id', model='Claude Opus 5.5 (1M context)'), relay, []))
             for name, d, env, pairs in cases:
@@ -310,7 +310,7 @@ class WidthProperty(unittest.TestCase):
             with Sandbox(conf_extra=conf) as sb:
                 # 附属项以外的内容改变每一步放得下与否，宽度窗口是按这些输入实测的
                 for sid in ('bcp', 'bci', 'bgs'):
-                    sb.write_tok(sid, rate='$24/h', comp='2', msgs='517')
+                    sb.write_tok(sid, turn='2.4000', comp='2', msgs='517')
                 d = prep(sb)
                 if name == 'q5r':
                     d['rate_limits']['five_hour']['resets_at'] = sb.now + 750      # 「↺12m」比「5h 60%」窄
@@ -325,11 +325,11 @@ class WidthProperty(unittest.TestCase):
         conf = '\n'.join('step = drop ' + k for k in ('ctx', 'cost', 'q5', 'cache', 'git'))
         with Sandbox(conf_extra=conf) as sb:
             self.plant_git_status(sb)
-            sb.write_tok('deps', rate='$24/h', comp='2')
+            sb.write_tok('deps', turn='2.4000', comp='2')
             d = sb.stdin('deps', q5=60, cache='cold')
             wide = strip(sb.render(d, 400))
             narrow = strip(sb.render(d, 20))
-            for value in ('419k', '↻2', '$24/h', '↺', '+419k', '[?1]'):
+            for value in ('419k', '↻2', '+$2.40', '↺', '+419k', '[?1]'):
                 self.assertIn(value, wide)
                 self.assertNotIn(value, narrow)
 
@@ -346,7 +346,7 @@ class ColumnsTrust(unittest.TestCase):
         （11-30 用户裁定）。把门槛改成 > 0 时这里会退化成最小形态。"""
         with Sandbox() as sb:
             d = sb.stdin('c10', q5=60, q7=82, cache=360)
-            sb.write_tok('c10', **{'in': '30.1M'}, out='290k', rate='$4.9/h', comp='1',
+            sb.write_tok('c10', **{'in': '30.1M'}, out='290k', turn='1.8400', comp='1',
                          hit='97.4', q5lv='warn', q7lv='high')
             self.assertEqual(sb.render(d, 10), sb.render(d, 400))
             self.assertEqual(sb.render(d, 2**64 + 60), sb.render(d, 400))
@@ -932,7 +932,7 @@ class Robustness(unittest.TestCase):
     def test_absurd_api_duration_and_money_are_hidden(self):
         """离谱数值（12-10 主会话延伸裁定）：api 时长超过一年不显示（1e300 毫秒曾打出「api 1.157e+292d15h」）；
         金额一百万美元以上视为不可信、隐藏该项（1e300 曾打出 301 位数字），其余项照常显示
-        （$/h 例外：费用隐藏时它跟着隐藏，12-11 用户裁定），限额写法的金额不可信时退回百分比，不拼出「今日 /$5.00」。"""
+        （本轮花费例外：费用隐藏时它跟着隐藏，12-11 用户裁定），限额写法的金额不可信时退回百分比，不拼出「今日 /$5.00」。"""
         relay = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
         year_ms = 31536000 * 1000
         with Sandbox() as sb:
@@ -950,7 +950,7 @@ class Robustness(unittest.TestCase):
             def only_sane(o, what):
                 self.assertNotRegex(o, r'\d{8,}|e\+', f'{what}：输出里有离谱的数字｜{o}')
 
-            sb.write_tok('mo1', rate='$24/h')
+            sb.write_tok('mo1', turn='2.4000')
             for cost, shown in ((999999.994, '$999999.99'), (999999.996, ''), (10 ** 6, ''), (1e300, '')):
                 for cols in (400, 80):
                     r = sb.render(sb.stdin('mo1', cost=cost), cols, raw=True)
@@ -959,9 +959,9 @@ class Robustness(unittest.TestCase):
                     only_sane(o, f'cost={cost!r}')
                     self.assertIn('ctx 42%', o)
                     if shown:
-                        self.assertIn(f'{shown} $24/h', o)
+                        self.assertIn(f'{shown} +$2.40', o)
                     else:
-                        self.assertNotIn('$', o, f'cost={cost!r}：费用没有隐藏，或 $/h 单独留下｜{o}')
+                        self.assertNotIn('$', o, f'cost={cost!r}：费用没有隐藏，或本轮花费单独留下｜{o}')
                         if cols == 400:
                             self.assertIn('api 52m', o, '费用隐藏不能带走别的项')
                 # 中转站里没有缓存的费用时回落到 stdin 的费用、写法带「*」：金额隐藏时不能剩下孤零零的「*」
@@ -969,14 +969,14 @@ class Robustness(unittest.TestCase):
                 self.assertEqual('*' in o, bool(shown), f'cost={cost!r}｜{o}')
             # 中转站：会话费用 / 今日 / 日限额各自不可信时隐藏该项，其余照常
             for rc, rt, rl, want, gone in (
-                    ('1e300', '23.40', '5000', ('$23.40/$5000.00',), '$1e'),   # 费用没了，$/h 跟着隐藏，其余照常
-                    ('5', '1e300', '5000', ('$5.00 $1.8/h',), '/$'),
-                    ('5', '23.40', '1e300', ('$5.00 $1.8/h', '$23.40'), '/$'),     # 限额不可信：退回只显示今日
-                    ('999999.99', '23.40', '5000', ('$999999.99 $1.8/h', '$23.40/$5000.00'), None)):
-                sb.write_tok('mo2', rcost=rc, rtoday=rt, rlimit=rl, rate='$1.8/h')
+                    ('1e300', '23.40', '5000', ('$23.40/$5000.00',), '$1e'),   # 费用没了，本轮花费跟着隐藏，其余照常
+                    ('5', '1e300', '5000', ('$5.00 +$1.84',), '/$'),
+                    ('5', '23.40', '1e300', ('$5.00 +$1.84', '$23.40'), '/$'),     # 限额不可信：退回只显示今日
+                    ('999999.99', '23.40', '5000', ('$999999.99 +$1.84', '$23.40/$5000.00'), None)):
+                sb.write_tok('mo2', rcost=rc, rtoday=rt, rlimit=rl, turn='1.8400')
                 o = strip(sb.render(sb.stdin('mo2'), 400, env=relay))
                 only_sane(o, f'relay {rc} {rt} {rl}')
-                self.assertEqual('/h' in o, rc != '1e300', f'relay {rc}：$/h 随会话费用隐藏｜{o}')
+                self.assertEqual('+$1.84' in o, rc != '1e300', f'relay {rc}：本轮花费随会话费用隐藏｜{o}')
                 for w in want:
                     self.assertIn(w, o, f'relay {rc} {rt} {rl}')
                 if gone:
@@ -989,28 +989,31 @@ class Robustness(unittest.TestCase):
                 only_sane(o, f'spend {used} {limit}')
                 self.assertIn(want, o)
 
-    def test_rate_hidden_with_absurd_cost_or_own_value(self):
-        """$/h 的离谱口径（12-11 用户裁定）：会话费用因 ≥100 万美元被隐藏时 $/h 跟着隐藏（订阅与中转站），
-        其余项不受影响；$/h 自身 ≥100 万美元每小时也隐藏，略低于时显示。"""
+    def test_turn_hidden_with_absurd_cost_or_own_value(self):
+        """本轮花费的离谱口径（12-11 用户裁定沿用到 12-16 的本轮花费）：会话费用因 ≥100 万美元被隐藏时它跟着隐藏
+        （订阅与中转站），其余项不受影响；自身整数部分 ≥7 位或写法不对也隐藏，四舍五入后是 $0.00 同样隐藏。"""
         relay = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
         with Sandbox() as sb:
-            sb.write_tok('r1', rate='$24/h')
+            sb.write_tok('r1', turn='2.4000')
             o = strip(sb.render(sb.stdin('r1', cost=2000000), 400))
-            self.assertNotIn('/h', o)
+            self.assertNotIn('+$', o)
             self.assertIn('api 52m', o)
-            sb.write_tok('r2', rcost='1234567.5', rtoday='12.50', rlimit='50', rate='$24/h')
+            sb.write_tok('r2', rcost='1234567.5', rtoday='12.50', rlimit='50', turn='2.4000')
             o = strip(sb.render(sb.stdin('r2'), 400, env=relay))
-            self.assertNotIn('/h', o)
+            self.assertNotIn('+$', o)
             self.assertIn('$12.50/$50.00', o)
-            for rate, shown in (('$999999.9/h', True), ('$1000000/h', False), ('$1e300/h', False),
-                                ('$' + '9' * 40 + '/h', False)):
-                sb.write_tok('r3', rcost='5', rate=rate)
+            for turn, shown in (('999999.9', '+$999999.90'), ('1000000', ''), ('1e300', ''), ('9' * 40, ''),
+                                ('1.2.3', ''), ('-1.5', ''), ('0', ''), ('0.0000', ''), ('0.0049', ''),
+                                ('0.0050', '+$0.01'), ('0.0149', '+$0.01'), ('12.3456', '+$12.35')):
+                sb.write_tok('r3', rcost='5', turn=turn)
                 o = strip(sb.render(sb.stdin('r3'), 400, env=relay))
-                self.assertEqual(rate in o, shown, f'中转站 rate={rate}｜{o}')
+                self.assertEqual('+$' in o, bool(shown), f'中转站 turn={turn}｜{o}')
+                self.assertIn(shown, o)
                 self.assertIn('$5.00', o)
-                sb.write_tok('r4', rate=rate)
+                sb.write_tok('r4', turn=turn)
                 o = strip(sb.render(sb.stdin('r4', cost=5), 400))
-                self.assertEqual(rate in o, shown, f'订阅 rate={rate}｜{o}')
+                self.assertEqual('+$' in o, bool(shown), f'订阅 turn={turn}｜{o}')
+                self.assertIn(shown, o)
                 self.assertIn('$5.00', o)
 
     def plant_branch(self, sb, branch):
@@ -1369,7 +1372,7 @@ class Semantics(unittest.TestCase):
     def test_message_count_item(self):
         with Sandbox() as sb:
             d = sb.stdin('mc', q5=20)
-            sb.write_tok('mc', **{'in': '172M'}, out='1M', rate='$8.4/h', hit='98.4', msgs='517')
+            sb.write_tok('mc', **{'in': '172M'}, out='1M', turn='8.4000', hit='98.4', msgs='517')
             o = strip(sb.render(d, 220))
             self.assertIn('m517', o)
             tail = o.split(o[0])[-1]        # 左端帽取自渲染结果本身（与脚本的 PL_LCAP 同源）
@@ -1378,7 +1381,7 @@ class Semantics(unittest.TestCase):
     def test_third_party_model_abbreviation(self):
         """无空格的模型名：紧凑级取首个 "-" 段并保留方括号（deepseek[1M]·XH）。"""
         with Sandbox() as sb:
-            tok = dict(**{'in': '172M'}, out='1M', rate='$8.4/h', hit='98.4', msgs='517')
+            tok = dict(**{'in': '172M'}, out='1M', turn='8.4000', hit='98.4', msgs='517')
             d = sb.stdin('mm', model='deepseek-flash[1M]', effort='xhigh')
             sb.write_tok('mm', **tok)
             self.assertIn('deepseek-flash[1M] xhigh', strip(sb.render(d, 220)))
@@ -1611,6 +1614,86 @@ class Semantics(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(sb.tmp, 'claude-sl-tok-nul.cache')),
                              '截断后的路径被当成 transcript 交给了 token 助手')
 
+    def test_prompt_id_flows_from_stdin_to_the_turn_capsule(self):
+        """端到端：stdin 的 prompt_id（jq 里取出、只收 [A-Za-z0-9_-]{1,64}）→ --refresh 参数 → 助手的本轮花费 →
+        token 缓存 → 同步路径渲染成「+$x.xx」。换提问时要立即重算：签名带上提问 ID，不等 TOK_MIN_GAP（10 秒）。"""
+        with Sandbox() as sb:
+            tp = os.path.join(sb.dir, 't.jsonl')
+            with open(tp, 'w') as f:
+                f.write(json.dumps({'type': 'assistant', 'timestamp': '2026-10-28T06:00:00Z',
+                                    'message': {'id': 'm1', 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn',
+                                                'usage': {'input_tokens': 10, 'output_tokens': 1,
+                                                          'cache_creation_input_tokens': 0,
+                                                          'cache_read_input_tokens': 0}}}) + '\n')
+            cache = os.path.join(sb.tmp, 'claude-sl-tok-pid1.cache')
+            live = {'CLAUDE_SL_NO_REFRESH': ''}
+
+            def frame(cost, **extra):
+                return sb.stdin('pid1', cost=cost, transcript_path=tp, **extra)
+
+            def turn_cache(want, what, wait=40):
+                """等后台刷新写出缓存里的 turn（没有该键时 want = None）。"""
+                deadline = time.time() + wait
+                got = 'unset'
+                while time.time() < deadline:
+                    time.sleep(0.1)
+                    if not os.path.exists(cache) or os.path.exists(os.path.join(sb.tmp, 'claude-sl-lock-pid1')):
+                        continue
+                    with open(cache) as f:
+                        kv = dict(l.rstrip('\n').split('=', 1) for l in f if '=' in l)
+                    got = kv.get('turn')
+                    if got == want:
+                        return
+                self.fail(f'{what}：缓存里的 turn 是 {got!r}，应为 {want!r}')
+
+            sb.render(frame(5.0), env=live)                           # 没有提问 ID：只记下金额
+            turn_cache(None, '首次提问前')
+            sb.render(frame(7.0, prompt_id='abc-123_X'), env=live)    # 新提问：起点 = 上次见到的 5
+            turn_cache('2.0000', '新提问')
+            o = strip(sb.render(frame(7.0, prompt_id='abc-123_X')))   # 同步路径只读缓存
+            self.assertIn('$7.00 +$2.00', o)
+            sb.render(frame(7.0, prompt_id='next'), env=live)         # 金额没变、只换了提问：立即重算
+            turn_cache('0.0000', '换提问', wait=6)                     # 远短于 TOK_MIN_GAP：靠签名里的提问 ID，不是靠间隔
+            self.assertNotIn('+$', strip(sb.render(frame(7.0, prompt_id='next'))), '$0.00 不显示')
+            # 不合格的提问 ID 按没有：不改动记录里的提问
+            sb.render(frame(9.0, prompt_id='bad id!'), env=live)
+            turn_cache('2.0000', '坏的提问 ID 不切换提问')
+
+    def test_only_well_formed_prompt_ids_reach_the_helper(self):
+        """jq 里只收 [A-Za-z0-9_-]{1,64}：别的字符（含空格、换行、非 ASCII）、超长、空串、非字符串，整个按没有——
+        不给助手 pid= 参数。假 python3 记下助手收到的参数。"""
+        with Sandbox() as sb:
+            tp = os.path.join(sb.dir, 't.jsonl')
+            with open(tp, 'w') as f:
+                f.write('{}\n')
+            b = os.path.join(sb.dir, 'fakebin')
+            os.makedirs(b)
+            log = os.path.join(sb.dir, 'args.log')
+            with open(os.path.join(b, 'python3'), 'w') as f:
+                f.write('#!/bin/sh\n{ printf "ARGS\\n"; for a in "$@"; do printf "%s\\n" "$a"; done; '
+                        'printf "END\\n"; } >> "' + log + '"\nexit 0\n')
+            os.chmod(os.path.join(b, 'python3'), 0o755)
+            env = {'CLAUDE_SL_NO_REFRESH': '', 'PATH': b + os.pathsep + sb.env['PATH']}
+            cases = [('ok-1_X', True), ('a' * 64, True), ('a b', False), ('a' * 65, False), ('é', False),
+                     ('a\nb', False), ('a/b', False), ('', False), (123, False), (['a'], False), (None, False)]
+            for i, (pid, ok) in enumerate(cases):
+                sid = f'pf{i}'
+                d = sb.stdin(sid, transcript_path=tp)
+                if pid is not None:
+                    d['prompt_id'] = pid
+                sb.render(d, env=env)
+                deadline = time.time() + 30
+                args = None
+                while time.time() < deadline and args is None:
+                    time.sleep(0.05)
+                    if os.path.exists(log):
+                        with open(log) as f:
+                            blocks = [x for x in f.read().split('ARGS\n') if x.endswith('END\n')]
+                        args = next((x.split('\n') for x in blocks if sid in x and 'statusline-tokens' in x), None)
+                self.assertIsNotNone(args, f'prompt_id={pid!r}：助手没有被调用')
+                got = [a for a in args if a.startswith('pid=')]
+                self.assertEqual(got, [f'pid={pid}'] if ok else [], f'prompt_id={pid!r}')
+
     def test_context_tokens_just_under_one_million_round_to_1m(self):
         """999600 四舍五入到千位已是 1000k：应进位显示成 1M。"""
         with Sandbox() as sb:
@@ -1797,6 +1880,26 @@ class Facts(unittest.TestCase):
         with Sandbox(conf_extra='step = drop ctx leftover') as sb:
             self.assertIn('step(drop ctx)', facts(sb)[0]['conf_bad'])
             self.assertIn('ctx', strip(sb.render(sb.stdin(), 20)))
+
+    def test_legacy_step_name_rate_still_works_as_turn(self):
+        """费用胶囊的 $/h 换成本轮花费后，项名从 rate 改成 turn；配置里已有的 step = drop rate 必须继续有效，
+        诊断也不能把它报成不认识的项名（用户配置：step = drop rate）。"""
+        with Sandbox(conf_extra='step = drop rate\nstep = drop api') as sb:
+            f_, r = facts(sb)
+            self.assertEqual(r.stderr, '')
+            self.assertEqual(f_['conf_bad'], '', '旧项名 rate 被报成非法')
+            sb.write_tok('lg', turn='2.4000')
+            d = sb.stdin('lg')
+            self.assertIn('$17.54 +$2.40', strip(sb.render(d, 400)))
+            narrow = strip(sb.render(d, 40))
+            self.assertNotIn('+$2.40', narrow, 'step = drop rate 没有丢掉本轮花费')
+            self.assertIn('$17.54', narrow, '丢掉的不该是会话费用')
+        with Sandbox(conf_extra='step = drop turn') as sb:                 # 新名同样有效
+            self.assertEqual(facts(sb)[0]['conf_bad'], '')
+            sb.write_tok('lg', turn='2.4000')
+            self.assertNotIn('+$2.40', strip(sb.render(sb.stdin('lg'), 40)))
+        with Sandbox(conf_extra='step = drop rates') as sb:                  # 别的写错的项名照旧报
+            self.assertIn('step(drop rates)', facts(sb)[0]['conf_bad'])
 
     def test_reports_parsed_config(self):
         conf = ('theme = nord\npill_style = jewel\npill_chroma = 7\nstatus_page = off\n'

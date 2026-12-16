@@ -41,7 +41,7 @@ diagnostic modules cannot load, 2 = bad arguments.
 |---|---|
 | Empty line | `环境/jq`, `环境/bash`, `数据/stdin` (renders two fixtures in a temp dir; outputs must differ, must not echo stdin, and must include ctxin plus at least one of model / ctx% / cost / directory) |
 | Text but no pill colours | `缓存/色板`, `缓存/退避`, `环境/终端` |
-| No `$/h`, `hit`, `io`, `msgs`, `out` | `缓存/token` (older than `TOK_STALE` drops derived items) |
+| No `+$` (turn spend), `hit`, `io`, `msgs`, `out` | `缓存/token` (older than `TOK_STALE` drops derived items) |
 | No branch / directory | `环境/git`, `缓存/git` |
 | Service status missing | `缓存/状态页` (older than `STATUS_STALE` hides it) |
 | Local mode shows `未定价` or `+` | Check the transcript model ID and set [custom prices](CONFIGURATION.md#relay-pricing) |

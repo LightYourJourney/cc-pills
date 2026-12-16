@@ -215,31 +215,36 @@ class Accounting(fixtures.Base):
         self.t.window_pace(state, 'day', 15, 100, 13510, 4490, 1800, True, 4490, [50,80], fields)
         self.assertGreater(int(fields['deta']), 4490)
 
-    def test_delayed_billing_is_not_new_spend(self):
-        self.append(self.row(age=1600))
-        self.read()
+    def read_turn(self, pid):
+        result = self.run_tok(self.tp, 'sess', 'relay=' + self.db, 'pid=' + pid)
+        self.assertTrue(result.stdout, result.stderr)
+        return dict(x.split('=', 1) for x in result.stdout.splitlines())
+
+    def shift_turn_time(self, seconds):
         st = self.state('sess')
-        st['trk']['cost'].update(t0=self.now-900, lt=self.now-300)
+        st['turn']['t'] -= seconds
         with open(os.path.join(self.d, 'claude-statusline-sess.json'), 'w') as f:
             json.dump(st, f)
-        self.proxy('late', age=1600, amount='20')
-        out = self.read()
-        self.assertEqual(out['rcost'], '20.0000')
-        self.assertEqual(out['rate'], '$0.00/h')
 
-    def test_streaming_completion_after_a_refresh_counts_toward_ledger_rate(self):
+    def test_delayed_billing_is_not_new_spend(self):
+        """账本里迟到的旧账单（时间早于上次采样）不是本轮花费：起点平移，本轮花费保持 0。"""
+        self.append(self.row(age=1600))
+        self.read_turn('a')
+        self.shift_turn_time(300)
+        self.proxy('late', age=1600, amount='20')
+        out = self.read_turn('b')
+        self.assertEqual(out['rcost'], '20.0000')
+        self.assertEqual(out['turn'], '0.0000')
+
+    def test_streaming_completion_after_a_refresh_counts_toward_the_ledger_turn(self):
         first = json.loads(self.row('s', age=400, input_tokens=0, output_tokens=1))
         first['message']['stop_reason'] = None
         self.write('a.jsonl', [json.dumps(first)])
-        self.read()
-        st = self.state('sess')
-        st['trk']['cost'].update(t0=st['trk']['cost']['t0']-200, lt=st['trk']['cost']['lt']-200)
-        with open(os.path.join(self.d, 'claude-statusline-sess.json'), 'w') as f:
-            json.dump(st, f)
+        self.read_turn('a')
+        self.shift_turn_time(200)
         self.append(self.row('s', age=100, input_tokens=0, output_tokens=400000))
-        out = self.read()
-        amount = float(re.fullmatch(r'\$([0-9.]+)/h', out['rate']).group(1))
-        self.assertGreater(amount, 50)
+        out = self.read_turn('b')
+        self.assertGreater(float(out['turn']), 5)                       # 补全的 400000 输出 ≈ $10
 
     def test_rotating_history_and_duplicate_across_files(self):
         self.write('a.jsonl', [self.row('one'), ' '*300000, self.row('two')])
@@ -558,7 +563,6 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(result['rtoday'], '4.0000')
         self.assertEqual(result['rlimit'], '15.0000')
         self.assertEqual(result['runcertain'], '1')
-        self.assertNotIn('cost', self.state('test')['trk'])
 
     def quote_full(self, row, spec=''):
         """走生产用的 History.rates 计价 → (金额, 是否存疑)；每次用独立目录，互不沾染价格事件。"""
@@ -910,23 +914,21 @@ class LocalAccounting(fixtures.Base):
         last = json.loads(fixtures.line('s', 0, 400000, 'end_turn', iso_utc(last_stamp)))
         return json.dumps(first), json.dumps(last)
 
-    def shift_cost_tracker(self, seconds):
+    def shift_turn_time(self, seconds):
         st = self.state('test')
-        st['trk']['cost']['lt'] -= seconds
-        st['trk']['cost']['t0'] -= seconds
+        st['turn']['t'] -= seconds
         self.t.save(os.path.join(self.d, 'claude-statusline-test.json'), st)
 
-    def test_streaming_completion_after_a_refresh_still_counts_toward_rate(self):
+    def test_streaming_completion_after_a_refresh_still_counts_toward_the_turn(self):
         first, last = self.streaming_pair(self.now - 400, self.now - 100)
         self.write('cfg/projects/a/main.jsonl', [first])
-        self.local()
-        self.shift_cost_tracker(200)
+        self.local('pid=a')
+        self.shift_turn_time(200)
         with open(self.tp, 'a') as f:
             f.write(last + '\n')
-        result = self.local()
+        result = self.local('pid=b')
         self.assertEqual(result['rcost'], '8.0000')
-        amount = float(re.fullmatch(r'\$([0-9.]+)/h', result['rate']).group(1))
-        self.assertGreater(amount, 50)           # 约 $8 / 200s = $144/h，不是 $0.00/h
+        self.assertAlmostEqual(float(result['turn']), 8, places=3)   # 起点是第一块（1 个输出 token）记账后的金额
         self.assertNotIn('touched', self.state('test'))
 
     def test_v1_price_history_preserves_effective_prices_during_upgrade(self):
@@ -951,24 +953,83 @@ class LocalAccounting(fixtures.Base):
         self.write('cfg/projects/a/main.jsonl',
                    [fixtures.line('s', 1000000, 0, None, iso_utc(previous - 100))])
         with mock.patch.object(time, 'time', return_value=previous):
-            self.run_in_process()
+            self.run_in_process('pid=a')
         with open(self.tp, 'a') as f:
             f.write(fixtures.line('s', 1000000, 5000, 'end_turn', iso_utc(now - 30)) + '\n')
         self.write('cfg/projects/a/main/subagents/late.jsonl',
                    [fixtures.line('backfill', 1000000, 0, 'end_turn', iso_utc(previous - 1000))])
         with mock.patch.object(time, 'time', return_value=now):
-            result = self.run_in_process()
+            result = self.run_in_process('pid=b')
         self.assertEqual(result.get('rcost'), '8.1000')
-        self.assertEqual(result.get('rate'), '$1.8/h')  # $0.10 / 200s; the two $4 charges precede the interval.
+        self.assertEqual(result.get('turn'), '0.1000')  # 只有新发生的 $0.10；两笔 $4 在采样区间之前，补记的那笔不算本轮
 
     def test_late_backfill_of_an_old_message_is_still_not_spend(self):
         first, last = self.streaming_pair(self.now - 4000, self.now - 3900)
         self.write('cfg/projects/a/main.jsonl', [first])
-        self.local()
-        self.shift_cost_tracker(200)
+        self.local('pid=a')
+        self.shift_turn_time(200)
         with open(self.tp, 'a') as f:
             f.write(last + '\n')
-        self.assertEqual(self.local()['rate'], '$0.00/h')
+        self.assertEqual(Decimal(self.local('pid=b')['turn']), 0)
+
+    def test_turn_follows_the_prompt_and_rounds_up_new_responses(self):
+        """本地计价：新提问的起点是上次见到的金额；同一提问内后续响应累加。"""
+        self.assertNotIn('turn', self.local('pid=a'))               # 中途接手（$4 已在账上）：本轮不显示
+        self.append_row('m2')
+        self.assertEqual(self.local('pid=b')['turn'], '4.0000')
+        self.append_row('m3')
+        self.assertEqual(self.local('pid=b')['turn'], '8.0000')
+        self.assertEqual(self.local('pid=c')['turn'], '0.0000')
+
+    def append_row(self, mid, unstamped=False, **kw):
+        """追加一条「刚刚」的消息：时间戳取当前时刻（self.now 是 setUp 的时刻，跨秒后会落在上次采样之前，
+        被当成补记而不是本轮的新花费）；unstamped = 时间戳写成 unknown（不确定的消息）。"""
+        kw.setdefault('stamp', int(time.time()))
+        text = self.row(mid, **kw)
+        if unstamped:
+            text = text.replace(iso_utc(kw['stamp']), 'unknown')
+        with open(self.tp, 'a') as f:
+            f.write(text + '\n')
+
+    def test_turn_ignores_old_unpriced_messages_but_hides_new_ones(self):
+        """会话里以前就有的未定价消息不影响本轮花费（此前 $/h 在这种情况下整个隐藏）；本轮新增的才隐藏。"""
+        self.append_row('u', model='claude-unknown')                   # 未定价（Claude 类但没有价）
+        self.local('pid=a')
+        self.append_row('m2')
+        result = self.local('pid=b')
+        self.assertEqual((result['turn'], result['runpriced']), ('4.0000', '1'))
+        self.append_row('u2', model='claude-unknown')
+        result = self.local('pid=b')
+        self.assertEqual(result['runpriced'], '2')
+        self.assertNotIn('turn', result, '本轮新增了未定价消息：差额偏低，隐藏')
+        self.append_row('m3')
+        self.assertNotIn('turn', self.local('pid=b'))
+        self.append_row('m4')
+        self.assertEqual(self.local('pid=c')['turn'], '4.0000', '下一次提问：以前的未定价消息不再影响；起点是上次见到的金额')
+        self.append_row('m5')
+        self.assertEqual(self.local('pid=c')['turn'], '8.0000')
+
+    def test_turn_hides_when_an_uncertain_message_is_new_in_the_turn(self):
+        """不确定（runcertain）的消息若是本轮新增也隐藏；以前就有的不影响。"""
+        self.append_row('t', unstamped=True)
+        result = self.local('pid=a')
+        self.assertEqual(result['runcertain'], '1')
+        self.append_row('m2')
+        self.assertEqual(self.local('pid=b')['turn'], '4.0000')
+        self.append_row('t2', unstamped=True)
+        result = self.local('pid=b')
+        self.assertEqual(result['runcertain'], '1')
+        self.assertNotIn('turn', result)
+        self.assertIn('turn', self.local('pid=c'))
+
+    def test_turn_drops_the_record_when_the_price_config_changes(self):
+        """口径变了（换价格配置，本地计价键变）：丢掉记录，等下一次提问。"""
+        self.local('pid=a')
+        self.append_row('m2')
+        self.assertNotIn('turn', self.local('pid=b', 'local=local1'), '口径变了：本轮不显示')
+        self.assertEqual(self.state('test')['turn']['ep'], 'local1')
+        self.append_row('m3')
+        self.assertEqual(self.local('pid=c', 'local=local1')['turn'], '4.0000', '下一次提问：起点是新口径下上次见到的金额')
 
     def test_legacy_touched_key_is_harmless_and_dropped(self):
         """PR #1 之后 touched 只写不读：旧断点里残留的键不能让断点作废，读入后丢掉。"""
@@ -1413,7 +1474,7 @@ class LocalAccounting(fixtures.Base):
         result = self.local()
         self.assertEqual(result['rpartial'], 'both')
         self.assertNotIn('rtoday', result)
-        self.assertNotIn('rate', result)
+        self.assertNotIn('turn', result)
         self.assertEqual(self.local('prices=claude-unknown,2,3,4,5,6')['rtoday'], '4.0000')
 
     def test_source_switch_does_not_reuse_rates_or_matched_rows(self):
@@ -1421,9 +1482,9 @@ class LocalAccounting(fixtures.Base):
         self.local()
         result = self.run_tok(self.tp, 'test', 'relay=' + db)
         self.assertIn('rsource=ccswitch', result.stdout)
-        self.assertEqual(self.state('test')['trk']['cost']['ep'], 'ledger')
+        self.assertEqual(self.state('test')['turn']['ep'], 'ledger')
         self.assertEqual(self.local()['rcost'], '4.0000')
-        self.assertEqual(self.state('test')['trk']['cost']['ep'], 'local')
+        self.assertEqual(self.state('test')['turn']['ep'], 'local')
 
     def test_provenance_warnings_and_stale_display(self):
         env = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
