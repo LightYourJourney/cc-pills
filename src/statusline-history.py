@@ -200,7 +200,7 @@ def update_price_events(state, overrides, dated, now):
 class History:
     """Call under exclusive(). Price events are independent of session checkpoints."""
 
-    def __init__(self, root, now, zone, overrides, dated, standard, standard_date):
+    def __init__(self, root, now, zone, overrides, dated, standard, standard_date, more=()):
         self.root = root
         path = root / 'prices.json'
         state = read(path) or dict(version=1, events={}, active={}, zone=system_zone(now))
@@ -217,7 +217,12 @@ class History:
         update_price_events(state, overrides, dated, int(now))
         # Keep each built-in schedule with its verification date, including the long tier.
         catalog = state.setdefault('catalog', {})
-        catalog[standard_date] = {k: price_strings(v) for k, v in standard.items()}
+        # 每张内置表各占一个核对日；较新的表（如 DeepSeek）单独成表，旧版只会重写自己那一天，
+        # 且表里每项都是五个定点数字符串（高峰价用 ':peak' 键），旧版读到也不报错。
+        builtin = {}
+        for day, table in ((standard_date, standard), *more):
+            builtin.setdefault(day, {}).update({k: price_strings(v) for k, v in table.items()})
+        catalog.update(builtin)
         parsed_catalog = []
         for day, table in catalog.items():
             if not isinstance(day, str) or not isinstance(table, dict):
@@ -267,7 +272,9 @@ class History:
         if prior:
             self.changed_zone |= prior.get('changed_zone', False)
 
-    def rates(self, model, base, stamp, long_context):
+    def rates(self, model, base, stamp, long_context, table=None):
+        """table 指定内置价表里的键（如 DeepSeek 的平时 / 高峰价）；不给时按 base 与长上下文选键。
+        自定义价永远按 model / base 先查，table 只影响内置表。"""
         uncertain = None
         for key in ((model, base) if model != base else (base,)):
             records = self.events.get(key)
@@ -283,13 +290,13 @@ class History:
                 # A future price is not proof of an earlier price; it is only a fallback.
                 if records[0][1] is not None:
                     uncertain = (records[0][0], records[0][1])
-        key = base + ':long' if long_context else base
-        for ts, table in reversed(self.catalog):
-            if key in table:
+        key = table or (base + ':long' if long_context else base)
+        for ts, prices in reversed(self.catalog):
+            if key in prices:
                 if ts <= stamp:
-                    return table[key], False
+                    return prices[key], False
                 if uncertain is None or ts < uncertain[0]:
-                    uncertain = (ts, table[key])
+                    uncertain = (ts, prices[key])
         return (uncertain[1], True) if uncertain else (None, True)
 
     def retain(self, rows, sources, quality=None):

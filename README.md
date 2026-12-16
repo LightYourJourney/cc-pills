@@ -36,7 +36,7 @@ measured against)
   and, for the 5h window and daily gateway limit, a recent-rate EWMA; 7d and weekly/monthly
   gateway limits use the window average only. Colours the current state, only warns about the forecast.
 - **Local relay estimates.** The default uses transcripts to calculate session and daily costs.
-  Override model prices or set a daily budget. Only `cost_source = ccswitch` enables the optional ledger.
+  Built-in Claude and DeepSeek (peak and standard) rates; override model prices or set a daily budget. Today's total counts only the session's own model category (Claude or third-party). Only `cost_source = ccswitch` enables the optional ledger.
 - **Never invents numbers.** A missing field hides its item. `warm=false` alone is not "cold".
   Used ≥ 100 % reads "用尽" (exhausted) rather than a negative remainder.
   Implausible values hide their item too: a reset countdown or API duration over a year, a token count
@@ -240,7 +240,7 @@ The `hit` percentage measures cache-read tokens as a share of total input tokens
 
 On the first refresh after upgrading to checkpoint format v15, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
 
-Token counts, costs, `$/h`, hit rates and quota pacing are **client-side estimates**. Subscription mode shows Claude Code's equivalent cost. Local relay costs can differ from a provider's bill. Daily estimates combine readable sessions in the active Claude configuration directory. Incomplete daily data disables local budget forecasts.
+Token counts, costs, `$/h`, hit rates and quota pacing are **client-side estimates**. Subscription mode shows Claude Code's equivalent cost. Local relay costs can differ from a provider's bill. Daily estimates combine readable sessions of the same model category (Claude or third-party) in the active Claude configuration directory. Incomplete daily data disables local budget forecasts.
 
 A trailing `+` means some messages have no price, `?` flags incomplete data, and `*` identifies Claude Code's fallback estimate. Fully unpriced usage shows `未定价`. See [accounting rules](docs/ACCOUNTING.md) and [price and fallback configuration](docs/CONFIGURATION.md).
 

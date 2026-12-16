@@ -25,6 +25,9 @@
      （滑动窗口反而更跳：单笔花费进出窗口即阶跃）。
   3. 主对话 compact 次数（主 transcript 的 system/compact_boundary 且非 sidechain）。
   4. 默认对本会话去重用量按模型逐笔估价，本地自然日合计跨项目按消息 ID 去重。
+     内置价：Claude（2026-12-14 核对）与 DeepSeek 官方价（2026-12-16 核对，UTC 工作日高峰 / 平时分价，
+     见 DEEPSEEK_PRICES）。本地今日只合计与当前会话同类别（Claude / 第三方）的消息，类别取主日志里最近
+     一条有真实模型名的消息，取不到则全部合计；today.json 仍存全部消息（12-16 用户裁定，docs/DECISIONS.md）。
      仅在手动回退模式，中转站会话花费 =【CC Switch 账本】+【尚未入账的尾部】。
      只读取本会话 Claude 账单。先按 session:<message.id> 匹配，再将成功代理请求与
      四种 token 相同且时间相差不超过 10 分钟的消息按时间顺序一对一匹配。
@@ -524,10 +527,6 @@ def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
             event = merge_usage(old_event, event)
             if event == old_event:
                 continue
-            if track_unl and day is None and stamp is not None and stamp >= 0:
-                # 流式消息的后续块：记下本行自己的时间，$/h 靠它认出这次刷新之间的真实增量。
-                touched = st.setdefault('touched', {})
-                touched[mid] = max(touched.get(mid, -1), stamp)
         vals, missing, row = usage_fields(event, track_unl)
         if (mid and cost_after is not None and stamp is not None and stamp >= cost_after
                 and previous != row):
@@ -619,6 +618,43 @@ LOCAL_PRICES = {
 HAIKU_LONG = standard_price('0.50', '0.05')
 LOCAL_PRICES_DATE = '2026-12-14'   # 上表的核对日期，随表一起改
 
+# DeepSeek 官方价，美元/百万 token，2026-12-16 核对：https://api-docs.deepseek.com/quick_start/pricing/
+# 单独成表、单独记核对日：Claude 价格没有重新核对，不能跟着改日期。官方没有单独的缓存写入价，
+# 写入（5 分钟 / 1 小时）按未命中价；高峰价存在同表的 ':peak' 键（每项仍是五个价，旧版读到不报错）。
+def deepseek_price(miss, out, hit):
+    miss = Decimal(miss)
+    return miss, Decimal(out), Decimal(hit), miss, miss
+
+
+DEEPSEEK_PRICES = {
+    'deepseek-flash': deepseek_price('0.15', '0.60', '0.003'),
+    'deepseek-flash:peak': deepseek_price('0.30', '1.20', '0.006'),
+    'deepseek-v4-pro': deepseek_price('0.66', '1.98', '0.022'),
+    'deepseek-v4-pro:peak': deepseek_price('1.32', '3.96', '0.044'),
+}
+DEEPSEEK_PRICES_DATE = '2026-12-16'
+EXTRA_CATALOG = ((DEEPSEEK_PRICES_DATE, DEEPSEEK_PRICES),)
+# 只认官方页列出的名字：Flash 的旧名（官方称由 V4.1 Flash 承接并按 Flash 价计费）与 Pro；
+# 末尾 [1m] 与 DeepSeek 的 -MMDD 日期后缀（-1214、-0813）之外不猜，不猜代理前缀与相似名称。
+DEEPSEEK_NAMES = {'deepseek-flash': 'deepseek-flash', 'deepseek-v4.1-flash': 'deepseek-flash',
+                  'deepseek-v4-flash': 'deepseek-flash', 'deepseek-v4-flash-vision-exp': 'deepseek-flash',
+                  'deepseek-v4-pro': 'deepseek-v4-pro'}
+
+
+def deepseek_table(model):
+    """小写并去掉 [1m] 的模型名 → DEEPSEEK_PRICES 的平时价键；认不出返回 None。"""
+    dated = re.fullmatch(r'(.*)-(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])', model)
+    return DEEPSEEK_NAMES.get(dated.group(1) if dated and dated.group(1) in DEEPSEEK_NAMES else model)
+
+
+def deepseek_peak(stamp):
+    """高峰 = UTC 周一到周五 01:00–04:00 与 06:00–10:00（左闭右开）。时间未知按平时价；
+    中国法定节假日不内置日历，节假日的高峰时段会按高峰价多算。"""
+    if stamp < 0:
+        return False
+    day, second = divmod(stamp, 86400)
+    return (day + 3) % 7 < 5 and second // 3600 in (1, 2, 3, 6, 7, 8, 9)   # 1970-01-01 是周四
+
 
 def custom_prices(spec):
     prices = {}
@@ -637,7 +673,10 @@ def local_quote(row, prices):
     base = re.sub(r'-20[0-9]{6}$', '', model)
     inp, out, read, write, hour = row[U_IN:U_CW1+1]
     long_context = base == 'claude-haiku-5-5' and inp + read + write > 100000
-    rates, uncertain = prices.rates(model, base, row[U_TS], long_context)
+    table = deepseek_table(model)
+    if table and deepseek_peak(row[U_TS]):
+        table += ':peak'
+    rates, uncertain = prices.rates(model, base, row[U_TS], long_context, table)
     if rates is None:
         return None, True
     pi, po, pr, pw, ph = rates
@@ -814,8 +853,36 @@ def fork_usage(mid, copies):
     return row, conflict, daily_quality(event.stop, mask, row)
 
 
-def local_today(st, day, prices, scan_budget):
-    """按本地自然日汇总当前 Claude 配置目录中的会话。未追平时隐藏合计。"""
+def model_category(model):
+    """今日按模型类别分开算：名字含 claude 的是 Claude，其余有名字的是第三方（'other'）。
+    空名与 <synthetic>（Claude Code 自造的占位消息）没有类别。"""
+    name = model.strip().lower()
+    if not name or name == '<synthetic>':
+        return None
+    return 'claude' if 'claude' in name else 'other'
+
+
+def session_category(st, origin):
+    """当前会话的类别 = 它自己主日志里最近一条有真实模型名的消息（按首个有效事件时间，同时间取后写入的）；
+    取不到返回 None，今日保持全部合计。origin 是主日志路径的摘要，子任务日志的模型不参与。"""
+    best = None
+    for mid, row in st['unl'].items():
+        category = model_category(row[U_MODEL])
+        if category and st['origins'].get(mid) == origin and (best is None or row[U_TS] >= best[0]):
+            best = row[U_TS], category
+    return best and best[1]
+
+
+def local_today(st, day, prices, scan_budget, category=None):
+    """按本地自然日汇总当前 Claude 配置目录中的会话，只计与当前会话同类别的消息（category 为 None 时全部）。
+    今日文件仍保存全部消息，不同会话类别不同，过滤只在汇总时做。未追平时隐藏合计。"""
+    undecided = set()                          # 各副本的模型类别互相矛盾的消息，可能属于任何一类，不排除
+
+    def foreign(key, row):
+        # 没有模型名的用量可能属于本类，不排除（沿用不完整口径）
+        return (category is not None and key not in undecided
+                and model_category(row[U_MODEL]) not in (None, category))
+
     root = os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'), 'projects')
     rotation = st.get('day_verify', 0)
     st['day_verify'] = rotation + 1
@@ -885,19 +952,24 @@ def local_today(st, day, prices, scan_budget):
         else:
             row, conflict, rank = fork_usage(mid, copies)
         winner = copies[-1][3]                     # fork_usage 已按优先级排序，最后一个提供读数
+        key = hashlib.sha256(mid.encode()).hexdigest()
+        if len({model_category(copy[2][U_MODEL]) for copy in copies} - {None}) > 1:
+            undecided.add(key)
         stamps = [copy[2][U_TS] for copy in copies if copy[2][U_TS] >= 0]
         if not stamps:
-            partial |= conflict or any(row[U_IN:U_CW+1])
+            partial |= not foreign(key, row) and (conflict or any(row[U_IN:U_CW+1]))
             continue
         first = min(stamps)
         if day[0] <= first < day[1]:
             row = list(row)
             row[U_TS] = first
-            key = hashlib.sha256(mid.encode()).hexdigest()
             retained[key], quality[key] = [winner, row, conflict], rank
     total = reliable = Decimal(0)
     priced = False
-    for _, row, conflict in prices.retain(retained, sources, quality):
+    prices.retain(retained, sources, quality)
+    for key, (_, row, conflict) in retained.items():     # retain 就地补回已删日志的留存，今日文件存全部消息
+        if foreign(key, row):
+            continue
         if not any(row[U_IN:U_CW+1]):
             partial |= conflict
             continue
@@ -924,7 +996,7 @@ def fresh_amount(st, mid, last, now, quote):
     return max(Decimal(0), delta)
 
 
-def local_ledger(st, now, day, prices, budget, scan_budget):
+def local_ledger(st, now, day, prices, budget, scan_budget, category=None):
     last = int(st.get('trk', {}).get('cost', {}).get('lt', now))
     total = fresh = Decimal(0)
     unpriced, known = st['anonymous'], 0
@@ -944,7 +1016,7 @@ def local_ledger(st, now, day, prices, budget, scan_budget):
         total += amount
         fresh += fresh_amount(st, mid, last, now, quote)
     try:
-        today, partial, reliable = local_today(st, day, prices, scan_budget)
+        today, partial, reliable = local_today(st, day, prices, scan_budget, category)
         state = 'pending' if reliable is None else 'incomplete' if today is None else None
     except (OSError, ValueError, KeyError, TypeError, IndexError, ArithmeticError):
         today, partial, reliable, state = None, True, None, 'error'
@@ -955,21 +1027,23 @@ def local_ledger(st, now, day, prices, budget, scan_budget):
         budget = None
     return dict(cost=total, fresh=fresh, uncertain=uncertain, unpriced=unpriced,
                 today_global=today, today_cur=today if budget else None, limit=budget,
-                provider_id='local', unknown=bool(unpriced and not known), partial=partial, alert=alert, state=state)
+                provider_id='local', unknown=bool(unpriced and not known), partial=partial, alert=alert, state=state,
+                category=category)
 
 
 def history_module():
     return runpy.run_path(os.path.join(os.path.dirname(__file__), 'statusline-history.py'))
 
 
-def local_accounting(st, now, kv, scan_budget):
+def local_accounting(st, now, kv, scan_budget, origin=None):
     module = history_module()
     root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
     with module['exclusive'](root):
         prices = module['History'](root, now, kv.get('zone'), custom_prices(kv.get('prices', '')),
                                    kv.get('dated', ''), {**LOCAL_PRICES, 'claude-haiku-5-5:long': HAIKU_LONG},
-                                   LOCAL_PRICES_DATE)
-        result = local_ledger(st, now, prices.day, prices, _limit_usd(kv.get('budget')), scan_budget)
+                                   LOCAL_PRICES_DATE, EXTRA_CATALOG)
+        result = local_ledger(st, now, prices.day, prices, _limit_usd(kv.get('budget')), scan_budget,
+                              session_category(st, origin))
         if prices.sweep:
             module['purge_checkpoints'](Path(TMP), prices.day)
         return result, prices.day
@@ -1526,10 +1600,6 @@ def valid_state(d):
         return False
     if not nn_int(d.get('day_verify', 0)):
         return False
-    touched = d.get('touched', {})
-    if not isinstance(touched, dict) or any(
-            not (isinstance(k, str) and nn_int(v) and v < TOK_MAX) for k, v in touched.items()):
-        return False
     if d.get('ledger_db') is not None and not isinstance(d.get('ledger_db'), str):
         return False
     if not all(nn_int(d[k]) and d[k] < SUM_MAX for k in KEYS) or not nn_int(d['comp']):
@@ -1668,6 +1738,7 @@ def main():
         if fs and not checkpoint_matches(p, info, fs):
             st = new_state()
             break
+    st.pop('touched', None)                    # 旧断点残留的键（PR #1 后只写不读），读入后丢掉
     if hashed:
         st['sid'] = sid
     st['ledger_db'] = ledger_key
@@ -1695,7 +1766,8 @@ def main():
             pass
     if local and caught_up:
         try:
-            relay, (midnight, next_midnight) = local_accounting(st, now, kv, scan_budget)
+            relay, (midnight, next_midnight) = local_accounting(
+                st, now, kv, scan_budget, hashlib.sha256(os.fsencode(path)).hexdigest())
         except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError,
                 ImportError, AttributeError, RecursionError):
             relay = None
@@ -1718,16 +1790,16 @@ def main():
         if local and relay['partial']:
             st['trk'].pop('day', None)
         # 本轮已追平并计入追踪器：早于本轮的修正时刻不会再落进下一轮的区间
-        if 'touched' in st:
-            st['touched'] = {k: v for k, v in st['touched'].items() if v >= now}
         if 'cost_changes' in st:
             changes = {k: [entry for entry in entries if entry[0] > now]
                        for k, entries in st['cost_changes'].items()}
             st['cost_changes'] = {k: entries for k, entries in changes.items() if entries}
         if relay['limit'] is not None and relay['today_cur'] is not None:
             # 供应商切换 = 新窗口：epoch 带上 provider_id，避免把两家的速率混在一起
+            # 今日按类别汇总时，类别变了就是另一个总体：epoch 带上类别，不把两类的差额当增速
             track(st, 'day', float(relay['today_cur']), now,
-                  epoch=f"{int(midnight)}:{local or relay['provider_id']}")
+                  epoch=f"{int(midnight)}:{local or relay['provider_id']}"
+                        + (f":{relay['category']}" if relay.get('category') else ''))
     elif cost is not None and not (relay_path or local):          # 中转站模式下不改喂 stdin 费用（口径不同）
         track(st, 'cost', cost, now, epoch='stdin')
     spv = kv.get('sp', '').split(',')

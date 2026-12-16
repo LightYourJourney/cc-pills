@@ -556,15 +556,18 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(result['runcertain'], '1')
         self.assertNotIn('cost', self.state('test')['trk'])
 
-    def quote(self, row, spec=''):
-        """走生产用的 History.rates 计价；每次用独立目录，互不沾染价格事件。"""
+    def quote_full(self, row, spec=''):
+        """走生产用的 History.rates 计价 → (金额, 是否存疑)；每次用独立目录，互不沾染价格事件。"""
         module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
         root = Path(tempfile.mkdtemp(dir=self.d))
         with module['exclusive'](root):
             prices = module['History'](root, self.now, 'UTC', self.t.custom_prices(spec), '',
                                        {**self.t.LOCAL_PRICES, 'claude-haiku-5-5:long': self.t.HAIKU_LONG},
-                                       self.t.LOCAL_PRICES_DATE)
-            return self.t.local_quote(row, prices)[0]
+                                       self.t.LOCAL_PRICES_DATE, self.t.EXTRA_CATALOG)
+            return self.t.local_quote(row, prices)
+
+    def quote(self, row, spec=''):
+        return self.quote_full(row, spec)[0]
 
     def test_local_price_units_and_strict_model_matching(self):
         row = ['claude-sonnet-4-5-20250929', 1000000, 1000000, 1000000, 2000000, 1000000, self.now, 0]
@@ -588,6 +591,246 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(self.quote(row), Decimal('0.00100009'))
         row[self.t.U_CW] = 1
         self.assertEqual(self.quote(row), Decimal('0.005001075'))
+
+    def utc(self, day, clock):
+        return calendar.timegm(time.strptime(f'2026-12-{day} {clock}', '%Y-%m-%d %H:%M:%S'))
+
+    def test_deepseek_peak_hours_follow_utc_weekdays_with_half_open_bounds(self):
+        """高峰 = UTC 周一到周五 01:00–04:00 与 06:00–10:00，左闭右开；周末全天平时价。"""
+        flash = ['deepseek-v4.1-flash', 1000000, 1000000, 1000000, 0, 0, 0, 0]
+        pro = ['deepseek-v4-pro'] + flash[1:]
+        cases = [(18, '00:59:59', False), (18, '01:00:00', True), (18, '03:59:59', True),
+                 (18, '04:00:00', False), (18, '05:59:59', False), (18, '06:00:00', True),
+                 (18, '09:59:59', True), (18, '10:00:00', False), (18, '23:59:59', False),
+                 (19, '02:00:00', False), (19, '07:00:00', False), (20, '08:00:00', False),
+                 (21, '00:59:59', False), (21, '01:00:00', True)]       # 12-18 周五，12-19 / 20 周末，12-21 周一
+        for day, clock, peak in cases:
+            for row, expected in ((flash, ('0.753', '1.506')), (pro, ('2.662', '5.324'))):
+                with self.subTest(day=day, clock=clock, model=row[0]):
+                    row[self.t.U_TS] = self.utc(day, clock)
+                    self.assertEqual(self.quote_full(row), (Decimal(expected[peak]), False))
+
+    def test_deepseek_names_follow_official_aliases_and_nothing_else(self):
+        row = ['', 1000000, 1000000, 1000000, 0, 0, self.utc(19, '12:00:00'), 0]
+        for model in ('deepseek-flash', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1214', 'DeepSeek-V4.1-Flash-1214[1M]',
+                      'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp', 'deepseek-flash[1m]', 'deepseek-flash-0101'):
+            with self.subTest(model=model):
+                row[0] = model
+                self.assertEqual(self.quote(row), Decimal('0.753'))
+        for model in ('deepseek-v4-pro', 'deepseek-v4-pro-0813', 'deepseek-v4-pro[1m]'):
+            with self.subTest(model=model):
+                row[0] = model
+                self.assertEqual(self.quote(row), Decimal('2.662'))
+        for model in ('deepseek-v4.1-pro', 'deepseek-chat', 'deepseek-v4.1-flash-1314', 'deepseek-v4.1-flash-1232',
+                      'deepseek-v4.1-flash-20261214', 'deepseek-v4.1-flash-12', 'deepseek-v4-pro-max',
+                      'openrouter/deepseek-v4.1-flash', 'deepseek/deepseek-v4-pro', 'deepseek-flash-pro',
+                      'deepseek-v4.1-flash-1214-1214', 'deepseek', ''):
+            with self.subTest(model=model):
+                row[0] = model
+                self.assertIsNone(self.quote(row))
+
+    def test_deepseek_cache_writes_cost_the_miss_price(self):
+        row = ['deepseek-v4.1-flash', 0, 0, 0, 2000000, 1000000, self.utc(19, '12:00:00'), 0]
+        self.assertEqual(self.quote(row), Decimal('0.30'))                  # 5 分钟与 1 小时写入都按未命中价
+        row[self.t.U_TS] = self.utc(18, '02:00:00')
+        self.assertEqual(self.quote(row), Decimal('0.60'))
+        row[0] = 'deepseek-v4-pro'
+        self.assertEqual(self.quote(row), Decimal('2.64'))
+
+    def test_deepseek_unknown_time_uses_off_peak_and_is_marked_uncertain(self):
+        row = ['deepseek-v4.1-flash', 1000000, 1000000, 1000000, 0, 0, -1, 0]
+        self.assertEqual(self.quote_full(row), (Decimal('0.753'), True))
+
+    def test_deepseek_before_the_check_date_is_marked_uncertain_like_other_builtin_prices(self):
+        row = ['deepseek-v4.1-flash', 1000000, 1000000, 1000000, 0, 0, 0, 0]
+        for stamp, expected in ((calendar.timegm((2026, 12, 15, 15, 59, 59)), ('0.753', True)),
+                                (calendar.timegm((2026, 12, 15, 16, 0, 0)), ('0.753', False)),
+                                (self.utc(15, '02:00:00'), ('1.506', True))):      # 早于核对时间：峰价照判，标存疑
+            row[self.t.U_TS] = stamp
+            self.assertEqual(self.quote_full(row), (Decimal(expected[0]), expected[1]))
+
+    def test_custom_price_overrides_deepseek_builtin_with_a_flat_rate(self):
+        row = ['deepseek-v4.1-flash', 1000000, 1000000, 1000000, 0, 0, self.utc(18, '02:00:00'), 0]
+        self.assertEqual(self.quote_full(row, 'deepseek-v4.1-flash,1,2,3,4,5'), (Decimal(6), False))
+        row[0] = 'deepseek-v4.1-flash-1214'      # 自定义价只认完整模型名，别名与日期后缀照走内置价
+        self.assertEqual(self.quote(row, 'deepseek-v4.1-flash,1,2,3,4,5'), Decimal('1.506'))
+
+    def test_old_price_file_gains_deepseek_prices_and_stays_readable_by_older_readers(self):
+        module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
+        root = Path(self.d) / 'rates-upgrade'
+        flash = ['deepseek-v4.1-flash', 1000000, 1000000, 1000000, 0, 0, self.utc(18, '02:00:00'), 0]
+        with module['exclusive'](root):
+            module['History'](root, self.now, 'UTC', {}, '', self.t.LOCAL_PRICES, self.t.LOCAL_PRICES_DATE)
+            old = json.loads((root / 'prices.json').read_text())
+            self.assertEqual(list(old['catalog']), [self.t.LOCAL_PRICES_DATE])
+            # 旧文件没有 DeepSeek：升级后同一次读取就能计价，且旧日期的表原样保留
+            upgraded = module['History'](root, self.now, '', {}, '', self.t.LOCAL_PRICES, self.t.LOCAL_PRICES_DATE,
+                                         self.t.EXTRA_CATALOG)
+            self.assertEqual(self.t.local_quote(flash, upgraded), (Decimal('1.506'), False))
+            new = json.loads((root / 'prices.json').read_text())
+            self.assertEqual(new['catalog'][self.t.LOCAL_PRICES_DATE], old['catalog'][self.t.LOCAL_PRICES_DATE])
+            table = new['catalog'][self.t.DEEPSEEK_PRICES_DATE]
+            self.assertEqual(set(table), {'deepseek-flash', 'deepseek-flash:peak', 'deepseek-v4-pro', 'deepseek-v4-pro:peak'})
+            self.assertEqual(table['deepseek-flash'], ['0.15', '0.60', '0.003', '0.15', '0.15'])
+            self.assertEqual(table['deepseek-flash:peak'], ['0.30', '1.20', '0.006', '0.30', '0.30'])
+            self.assertEqual(table['deepseek-v4-pro:peak'], ['1.32', '3.96', '0.044', '1.32', '1.32'])
+            # 1.6.0 对 catalog 的全部要求：每张表的每一项都是五个定点数字符串，且新日期可解析
+            for day, tbl in new['catalog'].items():
+                module['parse_date'](day + 'T00:00:00+08:00')
+                for values in tbl.values():
+                    module['rate_values'](values)
+            # 旧版读写同一个文件（不认识的日期表原样带过）后，新版依旧能给 DeepSeek 计价
+            module['History'](root, self.now + 5, '', {}, '', self.t.LOCAL_PRICES, self.t.LOCAL_PRICES_DATE)
+            again = module['History'](root, self.now + 10, '', {}, '', self.t.LOCAL_PRICES, self.t.LOCAL_PRICES_DATE,
+                                      self.t.EXTRA_CATALOG)
+            self.assertEqual(self.t.local_quote(flash, again), (Decimal('1.506'), False))
+        module['manage'](root, Path(self.d), 'clear-prices')
+        with module['exclusive'](root):
+            fresh = module['History'](root, self.now + 20, '', {}, '', self.t.LOCAL_PRICES, self.t.LOCAL_PRICES_DATE,
+                                      self.t.EXTRA_CATALOG)
+            self.assertEqual(self.t.local_quote(flash, fresh), (Decimal('1.506'), False))
+
+    def test_deepseek_session_is_priced_end_to_end_by_the_message_time(self):
+        friday = self.utc(18, '02:00:00')                         # 高峰
+        events = [fixtures.line('p', 1000000, 1000000, 'end_turn', iso_utc(friday), None),
+                  fixtures.line('q', 1000000, 1000000, 'end_turn', iso_utc(friday + 3 * 3600), None)]
+        events = [e.replace('claude-opus-5-5', 'deepseek-v4.1-flash-1214') for e in events]
+        self.write('cfg/projects/a/main.jsonl', events[:1])
+        with mock.patch.object(time, 'time', return_value=friday + 600):
+            result = self.run_in_process('zone=UTC')
+        self.assertEqual((result['rcost'], result['rtoday'], result['runpriced']), ('1.5000', '1.5000', '0'))
+        self.assertNotIn('rpartial', result)
+        with open(self.tp, 'a') as f:                             # 05:00 平时
+            f.write(events[1] + '\n')
+        with mock.patch.object(time, 'time', return_value=friday + 4 * 3600):
+            result = self.run_in_process('zone=UTC')
+        self.assertEqual((result['rcost'], result['rtoday']), ('2.2500', '2.2500'))
+        self.assertNotIn('rpartial', result)
+
+    # ── 今日按模型类别分开算 ────────────────────────────────────────────
+    CUSTOM = 'dated=2020-01-01T00:00:00Z,custom-x,2,0,0,0,0'
+
+    def session(self, path, sid, *extra):
+        result = self.run_tok(path, sid, 'local=local', 'budget=15', *extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return dict(line.split('=', 1) for line in result.stdout.splitlines())
+
+    def test_model_category_and_session_category(self):
+        for model in ('claude-opus-5-5', 'CLAUDE-sonnet-5', 'anthropic/claude-x', 'my-claude-proxy'):
+            self.assertEqual(self.t.model_category(model), 'claude', model)
+        for model in ('deepseek-v4.1-flash', 'gpt-5', 'custom-x'):
+            self.assertEqual(self.t.model_category(model), 'other', model)
+        for model in ('', '  ', '<synthetic>', '<SYNTHETIC>'):
+            self.assertIsNone(self.t.model_category(model), repr(model))
+        row = lambda model, ts: [model, 1, 0, 0, 0, 0, ts, 0]
+        st = {'unl': {'a': row('claude-opus-5-5', 10), 'b': row('deepseek-flash', 30), 'c': row('<synthetic>', 40),
+                      'd': row('', 50), 'e': row('claude-opus-5-5', 20), 'f': row('gpt-5', 99)},
+              'origins': {k: 'main' for k in 'abcde'} | {'f': 'child'}}
+        self.assertEqual(self.t.session_category(st, 'main'), 'other')      # 取时间最近的真实模型名；子任务日志不算
+        self.assertEqual(self.t.session_category(st, 'child'), 'other')
+        st['unl'] = {k: v for k, v in st['unl'].items() if k in 'cd'}
+        self.assertIsNone(self.t.session_category(st, 'main'))
+        st['unl'] = {'x': row('claude-a', -1), 'y': row('gpt-5', -1)}
+        st['origins'] = {'x': 'main', 'y': 'main'}
+        self.assertEqual(self.t.session_category(st, 'main'), 'other')      # 时间都未知时，后写入的为准
+
+    def test_today_counts_only_the_sessions_own_category(self):
+        if self.now - self.start < 120:
+            self.skipTest('太靠近日界')
+        other = self.write('cfg/projects/b/other.jsonl', [self.row('x', 'custom-x')])      # $2，第三方
+        claude = self.session(self.tp, 'test', self.CUSTOM)
+        self.assertEqual((claude['rcost'], claude['rtoday'], claude['rglobal']), ('4.0000', '4.0000', '4.0000'))
+        self.assertNotIn('rpartial', claude)
+        third = self.session(other, 'other', self.CUSTOM)
+        self.assertEqual((third['rcost'], third['rtoday'], third['rglobal']), ('2.0000', '2.0000', '2.0000'))
+        stored = json.loads((Path(self.d) / 'usage' / 'today.json').read_text())
+        self.assertEqual(len(stored['rows']), 2)                   # 存储仍是全部消息，过滤只在汇总时做
+
+    def test_other_category_gaps_and_conflicts_do_not_mark_this_category_uncertain(self):
+        self.write('cfg/projects/b/mystery.jsonl', [self.row('u', 'mystery-model')])          # 第三方，无价
+        self.write('cfg/projects/b/f1.jsonl', [self.row('c', 'custom-x')])
+        self.write('cfg/projects/b/f2.jsonl', [self.row('c', 'custom-x', count=2000000)])     # 同一消息读数冲突
+        claude = self.session(self.tp, 'test', self.CUSTOM, 'budget=3')
+        self.assertEqual(claude['rtoday'], '4.0000')
+        self.assertNotIn('rpartial', claude)
+        self.assertNotIn('ralert', claude)
+        self.assertEqual(claude['dout'], '用尽')                    # 预测没有被另一类的缺口停掉
+        third = self.session(self.write('cfg/projects/c/third.jsonl', [self.row('t', 'custom-x')]), 'third',
+                             self.CUSTOM, 'budget=3')
+        self.assertIn(third['rpartial'], ('day', 'both'))
+        self.assertNotIn('dout', third)
+
+    def test_same_category_gap_still_marks_today_uncertain_and_alert_only_sees_own_category(self):
+        self.write('cfg/projects/b/gap.jsonl', [self.row('g', 'claude-mystery')])           # Claude 类但无价
+        self.write('cfg/projects/b/third.jsonl', [self.row('x', 'custom-x', count=5000000)])   # $10
+        claude = self.session(self.tp, 'test', self.CUSTOM, 'budget=3')
+        self.assertEqual((claude['rtoday'], claude['rpartial'], claude['ralert']), ('4.0000', 'day', 'reached'))
+        self.assertNotIn('rlimit', claude)
+        third = self.session(self.write('cfg/projects/c/s.jsonl', [self.row('s', 'custom-x')]), 's',
+                             self.CUSTOM, 'budget=11')
+        self.assertEqual(third['rtoday'], '12.0000')              # 另两条第三方 $10 + $2；Claude 的 $4 不计
+        self.assertEqual(third['rlimit'], '11.0000')
+        self.assertNotIn('rpartial', third)
+        self.assertNotIn('ralert', third)
+
+    def test_daily_budget_prediction_sees_only_the_own_category(self):
+        self.write('cfg/projects/b/third.jsonl', [self.row('x', 'custom-x', count=5000000)])   # $10
+        claude = self.session(self.tp, 'test', self.CUSTOM, 'budget=3.5')
+        self.assertEqual((claude['rtoday'], claude.get('dout')), ('4.0000', '用尽'))
+        third = self.session(self.write('cfg/projects/c/s.jsonl', [self.row('s', 'custom-x')]), 's',
+                             self.CUSTOM, 'budget=11')
+        self.assertEqual((third['rtoday'], third['rlimit']), ('12.0000', '11.0000'))
+        self.assertEqual(third.get('dout'), '用尽')
+        third = self.session(self.write('cfg/projects/c/s.jsonl', [self.row('s', 'custom-x')]), 's',
+                             self.CUSTOM, 'budget=13')
+        self.assertNotEqual(third.get('dout'), '用尽')            # 合计 $16 会判用尽；只看本类 $12 不会
+
+    def test_other_category_message_without_a_timestamp_does_not_mark_this_category_uncertain(self):
+        stampless = self.row('t', 'custom-x').replace(iso_utc(self.now), 'unknown')
+        other = self.write('cfg/projects/b/other.jsonl', [stampless])
+        claude = self.session(self.tp, 'test', self.CUSTOM)
+        self.assertEqual(claude['rtoday'], '4.0000')
+        self.assertNotIn('rpartial', claude)
+        self.assertEqual(self.session(other, 'other', self.CUSTOM)['rpartial'], 'day')   # 本类仍标不完整
+
+    def test_subagent_models_do_not_decide_the_session_category(self):
+        if self.now - self.start < 120:
+            self.skipTest('太靠近日界')
+        self.write('cfg/projects/a/main.jsonl', [self.row('m', stamp=self.now - 30)])
+        self.write('cfg/projects/a/main/subagents/child.jsonl', [self.row('c', 'custom-x', stamp=self.now - 5)])
+        result = self.session(self.tp, 'test', self.CUSTOM)
+        self.assertEqual((result['rcost'], result['rtoday']), ('6.0000', '4.0000'))
+
+    def test_unknown_category_keeps_the_all_models_total(self):
+        nameless = json.loads(self.row('n'))
+        del nameless['message']['model']
+        self.write('cfg/projects/a/main.jsonl', [json.dumps(nameless)])
+        self.write('cfg/projects/b/claude.jsonl', [self.row('c')])
+        self.write('cfg/projects/b/third.jsonl', [self.row('x', 'custom-x')])
+        result = self.session(self.tp, 'test', self.CUSTOM)
+        self.assertEqual(result['rtoday'], '6.0000')              # 没有模型名：不分类，沿用全部合计
+        self.assertIn(result['rpartial'], ('day', 'both'))        # 无名用量不能定价，仍沿用不完整口径
+
+    def test_latest_real_model_decides_the_category_and_resets_the_day_tracker(self):
+        if self.now - self.start < 120:
+            self.skipTest('太靠近日界')
+        self.write('cfg/projects/a/main.jsonl', [self.row('m', stamp=self.now - 30)])
+        self.write('cfg/projects/b/other.jsonl', [self.row('x', 'custom-x', count=3000000)])    # 第三方 $6
+        first = self.session(self.tp, 'test', self.CUSTOM)
+        trk = self.state('test')['trk']['day']
+        self.assertEqual((first['rcost'], first['rtoday']), ('4.0000', '4.0000'))
+        with open(self.tp, 'a') as f:
+            f.write(self.row('y', 'custom-x', stamp=self.now - 20) + '\n')
+        flipped = self.session(self.tp, 'test', self.CUSTOM)
+        after = self.state('test')['trk']['day']
+        self.assertEqual((flipped['rcost'], flipped['rtoday']), ('6.0000', '8.0000'))   # 会话仍是整个会话
+        self.assertNotEqual(after['ep'], trk['ep'])
+        self.assertEqual((after['lv'], after['ew']), (8.0, 0.0))  # 重新起算，$4 → $8 的差额不是增速
+        with open(self.tp, 'a') as f:
+            f.write(self.row('z', stamp=self.now - 10, count=2000000) + '\n')
+        back = self.session(self.tp, 'test', self.CUSTOM)
+        self.assertEqual((back['rcost'], back['rtoday']), ('14.0000', '12.0000'))
+        self.assertNotEqual(self.state('test')['trk']['day']['ep'], after['ep'])
 
     def history(self, root, now, zone, overrides, dated):
         module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
@@ -680,7 +923,7 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(result['rcost'], '8.0000')
         amount = float(re.fullmatch(r'\$([0-9.]+)/h', result['rate']).group(1))
         self.assertGreater(amount, 50)           # 约 $8 / 200s = $144/h，不是 $0.00/h
-        self.assertNotIn('s', self.state('test').get('touched', {}))
+        self.assertNotIn('touched', self.state('test'))
 
     def test_v1_price_history_preserves_effective_prices_during_upgrade(self):
         now = 1800000000
@@ -723,24 +966,18 @@ class LocalAccounting(fixtures.Base):
             f.write(last + '\n')
         self.assertEqual(self.local()['rate'], '$0.00/h')
 
-    def test_touched_marks_are_kept_until_settled_and_validated(self):
-        first, last = self.streaming_pair(self.now - 400, self.now - 100)
-        self.write('cfg/projects/a/main.jsonl', [first])
-        self.local()
-        with open(self.tp, 'a') as f:
-            f.write(last + '\n')
-        argv = [fixtures.PATH, self.tp, 'test', 'local=local', 'budget=15']
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, 'argv', argv), \
-                mock.patch.object(self.t, 'local_accounting', side_effect=OSError), \
-                mock.patch.object(self.t, 'emit'):
-            self.t.main()
-        self.assertEqual(self.state('test')['touched'], {'s': self.now - 100})
+    def test_legacy_touched_key_is_harmless_and_dropped(self):
+        """PR #1 之后 touched 只写不读：旧断点里残留的键不能让断点作废，读入后丢掉。"""
+        self.assertEqual(self.local()['rcost'], '4.0000')
         base = self.state('test')
-        self.assertTrue(self.t.valid_state(base))
-        for bad in ({'s': 1.5}, {'s': -1}, {1: 2}, [], {'s': True}):
-            self.assertFalse(self.t.valid_state(dict(base, touched=bad)), bad)
-        self.local()
-        self.assertEqual(self.state('test').get('touched', {}), {})
+        self.assertNotIn('touched', base)
+        for legacy in ({'m': self.now}, {'m': 1.5}, {'m': -1}, {1: 2}, [], 'x'):
+            with self.subTest(legacy=legacy):
+                self.assertTrue(self.t.valid_state(dict(base, touched=legacy)))
+                self.t.save(os.path.join(self.d, 'claude-statusline-test.json'), dict(base, touched=legacy))
+                with mock.patch.object(self.t, 'scan_chunk', side_effect=AssertionError('重扫')):
+                    self.assertEqual(self.local()['rcost'], '4.0000')   # 断点仍有效，没有从头重扫
+                self.assertNotIn('touched', self.state('test'))
 
     def test_zone_switch_with_unfinished_first_scan_keeps_transition_flag(self):
         self.write('cfg/projects/b/other.jsonl', [self.row('b')])
@@ -871,10 +1108,10 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(self.local(dates)['rtoday'], '3.0000')
 
     def test_deleted_log_repricing_retains_only_digests_and_numeric_inputs(self):
-        path = self.write('cfg/projects/b/private-name.jsonl', [self.row('secret-id', 'custom')])
-        self.assertEqual(self.local('dated=2020-01-01T00:00:00Z,custom,2,0,0,0,0')['rtoday'], '6.0000')
+        path = self.write('cfg/projects/b/private-name.jsonl', [self.row('secret-id', 'claude-custom')])
+        self.assertEqual(self.local('dated=2020-01-01T00:00:00Z,claude-custom,2,0,0,0,0')['rtoday'], '6.0000')
         os.remove(path)
-        self.assertEqual(self.local('dated=2020-01-01T00:00:00Z,custom,3,0,0,0,0')['rtoday'], '7.0000')
+        self.assertEqual(self.local('dated=2020-01-01T00:00:00Z,claude-custom,3,0,0,0,0')['rtoday'], '7.0000')
         root = Path(self.d) / 'usage'
         text = (root / 'today.json').read_text()
         for secret in ('secret-id', 'private-name', self.d):
@@ -907,8 +1144,8 @@ class LocalAccounting(fixtures.Base):
             self.assertEqual(last.rates('x', 'x', self.now-1, False), ((2,)*5, True))
             self.assertEqual(last.rates('x', 'x', self.now, False), ((2,)*5, False))
             self.assertEqual(last.rates('x', 'x', self.now+60, False), ((3,)*5, False))
-        self.write('cfg/projects/b/other.jsonl', [self.row('u', 'custom')])
-        prices = 'dated=2099-01-01T00:00:00Z,custom,5,0,0,0,0'
+        self.write('cfg/projects/b/other.jsonl', [self.row('u', 'claude-custom')])
+        prices = 'dated=2099-01-01T00:00:00Z,claude-custom,5,0,0,0,0'
         self.assertEqual(self.local(prices, 'budget=7')['ralert'], 'possible')
         self.assertEqual(self.local(prices, 'budget=3')['ralert'], 'reached')
 
@@ -1162,18 +1399,18 @@ class LocalAccounting(fixtures.Base):
         self.assertIn('rcost=4.0000', emit.call_args.args[0])
 
     def test_unknown_or_partial_does_not_predict_budget(self):
-        self.write('cfg/projects/b/session.jsonl', [self.row('u', 'unknown')])
+        self.write('cfg/projects/b/session.jsonl', [self.row('u', 'claude-unknown')])
         result = self.local()
         self.assertEqual(result['rpartial'], 'day')
         self.assertNotIn('rlimit', result)
         self.assertNotIn('dout', result)
         self.assertEqual(result['rcost'], '4.0000')
-        self.write('cfg/projects/a/main.jsonl', [self.row('m', 'unknown')])
+        self.write('cfg/projects/a/main.jsonl', [self.row('m', 'claude-unknown')])
         result = self.local()
         self.assertEqual(result['rpartial'], 'both')
         self.assertNotIn('rtoday', result)
         self.assertNotIn('rate', result)
-        self.assertEqual(self.local('prices=unknown,2,3,4,5,6')['rtoday'], '4.0000')
+        self.assertEqual(self.local('prices=claude-unknown,2,3,4,5,6')['rtoday'], '4.0000')
 
     def test_source_switch_does_not_reuse_rates_or_matched_rows(self):
         db = fixtures.Relay.make_db(self, self.now)
