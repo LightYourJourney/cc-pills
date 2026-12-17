@@ -103,6 +103,8 @@
 #     cold（红），并附「+<recache_tokens_if_cold>」= 过期后下一轮要按 cache write 重写的
 #     token 数。黄色胶囊在 GAUGE=on 时画往下退的液位（见「外观契约」）。
 #     warm=false 而未到期不显示（它也包含「最近一次响应没报告缓存 token」）。
+#     缓存在到期前意外失效（prompt_cache.last_miss_at，官方口径不含压缩与清理工具结果；只因 TTL 到期的不算）后
+#     MISS_LIVE 秒内显示黄色「cache miss +326k」，多次时「x3 +900k」（次数与重写量都是本会话累计）。
 #   - hit：会话级累计命中率，由 statusline-tokens.py 从 transcript 算出（含 subagent）；
 #     stdin 的 prompt_cache.hit_ratio 是每个进程各自的统计，重启后从零开始，仅作回落。
 #     少数（≤ 5%）消息没上报缓存用量时剔除它们再算，数值前加 ~。
@@ -224,6 +226,7 @@ GAUGE=on                 # on | off：ctx / 5h / 7d / 日预算与网关限额�
 MOTION=on                # on | off：动效——告警液面呼吸、百分比跨档时反显几秒（依赖 refreshInterval，见 DECISIONS）
 FLASH_SECS=6             # 跨档提示（百分比反显）持续的秒数
 TURN_LIVE=10             # 本轮花费最近一次上涨后，保持亮色的秒数（MOTION=on）
+MISS_LIVE=300            # 缓存意外失效后，cache miss 提示保留的秒数
 STATUS_PAGE=off           # on | off：是否定时请求 status.claude.com（off 时零网络请求、不显示服务状态）
 STATUS_TTL=60            # claude 状态页拉取间隔（秒）
 STATUS_STALE=600         # 状态缓存超过此秒数未更新 → 整项隐藏（宁缺勿假）
@@ -1012,7 +1015,7 @@ fi
 read_frame
 printf -v now '%(%s)T' -1             # 约束 17：内建取时间（EPOCHSECONDS 要 5.0，4.2–4.4 会 fork date）
 
-fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$CTX_BAD" "$JQ_CONTEXT"'
+fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$CTX_BAD" --argjson misslive "$MISS_LIVE" "$JQ_CONTEXT"'
   def hfmt:                                   # 四舍五入后 ≥ 1000B 的不是 token 数（1e300 会打出 1e+291B）：隐藏
     if . >= 999950000000 then "-"
     elif . >= 999450000 then "\(. / 100000000 | round / 10)B"
@@ -1059,7 +1062,11 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
       cost: ($cost.total_cost_usd | nn), api_ms: ($cost.total_api_duration_ms | nn),
       cache: {observed: ($cache.caching_observed == true), warm: ($cache.warm == true),
               expires: ($cache.expires_at | num), ttl: (if $cache.ttl == "1h" then 3600 else 300 end),
-              recache: ($cache.recache_tokens_if_cold | nn), hit: ($cache.hit_ratio | nn)},
+              recache: ($cache.recache_tokens_if_cold | nn), hit: ($cache.hit_ratio | nn),
+              miss_at: ($cache.last_miss_at | num), misses: ($cache.misses | nn), rewritten: ($cache.miss_recache_tokens | nn),
+              # 只因 TTL 到期的不算意外：到期前后另有倒计时与 cold 提醒
+              expired: ([$cache.last_miss_cause | obj | .causes | arrays | .[] | strings]
+                        | length > 0 and all(.[]; startswith("ttl_expired")))},
       transcript: ((.transcript_path | strings | select(index("\u0000") == null) | @uri) // "-"),
       sid: ((.session_id | strings | select(test("\\p{Cc}") | not)) // "-"),
       # 提问 ID：只收 [A-Za-z0-9_-]{1,64}（任何别的字符、含换行，整个按没有；首次提问前字段不存在）
@@ -1110,14 +1117,17 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
                or (($sl.amount / $sl.cap * 100 - $sl.percent) | fabs) > 1)
      then "-" else ($sl.amount | usd) end),
     (if $sl.cap == null or $sl.cap <= 0 then "-" else ($sl.cap | usd) end),
-    $in.prompt
+    $in.prompt,
+    # 缓存意外失效（MISS_LIVE 秒内）："<本会话失效次数> <这些请求共重写的 token>"；两个数都是会话累计，官方没给单次的
+    (if $p.observed != true or $p.miss_at == null or $p.expired or $p.miss_at > $now + 60 or $now - $p.miss_at >= $misslive then "-"
+     else "\([($p.misses // 1 | floor), 999] | min) \(if $p.rewritten == null then "-" else ($p.rewritten | hfmt) end)" end)
   ] | map(tostring | gsub("[\t\n]"; " ") | gsub("\\p{Cc}"; "")   # 约束 16：按 Unicode 剔除控制字符（含 C1，
          | if . == "" then "-" else . end)                         # C locale 下 bash 的 [[:cntrl:]] 认不出）；空串也占位
     | join("\t")' 2>/dev/null <<< "$input")
 
 # 变量名单只写一份，顺序与上面 jq 数组一致；read 与占位符清空共用
 F_STDIN="dir model eff ctx ctxlv ctxin q5 q5r q5arg q7 q7r q7arg costraw apidur cache recache hit hit0 tp sid
-  sp sparg spper spusd splim promptid"
+  sp sparg spper spusd splim promptid miss"
 # shellcheck disable=SC2229  # 有意展开成变量名单
 IFS=$'\t' read -r $F_STDIN <<< "$fields"
 # @uri 已将原文中的百分号和反斜杠编码；%b 只会解释由编码生成的 \xHH。
@@ -1507,6 +1517,11 @@ fit() {
   calc_width; WCALC=1; [ "$W" -le "$budget" ] && return
   for st in "${STEPS[@]}"; do
     act=${st%% *}; id=${st#* }
+    # 长的 DeepSeek 名先于花费让位；写在这里而不是 STEPS 里，自定义了 step 的配置同样生效
+    if [ "${MEARLY:-0}" = 1 ] && [ "${LV[model]}" = 0 ] && { [ "$st" = "drop turn" ] || [ "$st" = "drop cost" ]; }; then
+      setlv model 1; applied+=("model 0 1")
+      [ "$W" -le "$budget" ] && { ok=1; break; }
+    fi
     case "$act" in
       drop)    [ -n "${LV[$id]+x}" ] && [ "${LV[$id]}" -ge 0 ] && [ -z "${NODROP[$id]:-}" ] || continue
                # 自定义步骤可能先丢主项。把仍可见的附属项一起丢掉，逆序回填时先试主项。
@@ -1834,6 +1849,12 @@ elif [ "$mbase" != "${mbase%%-*}" ]; then
   case "$mrest" in *'['*) mtail="[${mrest#*[}" ;; esac
   mshort="${mbase%%-*}${mtail}"
 fi
+# DeepSeek 的名字长（deepseek-v4.1-flash high 占 24 列）：缩成 ds-flash（去版本号与 -MMDD 日期，flash / pro 仍分得清），
+# 而且提前缩——fit 在丢本轮花费、会话费用之前先缩它（MEARLY，12-17 用户裁定）
+MEARLY=0
+if [[ $mbase =~ ^[Dd]eep[Ss]eek-([vV][0-9.]+-)?([A-Za-z][A-Za-z0-9-]*)(\[[^]]*\])?$ ]]; then
+  mshort="ds-${BASH_REMATCH[2]%-[01][0-9][0-3][0-9]}${BASH_REMATCH[3]}"; MEARLY=1
+fi
 case "$eff" in low) e1=L ;; medium) e1=M ;; high) e1=H ;; xhigh) e1=XH ;; max) e1=MAX ;; *) e1=$eff ;; esac
 mv=(); pv=""
 for v in "${model}${eff:+ ${eff}}" "${mbase}${eff:+ ${eff}}" "${mshort}${eff:+ ${eff}}" "${mshort}${e1:+·${e1}}"; do
@@ -1969,6 +1990,11 @@ case "$cache" in
        ct=$cm                                   # 过半：尾段弱化；未过半则隐藏
      fi ;;
 esac
+# 缓存意外失效：上面没有更要紧的 cache 提醒时才显示。只有一次时给重写量，多次时前面加次数（x3 +900k，都是会话累计）
+if [ -n "$miss" ] && [ -z "${LV[cache]+x}" ]; then
+  read -r mn mt <<< "$miss"; mr=""; [ "$mt" = - ] || mr="+$mt"; [ "$mn" -gt 1 ] && mr="x${mn}${mr:+ $mr}"
+  item cache cache WARN "cache miss" "miss"; item recache cache WARN "$mr"
+fi
 case "$st_ind" in
   major|critical) item claude claude BAD "claude ${st_ind}" "$st_ind" ;;
 esac

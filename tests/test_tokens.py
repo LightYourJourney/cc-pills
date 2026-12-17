@@ -1153,6 +1153,17 @@ class Pace(Base):
         self.assertEqual((lvl, eta), ('warn', '52m'))
         self.assertEqual(self.q5(self.q5_state(now, 100, 0.01), 100, 8000, now)[0], ('bad', '用尽'))
 
+    def test_q5_eta_close_to_the_reset_is_not_reported(self):
+        """预计用完的时刻要比重置早 30 分钟以上才报：贴着重置的差距小于预测误差。用尽与百分比分级不受影响。"""
+        now, used = 1_000_000, 60.0
+        eta = 40 / 0.02                                       # 近期速率够快：2000 秒后用完
+        for left, shown in ((eta + 1800 + 5, True), (eta + 1800 - 5, False), (eta + 60, False)):
+            (lvl, out), fields = self.q5(self.q5_state(now, used, 0.02), used, left, now)
+            self.assertEqual((out != '-', 'q5eta' in fields), (shown, shown), left)
+            self.assertEqual(lvl, 'warn' if shown else 'ok', left)
+        self.assertEqual(self.q5(self.q5_state(now, 90, 0.02), 90, 600, now)[0], ('high', '-'))
+        self.assertEqual(self.q5(self.q5_state(now, 100, 0.02), 100, 600, now)[0], ('bad', '用尽'))
+
     def test_levels(self):
         p, th = self.t.pace, [50, 80]
         self.assertEqual(p(36, 100, 13020, [64 / 8820], th, 1800)[0], 'warn')

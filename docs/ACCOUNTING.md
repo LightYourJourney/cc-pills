@@ -79,7 +79,7 @@ an ETA then requires at least three increases spanning a minute. (Daily limits o
 The display counts down to an absolute time and hides an expired prediction until
 fresh data arrives. Only reported exhaustion shows `用尽`.
 
-The 5h window is more conservative. Below 20% used there is no forecast at all (no `out`; the level follows the percentage).
+The 5h window is more conservative. Below 20% used there is no forecast at all (no `out`; the level follows the percentage), and an estimate less than 30 minutes ahead of the reset is not shown.
 The recent rate is trusted only with at least three positive increases over the last two half-lives, spanning at
 least a minute, no single one above 90% of the total, and a warmed-up tracker; otherwise only the window
 average counts (once 30 minutes of the window have passed), and `偏快` is never shown. When trusted,

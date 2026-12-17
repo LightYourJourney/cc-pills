@@ -55,10 +55,11 @@
 #   git    git 分支       main（超过 24 字可缩成前 20 字 + …）
 #   gitst  git 状态      [+?]
 #   model  模型 + effort Claude Opus 5.5 (1M context) high → Opus 5.5 high → O5.5 high → O5.5·H
+#                        deepseek-v4.1-flash high → ds-flash high（先于花费缩短）→ ds-flash·H
 #   ctx    ctx 已用      ctx 56% → ctx56%
 #   ctxin  ctx 量        566k
 #   q5     5h 已用       5h 36% → 5h36%
-#   cache  cache 告警    cache 8m → c8m
+#   cache  cache 告警    cache 8m → c8m；意外失效后 5 分钟 cache miss → miss
 #   hit    命中率        hit 98.6% → 99%
 #   io     累计 token    ↑74M ↓421k → ↑74M
 #

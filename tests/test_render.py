@@ -1380,16 +1380,67 @@ class Semantics(unittest.TestCase):
             self.assertIn('m517', tail, '消息数应在尾段胶囊里')
 
     def test_third_party_model_abbreviation(self):
-        """无空格的模型名：紧凑级取首个 "-" 段并保留方括号（deepseek[1M]·XH）。"""
+        """无空格的模型名：紧凑级取首个 "-" 段并保留方括号；DeepSeek 缩成 ds-<档位>，不与同家族别的档位混。"""
         with Sandbox() as sb:
             tok = dict(**{'in': '172M'}, out='1M', turn='8.4000', hit='98.4', msgs='517')
             d = sb.stdin('mm', model='deepseek-flash[1M]', effort='xhigh')
             sb.write_tok('mm', **tok)
             self.assertIn('deepseek-flash[1M] xhigh', strip(sb.render(d, 220)))
-            self.assertIn('deepseek[1M]·XH', strip(sb.render(d, 55)))
+            self.assertIn('ds-flash[1M]·XH', strip(sb.render(d, 55)))
+            for name, short in (('deepseek-v4.1-flash-1214', 'ds-flash'), ('DeepSeek-V4-Pro', 'ds-Pro'),
+                                ('kimi-k2-0905[256k]', 'kimi[256k]'), ('deepseek', 'deepseek')):
+                d = sb.stdin('mm', model=name, effort='high')
+                self.assertIn(f' \ue0b6{short}·H\ue0b4', strip(sb.render(d, 44)), name)
             d = sb.stdin('mg', model='gpt-6.1-sol', effort='high')
             sb.write_tok('mg', **tok)
             self.assertIn('gpt·H', strip(sb.render(d, 50)))
+
+    def test_long_deepseek_name_shrinks_before_the_costs_go(self):
+        """DeepSeek 的长名先于本轮花费、会话费用让位；宽度够时仍是全名，也不抢在今日合计前面缩。自定义 step 同样生效。"""
+        tok = dict(**{'in': '1.3B'}, out='3.1M', hit='98.2', hit0='98', msgs='3436', comp='3', rcost='9.36', rtoday='28.70',
+                   rglobal='28.70', turn='0.06', runpriced='0', rest='estimate', rgest='estimate')
+        relay = {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:1'}
+        for extra in ('', 'step = drop api\nstep = drop msgs\nstep = drop today\nstep = shrink io\nstep = shrink hit\n'
+                          'step = drop rate\nstep = drop cost\nstep = shrink model\nstep = shrink model'):
+            with self.subTest(extra=extra), Sandbox(conf_extra=extra) as sb:
+                sb.write_tok('dm', rdate=time.strftime('%Y%m%d'), rend=str(sb.now + 3600), **tok)
+                d = sb.stdin('dm', ctx=52, ctx_tok=490000, model='deepseek-v4.1-flash', effort='high')
+                wide = strip(sb.render(d, 100, env=relay))
+                self.assertIn('deepseek-v4.1-flash high', wide)
+                narrow = strip(sb.render(d, 82, env=relay))
+                self.assertIn('ds-flash high', narrow)
+                self.assertIn('+$0.06', narrow, '先缩名字，本轮花费还在')
+
+    def miss_input(self, sb, **kw):
+        d = sb.stdin('ms', cache=3500)
+        d['prompt_cache'].update({'misses': 1, 'miss_recache_tokens': 326000, 'last_miss_at': sb.now - 20,
+                                  'last_miss_cause': {'causes': ['tools_changed']}}, **kw)
+        return d
+
+    def test_unexpected_cache_miss_is_shown_for_five_minutes(self):
+        """缓存意外失效：300 秒内显示 cache miss 与重写量；多次时带次数（两个数都是会话累计）。"""
+        with Sandbox() as sb:
+            show = lambda **kw: strip(sb.render(self.miss_input(sb, **kw)))
+            self.assertIn('\ue0b6cache miss +326k\ue0b4', show())
+            self.assertIn('cache miss x3 +900k', show(misses=3, miss_recache_tokens=900000))
+            self.assertIn('cache miss', show(last_miss_at=sb.now - 200))
+            self.assertIn('\ue0b6cache miss\ue0b4', show(misses=None, miss_recache_tokens=None), '缺数只给提示，不编数')
+            self.assertIn('cache miss', show(last_miss_cause=None), '官方说不出原因时也算意外')
+            for kw in ({'last_miss_at': sb.now - 320}, {'last_miss_at': None}, {'last_miss_at': 1e300},
+                       {'last_miss_at': sb.now + 600}, {'last_miss_at': 'x'}, {'caching_observed': False}):
+                self.assertNotIn('miss', show(**kw), kw)
+
+    def test_cache_miss_yields_to_expiry(self):
+        """只因 TTL 到期的不算意外；快到期 / 已冷的提醒更要紧，优先显示。"""
+        with Sandbox() as sb:
+            show = lambda **kw: strip(sb.render(self.miss_input(sb, **kw)))
+            self.assertNotIn('miss', show(last_miss_cause={'causes': ['ttl_expired_5m']}))
+            self.assertIn('cache miss', show(last_miss_cause={'causes': ['ttl_expired_5m', 'tools_changed']}))
+            self.assertIn('cache miss', show(last_miss_cause={'causes': []}))
+            soon = show(expires_at=sb.now + 330)
+            self.assertIn('cache 5m', soon)
+            self.assertNotIn('miss', soon)
+            self.assertNotIn('miss', show(expires_at=sb.now - 5))
 
     def test_status_page_off(self):
         with Sandbox(conf_extra='status_page = off', status='major') as sb:

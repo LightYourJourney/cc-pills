@@ -37,13 +37,15 @@ highlight when a threshold is crossed, with the prompt cache about to expire; cr
   Both rely on `refreshInterval` to finish; without it the last frame stays on screen.
 - **Quota pacing, not just percentages.** Projects "will run out in…" from the window average
   and, for the 5h window and daily gateway limit, a recent-rate EWMA; 7d and weekly/monthly
-  gateway limits use the window average only. The 5h forecast stays silent below 20% used and
-  extrapolates the recent rate for 45 minutes at most. Colours the current state, only warns about the forecast.
+  gateway limits use the window average only. The 5h forecast stays silent below 20% used or when it
+  lands within 30 minutes of the reset, and extrapolates the recent rate for 45 minutes at most. Colours the current state, only warns about the forecast.
   Sessions of one account share their 5h / 7d readings, so an idle session no longer shows a stale percentage.
 - **Spend of the current turn.** The cost capsule ends with `+$1.84`: what you have spent since you sent
   the current prompt (Claude Code's `prompt_id`), for subscription, local pricing and CC Switch alike. Hidden
   when it rounds to `$0.00`, when the session cost is hidden, or when a message without a price was added
   during this turn. The old `step = drop rate` still works (the item is now called `turn`).
+- **Cache misses.** When the prompt cache breaks before it expires, `cache miss +326k` shows for five minutes with the
+  tokens that had to be written again (`x3 +900k` after several: both are session totals from Claude Code).
 - **Local relay estimates.** The default uses transcripts to calculate session and daily costs.
   Built-in Claude and DeepSeek (peak and standard) rates; override model prices or set a daily budget. Today's total counts only the session's own model category (Claude or third-party). Only `cost_source = ccswitch` enables the optional ledger.
 - **Never invents numbers.** A missing field hides its item. `warm=false` alone is not "cold".

@@ -58,7 +58,7 @@
      网关上报的百分比。日限额的速率只看自己的追踪器（会话费用可能来自其它供应商 / '_session'）。
      例外：5h 另有一套更保守的规则（12-16，见 q5_pace）：已用 < 20% 不预测；近期速率可信（最近两个半衰期内正增量 ≥ 3 次、
      跨度 ≥ 60 秒、单次贡献 ≤ 90%、rate() 有值）才用，且只外推 45 分钟、之后按窗口均速（分母至少 1800 秒）；不可信只用窗口均速；
-     不输出 risk（「偏快」）。5h 追踪器由各会话共享（见 7）。
+     预计用完不比重置早 30 分钟以上的不报（12-17）；不输出 risk（「偏快」）。5h 追踪器由各会话共享（见 7）。
      例外：7d 只用窗口均速，且窗口过满 1 天才外推——周窗口有昼夜节律，开窗头几小时按
      24h 连续外推一整周会系统性高估（实测：开窗 6.9h 用 30% 即被判「16 小时后用完」）。
 
@@ -176,6 +176,8 @@ Q5_STEPS = 3
 Q5_SPAN = 60
 Q5_HORIZON = 2700
 Q5_AVG_MIN = 1800
+# 预计用完的时刻至少早于重置这么多秒才报（12-17）：贴着重置的差距小于预测误差
+Q5_MARGIN = 1800
 # 预计用完倒计时短于此值即判 bad（「很快用完」）
 URGENT = {'q5': 1800, 'q7': 21600, 'day': 3600, 'sp': 3600}
 EXHAUSTED = '用尽'            # 已用 ≥ 100% 时的「用完倒计时」段
@@ -1825,7 +1827,7 @@ def q5_pace(st, used, left, el, now, th, output=None):
     已用 < Q5_MIN_USED 不预测，等级只由百分比定。近期速率可信时只外推 Q5_HORIZON 秒，之后按窗口均速：
     base = 已用 ÷ max(已过秒数, Q5_AVG_MIN)，hi = max(近期速率, base)；hi × 外推时长够用完就按 hi，
     否则 Q5_HORIZON + 其余额度 ÷ base。不可信时只用窗口均速（窗口已过 ≥ Q5_AVG_MIN 秒才有）。
-    折成一个等效速率交给 pace（分级、超过重置不报、绝对时刻都在那里）；5h 不输出 risk（「偏快」）。"""
+    折成一个等效速率交给 pace（分级、绝对时刻都在那里）；比重置早不到 Q5_MARGIN 秒的不报；5h 不输出 risk（「偏快」）。"""
     rates = []
     if Q5_MIN_USED <= used < 100:
         need = 100 - used
@@ -1837,7 +1839,7 @@ def q5_pace(st, used, left, el, now, th, output=None):
             rates = [need / eta]
         elif el >= Q5_AVG_MIN:
             rates = [used / el]
-    return pace(used, 100, left, rates, th, URGENT['q5'],
+    return pace(used, 100, left - Q5_MARGIN, rates, th, URGENT['q5'],
                 deadline=(output, 'q5eta', now) if output is not None else None)
 
 
