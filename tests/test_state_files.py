@@ -69,7 +69,7 @@ class DailyLog(unittest.TestCase):
     def item(self, n, out=10, source='s'):
         """一条日汇总行（key, 记录, 排序信息）。key / 来源是 64 位十六进制摘要。"""
         key, src = digest(f'k{n}'), digest(source)
-        return key, [src, ['claude-opus-5-5', 5, out, 0, 0, 0, self.now - 100, 0], False], [1, out, 1, 1, 1]
+        return key, [src, ['claude-opus-5-5', 5, out, 0, 0, 0, self.now, 0], False], [1, out, 1, 1, 1]
 
     def retain(self, items, sources, now=None, zone='UTC'):
         """一次完整的 History 周期：按 items（[(key, 记录, 排序)]）与仍在的来源 sources（来源名）收口。"""
@@ -477,6 +477,17 @@ class StateFiles(fixtures.Base):
         again = self.t.read_checkpoint(self.big())
         self.assertTrue(again.trusted)
         self.assertFalse(self.t.state_ok(again))
+
+    def test_digest_does_not_waive_the_required_keys(self):
+        """以后给断点加了键却忘升 STATE_V：旧版写的带摘要断点缺键，要重扫而不是每轮抛异常。"""
+        self.run_sub()
+        st = self.t.read_checkpoint(self.big())
+        del st['origins']
+        self.t.save(self.big(), st)
+        again = self.t.read_checkpoint(self.big())
+        self.assertTrue(again.trusted)
+        self.assertFalse(self.t.state_ok(again))
+        self.assertEqual(self.run_sub()[fixtures.IDX['in']], '40', '整份重扫，数字不变')
 
     def test_save_rewrites_a_file_that_was_deleted_or_replaced_after_loading(self):
         self.run_sub()

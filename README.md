@@ -1,6 +1,6 @@
 # cc-pills
 
-[Install](#install) · [Settings](#configure) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Tests](#tests)
+[Introduction](https://lightyourjourney.github.io/cc-pills/) · [Install](#install) · [Settings](#configure) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Tests](#tests)
 
 A single-line, pill-styled status line for [Claude Code](https://claude.com/claude-code) —
 responsive, cached, and honest about what it cannot know.

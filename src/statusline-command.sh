@@ -30,6 +30,8 @@
 #                                           摘要键（_h…）的缓存第二行另有 sid=<完整 ID>；
 #                                           旁的 .cache.ts 是写入时刻，超过 TOK_STALE 秒
 #                                           同步路径丢弃派生项，只保留 stdin 的额度百分比）
+#     $SLT/claude-statusline-<会话键>.json （statusline-tokens.py 的续读断点）与 claude-sl-vol-<会话键>.json
+#                                           （断点里每轮都变的部分，按摘要与前者配对）
 #     $SLT/claude-sl-status.cache          （拉取时刻 epoch \t indicator，全会话共享）
 #     $SLT/claude-sl-seen-<会话键>.cache   （同步路径写：ctx / 5h / 7d 三项的档位与跨档时刻，一行；
 #                                           只在档位变化那一帧写，见「跨档提示」；MOTION=off 不读不写）
@@ -47,7 +49,7 @@
 #   - 标签（ctx / 5h / 7d / hit / api）用组色：ctx 绿、额度紫、费用青、尾段弱化；
 #     降饱和且避开黄红色相，彩度封顶在告警色的 75%，标签再多也不压过告警。
 #   - 主值（百分比）前景色加粗；会话费用用费用组色（字重 W_ACC）；次值（ctx 量、↻、
-#     重置倒计时、本轮花费）灰；三级统计（hit、io、api）更弱。
+#     重置倒计时、本轮花费）灰，本轮花费在涨时改用组色；三级统计（hit、io、api）更弱。
 #   - 语义色只给需要注意的那一项：提醒（out 预测、cache 将过期、ctx ≥ CTX_WARN）黄；
 #     危险（额度已用 ≥ BAD_AT、很快用完、cache 已冷、ctx ≥ CTX_BAD、Claude major）红且加粗；
 #     out 按紧迫度单独定色：已用 ≥ BAD_AT 只让百分比变红，很快用完 out 才红。
@@ -205,7 +207,7 @@ fi
 umask 077
 unset CDPATH   # 相对工作目录按调用位置解析，忽略交互 shell 的目录搜索路径
 
-VERSION=1.7.0           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
+VERSION=1.8.0           # 发布版本（与 git tag v<版本> 对应）；诊断工具经 --facts 报出，提 issue 时带上
 # ── 可调参数 ────────────────────────────────────────────────────────────
 THEME=auto               # auto | tokyonight | dracula | catppuccin | onedark | nord
 GLYPHS=nerd              # nerd | ascii（终端字体没有 Nerd Font 时用 ascii）

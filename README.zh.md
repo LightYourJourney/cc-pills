@@ -1,6 +1,6 @@
 # cc-pills
 
-[安装](#安装) · [常用设置](#配置) · [故障排查](docs/TROUBLESHOOTING.zh.md) · [测试](#测试)
+[介绍页（英文）](https://lightyourjourney.github.io/cc-pills/) · [安装](#安装) · [常用设置](#配置) · [故障排查](docs/TROUBLESHOOTING.zh.md) · [测试](#测试)
 
 Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对「算不出来的东西」保持诚实。
 

@@ -652,9 +652,9 @@ def read_checkpoint(path):
 
 
 def state_ok(d):
-    """摘要相符的只核对版本（以后升 STATE_V 时，旧版本写的带摘要断点不能因此免检）；其余走 valid_state。"""
+    """摘要相符的只核对版本与必备键（以后升 STATE_V，或加了键却忘升时，旧版本写的带摘要断点不能因此免检）；其余走 valid_state。"""
     if getattr(d, 'trusted', False):
-        return d.get('v') == STATE_V
+        return d.get('v') == STATE_V and EMPTY.keys() <= d.keys()
     return valid_state(d)
 
 
@@ -2137,7 +2137,8 @@ def valid_state(d):
 
     写回是原子替换，正常路径产不出坏形状；这里挡的是手工编辑、磁盘异常，以及将来
     改了结构却忘升 STATE_V——那时的坏形状会让下面每一轮都抛异常：同步路径只看到
-    「助手没有输出」，于是该会话永久不出数，且没有任何提示。重扫最多多花几秒。"""
+    「助手没有输出」，于是该会话永久不出数，且没有任何提示。重扫最多多花几秒。
+    摘要相符的断点不走这里（见 state_ok）：只改字段形状、不加键时没有兜底，必须升 STATE_V。"""
     if not isinstance(d, dict) or d.get('v') != STATE_V or not EMPTY.keys() <= d.keys():
         return False
     if not nn_int(d.get('day_verify', 0)):
