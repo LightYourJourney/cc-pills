@@ -1853,7 +1853,8 @@ fi
 # 而且提前缩——fit 在丢本轮花费、会话费用之前先缩它（MEARLY，12-17 用户裁定）
 MEARLY=0
 if [[ $mbase =~ ^[Dd]eep[Ss]eek-([vV][0-9.]+-)?([A-Za-z][A-Za-z0-9-]*)(\[[^]]*\])?$ ]]; then
-  mshort="ds-${BASH_REMATCH[2]%-[01][0-9][0-3][0-9]}${BASH_REMATCH[3]}"; MEARLY=1
+  ds_variant=${BASH_REMATCH[2]}
+  mshort="ds-${ds_variant%-[01][0-9][0-3][0-9]}${BASH_REMATCH[3]}"; MEARLY=1
 fi
 case "$eff" in low) e1=L ;; medium) e1=M ;; high) e1=H ;; xhigh) e1=XH ;; max) e1=MAX ;; *) e1=$eff ;; esac
 mv=(); pv=""
