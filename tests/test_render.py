@@ -1280,6 +1280,19 @@ class Semantics(unittest.TestCase):
             self.assertIn('5h 30%', o)
             self.assertIn('↺', o, '已用低于 warn_at 但处于风险态时丢掉了重置倒计时')
 
+    def test_risk_shows_7d_below_warn_at_and_says_pace_is_fast(self):
+        with Sandbox() as sb:
+            sb.write_tok('risk', q7lv='warn', q7out='risk')
+            o = strip(sb.render(sb.stdin('risk', q7=30)))
+            self.assertIn('7d 30%', o)
+            self.assertIn('偏快', o)
+
+    def test_used_up_7d_shows_at_once_whatever_the_thresholds(self):
+        """warn_at / bad_at 配到 100 以上时 7d 平时不显示，用满了照样当场露面，不等后台写出等级。"""
+        with Sandbox(conf_extra='warn_at = 101\nbad_at = 101') as sb:
+            self.assertNotIn('7d', strip(sb.render(sb.stdin(q7=99))))
+            self.assertRegex(strip(sb.render(sb.stdin(q7=100))), r'7d 100% ↺\S+ 用尽')
+
     def test_expired_spend_limit_does_not_mask_current_provider_limit(self):
         with Sandbox(conf_extra='cost_source = ccswitch') as sb:
             sb.write_tok('t1', rsource='ccswitch', rcost='12', rtoday='8', rlimit='20')
@@ -1526,7 +1539,7 @@ class Semantics(unittest.TestCase):
                 self.assertEqual('$3.21+' in o, plus, f'runpriced={kw.get("runpriced")!r}')
 
     def test_risky_boundary_at_bad_at_is_kept_on_narrow_screen(self):
-        """risky 的 80 边界：恰好等于 BAD_AT 也算风险态，q7 的 drop 失效；79% 未到，窄屏下被 drop。"""
+        """风险态的 80 边界：恰好等于 BAD_AT 也算风险态，q7 的 drop 失效；79% 未到，窄屏下被 drop。"""
         with Sandbox() as sb:
             self.assertIn('7d', strip(sb.render(sb.stdin(q7=80), 60)),
                           '恰好 80% 应算风险态，7d 不能被 drop')
@@ -1534,7 +1547,7 @@ class Semantics(unittest.TestCase):
                              '79% 未到风险态，60 列时本应被 drop（对照失效）')
 
     def test_pl_boundary_at_crit_at(self):
-        """pl 的 95 边界：恰好等于 CRIT_AT（默认 95）就是强红，94 仍是普通红。
+        """百分比定色的 95 边界：恰好等于 CRIT_AT（默认 95）就是强红，94 仍是普通红。
         只有 tokyo-glass 的 T_CRIT 与 T_BAD 不同，正好用来区分。"""
         with Sandbox(style='tokyo-glass') as sb:
             th = sb.theme()
@@ -2133,6 +2146,14 @@ class RelayDayColour(unittest.TestCase):
             self.assertEqual(self.paint(sb, '$5.00/$20.00', today='5', dlv='warn', dout='risk'), plain,
                              '低于 bad_at 时「偏快」只让 out 变黄，百分比保持原色')
 
+    def test_used_up_budget_says_so_without_waiting_for_the_cached_level(self):
+        with Sandbox(conf_extra='gauge = off') as sb:
+            crit = sb.theme()['T_CRIT']
+            sb.write_tok('d', rcost='4.20', rtoday='20', rlimit='20', dlv='ok')
+            out = sb.render(sb.stdin('d'), env=RELAY)
+            self.assertIn('$20.00/$20.00 用尽', strip(out))
+            self.assertEqual(color_of(out, '用尽'), crit)
+
     def test_percentage_is_floored_and_follows_bad_at_and_crit_at(self):
         with Sandbox(conf_extra='gauge = off\nbad_at = 50\ncrit_at = 90') as sb:
             t = sb.theme()
@@ -2152,6 +2173,8 @@ class RelayDayColour(unittest.TestCase):
                 self.assertNotIn('Traceback', out)
                 for seg in re.findall(r'\$[0-9.]+/\$[0-9.]+', strip(out)):
                     self.assertEqual(color_of(out, seg), plain, f'{today}/{limit}')
+            sb.write_tok('d', rcost='4.20', rtoday='17', rlimit='0', dlv='high')   # 没有百分比时 high 仍然算数
+            self.assertEqual(color_of(sb.render(sb.stdin('d'), env=RELAY), '$17.00/$0.00'), sb.theme()['T_BAD'])
 
     def test_red_day_limit_is_never_dropped_at_narrow_widths(self):
         with Sandbox(conf_extra='gauge = off') as sb:
@@ -2810,12 +2833,51 @@ class RelayGauge(unittest.TestCase):
                 self.assertIn('/$20.00', ''.join(c for c, _ in pill))
                 self.check(sb, pill, want)
 
+    def test_fuller_limit_owns_fill_and_breathing(self):
+        """日预算与网关限额同在一个胶囊：画已用% 更高的那个、呼吸也只看它，相等画预算；
+        预算是「可能超支」时整个胶囊不画，「已达预算」按 100 比。"""
+        def amount(today, lv='ok'):
+            return dict(rtoday=str(today), rlimit='100', dlv=lv)
+
+        def alert(kind):
+            return dict(rtoday='21', rpartial='day', ralert=kind)
+
+        with Sandbox(conf_extra='motion = on') as sb:
+            env = frozen_at(sb, sb.now - sb.now % 4 + 2)          # 呼吸落在 B 这一拍
+
+            def pill(sp, **tok):
+                return self.pill(sb, '本周', spend={'used_percentage': sp, 'period': 'weekly'}, env=env, **tok)
+
+            for name, tok, sp, splv, pct, fill in (
+                    ('预算高，预算强红', amount(97), 60, 'ok', 97, 'B_USD'),
+                    ('预算高，只有限额强红', amount(85), 60, 'bad', 85, 'F_USD'),
+                    ('限额高，限额强红', amount(60), 97, 'ok', 97, 'B_USD'),
+                    ('限额高，只有预算强红', amount(60, 'bad'), 85, 'ok', 85, 'F_USD'),
+                    ('相等，只有预算强红', amount(90, 'bad'), 90, 'ok', 90, 'B_USD'),
+                    ('相等，只有限额强红', amount(90), 90, 'bad', 90, 'F_USD'),
+                    ('已达预算', alert('reached'), 60, 'ok', 100, 'B_USD')):
+                with self.subTest(name):
+                    self.check(sb, pill(sp, splv=splv, **tok), pct, fill)
+            self.assertEqual({bg for _, bg in pill(97, **alert('possible'))}, {sb.theme()['P_USD']}, '可能超支')
+
+    def test_dropped_limit_no_longer_fills_the_pill(self):
+        """降级步骤丢掉其中一项后，液位只看还在场的那项（丢掉的那项原本更高）。"""
+        for step, today, sp, gone in (('drop day', '70', 60, '/$100.00'), ('drop spend', '60', 70, '本周')):
+            with self.subTest(step), Sandbox(conf_extra=f'step = {step}') as sb:
+                sb.write_tok('rg', rcost='4.20', rtoday=today, rlimit='100', dlv='ok')
+                d = sb.stdin('rg', spend={'used_percentage': sp, 'period': 'weekly'})
+                word = '/$100.00' if gone == '本周' else '本周'
+                wide, narrow = (pill_with(sb.render(d, c, env=RELAY), word) for c in (220, 40))
+                self.check(sb, wide, 70)
+                self.assertNotIn(gone, ''.join(c for c, _ in narrow))
+                self.check(sb, narrow, 60)
+
     def test_budget_alerts_without_amount(self):
         """「已达预算」按满画；「可能超支」没有可信百分比，保持纯色。"""
         with Sandbox() as sb:
             tok = dict(rsource='local', rtoday='21', rpartial='day')
             self.check(sb, self.pill(sb, '达', ralert='reached', **tok), 100)
-            pill = self.pill(sb, '能', ralert='possible', env={'daypct': '40'}, **tok)
+            pill = self.pill(sb, '能', ralert='possible', env={'daypct': '40', 'PCT': '40'}, **tok)
             self.assertEqual({bg for _, bg in pill}, {sb.theme()['P_USD']})
 
     def test_breathes_only_when_the_fuller_limit_is_critical(self):
@@ -3026,6 +3088,16 @@ class Motion(unittest.TestCase):
             out = self.frame(sb, sb.now, ctx=75, q5=60, sid='f1')
             self.assertNotIn('\x1b[1;38;2;' + th['E_CTX'], out)
             self.assertEqual(self.seen(sb, 'f1'), '1\t0\t1\t0\t-\t-\n')       # ctx 75 ≥ CTX_WARN(70)、5h 60 ≥ WARN_AT(50)；7d 没有
+
+    def test_hidden_7d_still_records_its_tier(self):
+        """7d 低于 WARN_AT 时不显示，档位照记：涨到要显示的那一帧就反显。"""
+        with Sandbox(conf_extra='motion = on') as sb:
+            th = sb.theme()
+            out = self.frame(sb, sb.now, ctx=None, q7=30, sid='h7')              # ctx、5h 都没有时也要记
+            self.assertNotIn('7d', strip(out))
+            self.assertEqual(self.seen(sb, 'h7'), '-\t-\t-\t-\t0\t0\n')
+            out = self.frame(sb, sb.now + 1, ctx=None, q7=60, sid='h7')
+            self.assertIn(self.reverse(th, 'E_Q7', 'T_NEU') + '60%', out)
 
     def test_crossing_flashes_for_six_seconds_then_stops(self):
         with Sandbox(conf_extra='motion = on') as sb:

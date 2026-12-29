@@ -1149,7 +1149,7 @@ for v in $F_STDIN; do
 done
 # 模式（见头部「费用口径」）：有 5h / 7d → 订阅；否则非官方 ANTHROPIC_BASE_URL → 中转站；都没有 → 订阅
 mode=sub
-daypct=""; WCALC=0        # 日预算 / 日限额的已用百分比、各组宽度算过没有（液位用）；先清空，不继承环境变量
+WCALC=0                  # 各组宽度算过没有（液位用）；先清空，不继承环境变量
 [ -z "$q5" ] && [ -z "$q7" ] && relay_env && mode=relay
 # 过期窗口仍能识别订阅模式，旧窗口的百分比与用尽提醒均已失效。
 # q5=expired 交给助手：本会话的 5h 窗口已过、别的会话已进入新窗口时，预测也要跟到新窗口（见 quota_effective）
@@ -1241,7 +1241,7 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
   # 其后每行「键=值」，按 TOK_MAP 落到变量；不认识的键忽略。缓存内容同样不可信（约束 16）：
   # 键只收小写字母与数字（它要当数组下标；目标变量名只取自 TOK_MAP）；值只收生产者会写的
   # 形状——字母数字加 . $ / 或「用尽」（窗口标识与提问 ID 各有自己的字符集），不符的那一项按没有处理
-  # （宁缺勿假）。等级不在这里认：pl / al / risky 只认四个已知值，其余等同于没有。值另有长度上限 64（12-10 用户裁定）：生产者
+  # （宁缺勿假）。等级不在这里认：verdict 只认四个已知值，其余等同于没有。值另有长度上限 64（12-10 用户裁定）：生产者
   # 写得出的最长值约 31 个字符（窗口标识「1.7976931348623157e+308,monthly」），留一倍余量；
   # 字符集合法的超长值会原样上屏。
   {
@@ -1406,8 +1406,10 @@ money() {
 # NEU 前景色 / ACC 组色（字重 W_ACC）/ LIVE 组色不加粗（本轮花费正在涨）/ DIR、GIT 点缀 / WARN 提醒 / BAD 危险 / CRIT 强危险 /
 # MUTED 弱化；底色按组（pcolor）。
 # LB[id] = 标签（写法以它开头时，这段用组标签色 L_*，其余按角色上色）。
-# 取舍顺序见「默认降级序列」（可被配置文件替换）；风险态由调用方置 NODROP。
+# 取舍顺序见「默认降级序列」（可被配置文件替换）；风险态由 verdict 置 NODROP。
 declare -A GRP ROLE NODROP NV LV V VW LB FLASH
+# 带百分比的项的登记表（meter / verdict 写）：液位、时间刻度、跨档提示都只读这里
+declare -A PCT RST SPAN METER     # 项 → 已用%（空 = 没有可信的百分比）、重置时刻、窗口秒数；组 → 这组里登记过的项
 # 附属项 → 主项：附属项的文字自己不带标签（↺12m、out 3h、+$1.84、今日金额），主项不在时看不出它属于谁。
 # 回填时主项仍被丢就不恢复它（见 fit）。后六项的主项（5h / ctx / cache / git）默认序列永不丢弃，
 # 配置里写了 step = drop q5 这类才会被丢。claudem / cachet 与 claude / cache 互斥且自带标签，不列。
@@ -1615,8 +1617,8 @@ flash_colors() {
 # 0 < p < 100 时夹在 1..总宽-1（有一点用量就看得见，没满就不填右帽），0 为 0，≥ 100 为全宽。
 # 分界可以落在文字中间，所以文字按「段」输出（gput）：整段在分界一侧就一次输出，只有被分界切开的
 # 那一段才逐字符找切点——宽字符（用尽占 2 列）不拆、也不切开 UTF-8 序列（LC_ALL=C 下按字节处理）。
-# 第五组 cache（只在黄色告警时）方向相反：已填 = 剩余秒数 ÷ (TTL/6)（$cachep，往下退），色用 F_NEU / E_NEU，
-# 没有 B_NEU（它不会 CRIT）也没有时间刻度；cold 与未到 TTL/6 时 $cachep 为空，不画。
+# 第五组 cache（只在黄色告警时）方向相反：已填 = 剩余秒数 ÷ (TTL/6)（往下退），色用 F_NEU / E_NEU，
+# 没有 B_NEU（它不会 CRIT）也没有时间刻度；cold 与未到 TTL/6 时不登记，不画。
 # 状态全在全局变量里（约束 8）：GA 本组是否画液位、GW 总宽、GN 已填列数、GX 当前列、GBG 当前底色、GT 时间刻度所在列。
 # 时间刻度（5h / 7d）：窗口已过的时间占比落在哪一列，就给那一列的字符加下划线（SGR 4）；那一列是空格就顺延到下一列
 # （下划线落在空格上像多出来的横线）。液位越过刻度 = 用得比时间快。只落在两端帽之间；重置时刻未知、不在本窗口内、
@@ -1632,21 +1634,18 @@ gw() {
   GWID=$(( n + w ))
 }
 # gauge_begin <组>：算本组是否画液位；画则定总宽 GW、填充列数 GN、已填 / 未填底色 GFC / GEC
+# 画哪一项、画多满都取自登记表：只看本组里在场的项，取已用% 最高的（相等取先登记的：日预算先于网关限额），呼吸看它的
+# 角色，时间刻度用它登记的重置时刻与窗口秒数。有一项在场而没有可信的百分比（「可能超支」）整组不画，免得被另一项的低液面误导。
 gauge_begin() {
-  local id w=2 n=0 p="" k main
+  local id w=2 n=0 p="" k main=""
   GA=0
   [ "$GAUGE_ON" = 1 ] || return 0
-  case "$1" in ctx) p=$ctx; GK=CTX; main=ctx ;; 5h) p=$q5; GK=Q5; main=q5 ;; 7d) p=$q7; GK=Q7; main=q7 ;;
-    day)                                     # 日预算与网关限额可能同在这个胶囊：按已用比例更高的那个画
-      GK=USD
-      if [ "${LV[day]:--1}" -ge 0 ]; then
-        [ -n "$daypct" ] || return 0         # 「可能超支」没有可信的百分比：不画，免得被限额的低液面误导
-        p=$daypct; main=day
-      fi
-      if [ "${LV[spend]:--1}" -ge 0 ] && { [ -z "$p" ] || [ "$sp" -gt "$p" ]; }; then p=$sp; main=spend; fi ;;
-    cache) p=$cachep; GK=NEU; main=cache ;;   # cache 将过期（黄）：从左填到「剩余 ÷ TTL/6」，往下退；cold / 未到时 p 为空，不画
-    *) return 0 ;;
-  esac
+  case "$1" in ctx) GK=CTX ;; 5h) GK=Q5 ;; 7d) GK=Q7 ;; day) GK=USD ;; cache) GK=NEU ;; *) return 0 ;; esac
+  for id in ${METER[$1]:-}; do
+    [ "${LV[$id]:--1}" -ge 0 ] || continue
+    [ -n "${PCT[$id]}" ] || return 0
+    if [ -z "$p" ] || [ "${PCT[$id]}" -gt "$p" ]; then p=${PCT[$id]}; main=$id; fi
+  done
   [ -n "$p" ] || return 0
   if [ "$UTF8" = 1 ]; then
     w=$(( 2 + GS[$1] + (GC[$1] - 1) * ${#JOIN} ))       # fit / calc_width 已按当前写法记好的各组宽度
@@ -1664,7 +1663,7 @@ gauge_begin() {
   # 呼吸：主项为强红（CRIT）时已填色在 F 与 B 间每 2 秒切换一次（无状态，只看 now）
   if [ "$MOTION" = on ] && [ "${ROLE[$main]:-}" = CRIT ] && [ $(( now / 2 % 2 )) = 1 ]; then k=B_$GK; GFC=${!k}; fi
   GT=-1
-  case "$1" in 5h) gauge_tick "$p" "$q5win" 18000 ;; 7d) gauge_tick "$p" "${q7arg#*,}" 604800 ;; esac
+  [ -z "${SPAN[$main]}" ] || gauge_tick "$p" "${RST[$main]}" "${SPAN[$main]}"
   GA=1; GX=0; GBG=""
 }
 gauge_tick() {   # gauge_tick <已用%> <重置时刻> <窗口秒数>：定时间刻度所在列 GT
@@ -1794,19 +1793,30 @@ close_group() {
 [ "$NC" = 1 ] && { PL_LCAP=" "; PL_RCAP=" "; }
 CAPSGR=38; [ "$GLYPHS" = ascii ] && CAPSGR=48           # ascii 端帽是空格：用底色填，免得两头露出终端背景
 
-# 等级 → 角色：pl = 百分比等「现状」项；al = out 等「提醒」项
-# 等级（statusline-tokens.py pace）：ok / warn 将提前用完 / high 已用 ≥ BAD_AT / bad 很快用完或用尽
-# pl <等级> [已用%]：有百分比时按【当前值】定色（≥ 100 或 ≥ CRIT_AT → CRIT，≥ BAD_AT → BAD），
-# 缓存等级只贡献「很快用完」（bad）——此前全看后台缓存，新会话 / 刚 /clear 时 82% 不红、
-# 窗口刚重置时 3% 反被旧缓存标红（2026-10-28 终审）。无百分比（中转站日限额）时沿用等级。
-pl() {
-  if [ "$1" = bad ]; then R=CRIT
-  elif [ -n "${2:-}" ]; then
-    if [ "$2" -ge 100 ] || [ "$2" -ge "$CRIT_AT" ]; then R=CRIT; elif [ "$2" -ge "$BAD_AT" ]; then R=BAD; else R=PRI; fi
-  elif [ "$1" = high ]; then R=BAD
-  else R=PRI; fi
+# meter <项> <组> <已用%> [重置时刻 窗口秒数]：只登记
+meter() {
+  PCT[$1]=$3; RST[$1]=${4:-}; SPAN[$1]=${5:-}; METER[$2]+=" $1"
 }
-al() { [ "$1" = bad ] && R=CRIT || R=WARN; }
+# verdict <项> <组> <已用%> <等级> <用完倒计时> [重置时刻 窗口秒数]：登记，并对这个额度下结论
+#   → PR 百分比的角色、OR out 的角色、OT out 的文字、RISK 0/1；有风险时该项不可丢（百分比随 out 一起留下）
+# 等级（statusline-tokens.py pace）：ok / warn 将提前用完 / high 已用 ≥ BAD_AT / bad 很快用完或用尽。
+# 有百分比时百分比按【当前值】定色（≥ CRIT_AT → CRIT，≥ BAD_AT → BAD），缓存等级只贡献「很快用完」（bad）——
+# 只看后台缓存的话，新会话 / 刚 /clear 时 82% 不红、窗口刚重置时 3% 会被旧缓存标红。无百分比时沿用等级。
+# 风险 = 等级 warn / high / bad，或已用 ≥ BAD_AT。
+verdict() {
+  local lv=$4 eta=$5
+  meter "$1" "$2" "$3" "${6:-}" "${7:-}"
+  if [ -n "$3" ] && [ "$3" -ge 100 ]; then lv=bad; eta=用尽; fi      # 用尽不等后台缓存
+  OR=WARN; PR=PRI
+  if [ "$lv" = bad ]; then PR=CRIT; OR=CRIT
+  elif [ -n "$3" ]; then
+    if [ "$3" -ge "$CRIT_AT" ]; then PR=CRIT; elif [ "$3" -ge "$BAD_AT" ]; then PR=BAD; fi
+  elif [ "$lv" = high ]; then PR=BAD; fi
+  RISK=0
+  case $lv in warn|high|bad) RISK=1 ;; *) [ -n "$3" ] && [ "$3" -ge "$BAD_AT" ] && RISK=1 ;; esac
+  [ "$RISK" = 1 ] && NODROP[$1]=1
+  case $eta in '') OT="" ;; 用尽) OT="用尽" ;; risk) OT="偏快" ;; *) OT="out $eta" ;; esac
+}
 # day_pct <已用> <限额> → 全局 DPCT：当前已用百分比（向下取整）；日预算 / 日限额没有 stdin 百分比，
 # 只能由助手写出的十进制金额自算。统一成 4 位小数的整数再乘除（整数部分 ≤ 12 位，×100 不溢出 64 位）；
 # 格式不对或限额为 0 留空，颜色退回按缓存等级
@@ -1819,10 +1829,6 @@ day_pct() {
   f=${BASH_REMATCH[3]}0000; b=$((10#${BASH_REMATCH[1]} * 10000 + 10#${f:0:4}))
   [ "$b" -gt 0 ] && DPCT=$((a * 100 / b))
 }
-# risky <等级> [已用%]：有风险（会提前用完 / 已用 ≥ BAD_AT / 很快用完）→ 真
-risky() { case "$1" in warn|high|bad) return 0 ;; esac; [ -n "${2:-}" ] && [ "$2" -ge "$BAD_AT" ]; }
-# outtxt <用完倒计时> → 全局 OT：「用尽」原样，其余加 out 前缀
-outtxt() { case "$1" in '') OT="" ;; 用尽) OT="用尽" ;; risk) OT="偏快" ;; *) OT="out $1" ;; esac; }
 
 # 环境
 g=""; gs=""                                            # 长分支名（显示宽 > 24）可缩到 20 列 + …
@@ -1871,6 +1877,7 @@ done
 
 # 预算：ctx / 5h / 7d（ctx 阈值 CTX_WARN / CTX_BAD，额度分级见 statusline-tokens.py）
 if [ -n "$ctx" ]; then
+  meter ctx ctx "$ctx"
   case "$ctxlv" in bad) [ "$ctx" -ge "$CRIT_AT" ] && R=CRIT || R=BAD ;; warn) R=WARN ;; *) R=PRI ;; esac
   item ctx   ctx "$R" "ctx ${ctx}%" "ctx${ctx}%"; LB[ctx]=ctx
   item ctxin ctx SEC "$ctxin"
@@ -1878,18 +1885,19 @@ if [ -n "$ctx" ]; then
   [ -n "$comp" ] && [ "$comp" -gt 0 ] && item comp ctx SEC "↻${comp}"
 fi
 if [ -n "$q5" ]; then
-  [ "$q5" -ge 100 ] && { q5lv=bad; q5out=用尽; }          # 用尽不等后台缓存
-  pl "$q5lv" "$q5"; item q5 5h "$R" "5h ${q5}%" "5h${q5}%"; LB[q5]=5h
-  [ "$q5" -ge "$WARN_AT" ] || risky "$q5lv" "$q5" && item q5r 5h SEC "${q5r:+↺${q5r}}"
-  al "$q5lv"; outtxt "$q5out"; item q5out 5h "$R" "$OT" "!"
-  risky "$q5lv" "$q5" && NODROP[q5]=1                        # 风险态：百分比随 out 一起不可丢
+  verdict q5 5h "$q5" "$q5lv" "$q5out" "$q5win" 18000
+  item q5 5h "$PR" "5h ${q5}%" "5h${q5}%"; LB[q5]=5h
+  [ "$q5" -ge "$WARN_AT" ] || [ "$RISK" = 1 ] && item q5r 5h SEC "${q5r:+↺${q5r}}"
+  item q5out 5h "$OR" "$OT" "!"
 fi
-if [ -n "$q7" ] && { [ "$q7" -ge "$WARN_AT" ] || risky "$q7lv" "$q7"; }; then
-  [ "$q7" -ge 100 ] && { q7lv=bad; q7out=用尽; }
-  pl "$q7lv" "$q7"; item q7 7d "$R" "7d ${q7}%" "7d${q7}%"; LB[q7]=7d
-  item q7r 7d SEC "${q7r:+↺${q7r}}"
-  al "$q7lv"; outtxt "$q7out"; item q7out 7d "$R" "$OT" "!"
-  risky "$q7lv" "$q7" && NODROP[q7]=1
+if [ -n "$q7" ]; then
+  # 结论在决定显不显示之前下：这一帧不显示，跨档提示也要记它的档位
+  verdict q7 7d "$q7" "$q7lv" "$q7out" "${q7arg#*,}" 604800
+  if [ "$q7" -ge "$WARN_AT" ] || [ "$RISK" = 1 ]; then
+    item q7 7d "$PR" "7d ${q7}%" "7d${q7}%"; LB[q7]=7d
+    item q7r 7d SEC "${q7r:+↺${q7r}}"
+    item q7out 7d "$OR" "$OT" "!"
+  fi
 fi
 
 # 费用（见头部「费用口径」）
@@ -1923,9 +1931,9 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
     if [ -n "$t1" ] && [ "$r_gest" = estimate ] && [[ $r_source == local* ]]; then t1="~$t1"; fi
     if [ -n "$t1" ] && [ -n "$MONEY" ] && { [ -z "$sp" ] || [[ $r_source == local* ]]; }; then
       day_pct "$r_today" "$r_limit"
-      pl "$dlv" "$DPCT"; item day day "$R" "${t1}/${MONEY}"; daypct=$DPCT
-      al "$dlv"; outtxt "$dout"; item dout day "$R" "$OT" "!"
-      risky "$dlv" "$DPCT" && NODROP[day]=1
+      verdict day day "$DPCT" "$dlv" "$dout"
+      item day day "$PR" "${t1}/${MONEY}"
+      item dout day "$OR" "$OT" "!"
     else
       if [[ $r_source == local* ]]; then
         [ -n "$t1" ] && { [ "$r_partial" = day ] || [ "$r_partial" = both ]; } && t1="$t1?"
@@ -1938,8 +1946,8 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
       fi
       item today usd SEC "$t1"
       case $r_alert in
-        possible) item day day WARN "可能超支"; NODROP[day]=1 ;;
-        reached) item day day CRIT "已达预算"; NODROP[day]=1; daypct=100 ;;
+        possible) item day day WARN "可能超支"; meter day day ""; NODROP[day]=1 ;;
+        reached) item day day CRIT "已达预算"; meter day day 100; NODROP[day]=1 ;;
       esac
     fi
   elif [ "$r_state" = pending ]; then
@@ -1977,14 +1985,13 @@ if [ -n "$sp" ]; then
   if [ -z "$t1" ]; then
     v0="${pn} ${sp}%"; v1="${sp}%"
   fi
-  [ "$sp" -ge 100 ] && { splv=bad; spout=用尽; }
-  pl "$splv" "$sp"; item spend day "$R" "$v0" "$v1"; LB[spend]=$pn
-  al "$splv"; outtxt "$spout"; item spout day "$R" "$OT" "!"
-  risky "$splv" "$sp" && NODROP[spend]=1
+  verdict spend day "$sp" "$splv" "$spout"
+  item spend day "$PR" "$v0" "$v1"; LB[spend]=$pn
+  item spout day "$OR" "$OT" "!"
 fi
 
 # 告警：cache 将过期（黄）/ 已冷（红）、Claude 故障（major / critical，红）
-ct=""; cachep=""
+ct=""
 case "$cache" in
   '') ;;
   cold) item cache cache BAD "cache cold" "cold"; item recache cache BAD "${recache:++${recache}}" ;;
@@ -1995,7 +2002,8 @@ case "$cache" in
      if [ $((left * 6)) -lt "$ttl" ]; then
        item cache cache WARN "cache ${cm}" "c${cm}"; item recache cache WARN "${recache:++${recache}}"
        # 液位：剩余秒数 ÷ (TTL/6) 的百分比（向下取整，必 < 100），还有一点剩余时至少 1，gauge_begin 再按总宽取列
-       cachep=$(( left * 600 / ttl )); [ "$cachep" -lt 1 ] && [ "$left" -gt 0 ] && cachep=1
+       pc=$(( left * 600 / ttl )); [ "$pc" -lt 1 ] && [ "$left" -gt 0 ] && pc=1
+       meter cache cache "$pc"
      elif [ $((left * 2)) -lt "$ttl" ]; then
        ct=$cm                                   # 过半：尾段弱化；未过半则隐藏
      fi ;;
@@ -2044,7 +2052,7 @@ seen_tier() { TR=0; [ "$1" -ge "$2" ] && TR=1; [ "$1" -ge "$3" ] && TR=2; [ "$1"
 seen_update() {
   local f="${SLT}/claude-sl-seen-${skey}.cache" i k tmp line changed=0 ok=1
   local r0="" r1="" r2="" r3="" r4="" r5="" rx=""
-  local -a nm=(ctx q5 q7) val=("$ctx" "$q5" "$q7") ot=("" "" "") ots=(0 0 0) nt nts rec
+  local -a nm=(ctx q5 q7) val=("${PCT[ctx]:-}" "${PCT[q5]:-}" "${PCT[q7]:-}") ot=("" "" "") ots=(0 0 0) nt nts rec
   local -a th=("$CTX_WARN $CTX_BAD $CRIT_AT" "$WARN_AT $BAD_AT $CRIT_AT" "$WARN_AT $BAD_AT $CRIT_AT")
   if cache_ok "$f"; then
     IFS=$'\t' read -r -n 100 r0 r1 r2 r3 r4 r5 rx < "$f" 2>/dev/null || [ -n "$r0" ]
@@ -2083,7 +2091,7 @@ seen_update() {
   set +C
   return 0
 }
-if [ "$MOTION" = on ] && [ "$NC" = 0 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && { [ -n "$ctx" ] || [ -n "$q5" ] || [ -n "$q7" ]; }; then
+if [ "$MOTION" = on ] && [ "$NC" = 0 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && [ -n "${PCT[ctx]:-}${PCT[q5]:-}${PCT[q7]:-}" ]; then
   seen_update
 fi
 

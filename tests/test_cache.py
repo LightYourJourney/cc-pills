@@ -296,7 +296,7 @@ class ContentSafety(CacheBase):
         self.assertEqual(r.stderr, '', '金额形状不对时报了错')
 
     def test_unknown_level_renders_like_no_level(self):
-        """等级读入时不单独认（见 DECISIONS），由 pl / al / risky 只认四个已知值：缓存里写未知
+        """等级读入时不单独认（见 DECISIONS），由 verdict 只认四个已知值：缓存里写未知
         等级，渲染结果与不写等级逐字节相同。另用 warn 对照，证明这三项等级确实进了渲染。"""
         lv = ('q5lv', 'q7lv', 'splv')
         with Sandbox() as sb:
