@@ -31,7 +31,7 @@ else
 fi
 
 # python3 可能是 pyenv / asdf / mise 的垫片，按所在目录选解释器：助手从安装目录启动（渲染脚本的 py），这里也在那里问
-py3() { (cd "$DEST" 2>/dev/null; exec python3 "$@"); }
+py3() { (cd "$DEST" 2>/dev/null || :; exec python3 "$@"); }
 py=$(command -v python3 2>/dev/null)
 pver=""                                   # 空 = 没有 python3，或跑不起来
 [ -n "$py" ] && pver=$(py3 -V 2>/dev/null | sed 's/[^0-9.]//g' | head -1)
