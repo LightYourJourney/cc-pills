@@ -88,7 +88,10 @@ class Install(unittest.TestCase):
         r = self.run_sh()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('尚未配置 statusLine。运行 bash install.sh --configure 自动写入（先备份）', r.stdout)
-        self.assertIn('"statusLine": {"type": "command"', r.stdout)
+        by_hand, = (json.loads('{' + l + '}') for l in r.stdout.splitlines() if l.startswith('  "statusLine"'))
+        self.assertEqual(self.run_sh('--configure').returncode, 0)
+        self.assertEqual(json.loads(Path(self.dest, 'settings.json').read_text()), by_hand)
+        Path(self.dest, 'settings.json').unlink()
         self.assertNotIn('/statusline ', r.stdout)
         other = {'statusLine': {'type': 'command', 'command': 'node /opt/other-bar.js'}}
         r = self.run_sh(settings=other)
@@ -124,16 +127,53 @@ class Install(unittest.TestCase):
         r = self.run_sh('--manage', 'install', 'main', '--configure', settings=before)
         self.assertEqual(r.returncode, 0, r.stderr)
         config = json.loads(settings.read_text())
-        self.assertIn('statusline-command.sh', config.pop('statusLine')['command'])
+        self.assertEqual(config.pop('statusLine'), {
+            'type': 'command', 'command': 'bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"',
+            'refreshInterval': 2})
         self.assertEqual(config, before)
         backup, = Path(self.dest).glob('settings.json.bak.*')
         self.assertEqual(json.loads(backup.read_text()), before)
         self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.run_sh('--check').returncode, 0)
         other = {'statusLine': {'type': 'command', 'command': 'unrelated'}}
-        self.assertNotEqual(self.run_sh('--configure', settings=other).returncode, 0)
+        r = self.run_sh('--configure', settings=other)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('先从 settings.json 删掉 statusLine，再运行一次', r.stderr)
         self.assertEqual(json.loads(settings.read_text()), other)
         self.assertNotEqual(self.run_sh('--configure', '--check').returncode, 0)
+
+    def test_configure_leaves_a_setting_that_already_points_here(self):
+        """README 的安装命令带 --configure：自己写过 statusLine、写法不同但指向安装副本的，重跑时照常
+        安装，设置一个字节不动（链接也不拒绝，反正不写）。"""
+        real = Path(self.d, 'dotfiles.json')
+        settings = Path(self.dest, 'settings.json')
+        real.write_text(json.dumps(self.cmds(sub=False)))
+        before = real.read_bytes()
+        for link in (False, True):
+            with self.subTest(link=link):
+                shutil.rmtree(self.dest)
+                os.makedirs(self.dest)
+                settings.symlink_to(real) if link else settings.write_bytes(before)
+                r = self.run_sh('--configure')
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(settings.read_bytes(), before)
+                self.assertEqual(settings.is_symlink(), link)
+                self.assertEqual(list(Path(self.dest).glob('settings.json.bak.*')), [])
+                self.assertEqual(self.run_sh('--check').returncode, 0)
+
+    def test_configure_tells_what_to_do_next(self):
+        """刚写进 statusLine 的那一次说明还要做什么；更新或只装脚本时不重复。"""
+        r = self.run_sh('--configure')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('重启 Claude Code', r.stdout)
+        self.assertIn('Use built-in Powerline glyphs', r.stdout)
+        self.assertIn('Nerd Font', r.stdout)
+        self.assertIn(f'glyphs = ascii 写进 {self.cfg}/claude-statusline.conf', r.stdout)
+        for args in ((), ('--configure',)):
+            with self.subTest(args=args):
+                r = self.run_sh(*args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn('重启 Claude Code', r.stdout)
 
     def test_repair_of_modern_missing_history_does_not_create_broken_rollback(self):
         self.assertEqual(self.run_sh('--configure').returncode, 0)
@@ -1463,20 +1503,43 @@ class Install(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(os.path.exists(edited), '--force 没有删掉被手改的副本')
 
-    def test_installer_refuses_bash_3_2(self):
-        """安装器自己要在 bash ≥ 4.2 下跑（渲染脚本用到关联数组等）：macOS 自带的 /bin/bash 是 3.2，
-        直接拒绝、提示换新版 bash，且一个副本都不装。/bin/bash 不是 3.x 的机器上无从构造，跳过。"""
+    def test_old_bash_switches_to_a_newer_one(self):
+        """macOS 自带的 /bin/bash 是 3.2，安装器要 ≥ 4.2：换到已装好的新版重跑，参数原样带过去；
+        一个都找不到才拒绝，且什么都不装。/bin/bash 不是 3.x 的机器上无从构造，跳过。"""
         if not os.path.exists('/bin/bash'):
             need_system_bash(self, '没有 /bin/bash')
         ver = subprocess.run(['/bin/bash', '-c', 'echo ${BASH_VERSINFO[0]}'],
                              capture_output=True, text=True, timeout=60).stdout.strip()
         if ver != '3':
             need_system_bash(self, f'/bin/bash 主版本是 {ver}，不是 3.x')
-        r = subprocess.run(['/bin/bash', INSTALL, '--with-subagent'], capture_output=True,
+        repo = os.path.join(self.d, 'repo')
+        shutil.copytree(REPO, repo, ignore=shutil.ignore_patterns('.git', 'docs', 'tests', '__pycache__'))
+        lib = Path(repo, 'tools/lib/version.sh')
+        cand = 'for b in /opt/homebrew/bin/bash /usr/local/bin/bash /usr/bin/bash; do'
+        self.assertEqual(lib.read_text().count(cand), 1)
+        lib.write_text(lib.read_text().replace(cand, 'for b in /nonexistent/bash /bin/bash; do'))
+        r = subprocess.run(['/bin/bash', os.path.join(repo, 'install.sh'), '--with-subagent'], capture_output=True,
                            text=True, env=self.env, timeout=60)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn('需要 bash', r.stderr)
+        self.assertIn('需要 bash ≥ 4.2（当前 3.2', r.stderr)
         self.assertEqual(os.listdir(self.dest), [], '版本不够时不应安装任何副本')
+        if not any(os.access(b, os.X_OK) for b in ('/opt/homebrew/bin/bash', '/usr/local/bin/bash')):
+            need_system_bash(self, '候选位置没有新版 bash')
+        r = subprocess.run(['/bin/bash', INSTALL, '--configure', '--with-subagent'], capture_output=True,
+                           text=True, env=self.env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, 'subagent-statusline.sh')))
+        self.assertIn('statusLine', json.loads(Path(self.dest, 'settings.json').read_text()))
+
+    def test_missing_tools_come_with_one_command(self):
+        """缺哪样照旧逐条说；macOS 上再给一条能一次装齐的命令。别的系统包管理器各不相同，不猜。"""
+        b = self.minimal_path(omit=('jq',))
+        for ostype, shown in (('darwin25', True), ('linux-gnu', False)):
+            with self.subTest(ostype=ostype):
+                r = self.run_sh(env=dict(self.env, PATH=b, OSTYPE=ostype))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn('缺少依赖：jq', r.stderr)
+                self.assertEqual('brew install bash jq python' in r.stderr, shown, r.stderr)
 
     def test_uninstall_warns_when_command_only_names_the_script(self):
         """settings 命令只含脚本名、路径不是安装副本（points_to 返回 2）也算「仍指向」：卸载后
@@ -1756,7 +1819,7 @@ class Install(unittest.TestCase):
     def test_configure_refuses_broken_or_non_object_settings(self):
         """settings.json 损坏或不是 JSON 对象：--configure 拒绝，文件一个字节不变，脚本也不装。"""
         settings = Path(self.dest) / 'settings.json'
-        for content, message in ((b'{broken', '安装失败'), (b'', '安装失败'),
+        for content, message in ((b'{broken', 'settings.json 不是合法 JSON'), (b'', 'settings.json 不是合法 JSON'),
                                  (b'[]', 'settings.json 须为 JSON 对象'), (b'"x"', 'settings.json 须为 JSON 对象')):
             with self.subTest(content=content):
                 settings.write_bytes(content)

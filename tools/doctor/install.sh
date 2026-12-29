@@ -18,8 +18,7 @@ elif [ -z "$jq" ]; then
   SJ_STATE=SKIP
   res SKIP 安装/settings.json "jq 缺失，无法校验（见 环境/jq）"
 elif [ ! -e "$sj" ] && [ ! -L "$sj" ]; then
-  res FAIL 安装/settings.json "$sj 不存在" \
-    '写入 "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}'
+  res FAIL 安装/settings.json "$sj 不存在" "bash install.sh --configure"
 elif [ ! -f "$sj" ]; then
   res FAIL 安装/settings.json "$sj 不是普通文件（目录或悬空符号链接），读不到 statusLine 配置" \
     "先备份原内容，再将该路径恢复为可读的 JSON 对象文件并配置 statusLine。安装器不会写入 settings.json"
@@ -31,8 +30,8 @@ else
 fi
 
 # points_to 的判据在 tools/lib/points_to.sh（与 install.sh 共用）：0 明确指向已安装副本 / 2 只含文件名 / 1 未指向
-keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> [文件缺失时的修复建议] [未配置时的修复建议]
-  local key=$1 f=$2 miss=$3 fix=${4:-bash install.sh} keyfix=${5:-} cmd st
+keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> <文件缺失时的修复建议> <未配置时的修复建议>
+  local key=$1 f=$2 miss=$3 fix=$4 keyfix=$5 cmd st
   if [ "$SJ_OK" != 1 ]; then res "$SJ_STATE" "安装/$key" "settings.json 不可用，无法校验"; return; fi
   read_settings_command "$sj" "$key" "$jq"
   if [ -n "$SL_ERR" ]; then
@@ -45,7 +44,6 @@ keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> [文件
       res SKIP "安装/$key" "面板脚本未安装、也未配置"
       return
     fi
-    [ -n "$keyfix" ] || keyfix="写入 \"$key\": {\"type\": \"command\", \"command\": \"bash \\\"\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/$f\\\"\"}"
     res "$miss" "安装/$key" "未配置" "$keyfix"
     return
   fi
@@ -81,7 +79,7 @@ keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> [文件
        fi ;;
   esac
 }
-keycheck statusLine statusline-command.sh FAIL
+keycheck statusLine statusline-command.sh FAIL "bash install.sh" "bash install.sh --configure"
 
 # 面板脚本没装：建议 --with-subagent 或改用 mod；已配置别的程序则不算故障。
 # 面板脚本装了但没配：已改用 mod 的删掉脚本，继续用 bash 面板的才写键。

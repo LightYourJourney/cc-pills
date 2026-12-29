@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # cc-pills 安装 / 检查 / 卸载
 #
-#   bash install.sh                 复制脚本到 ${CLAUDE_CONFIG_DIR:-~/.claude}
-#   bash install.sh --configure      备份并写入缺失的 statusLine，遇到已有其他命令则停止
+#   bash install.sh --configure     首次安装：复制脚本到 ${CLAUDE_CONFIG_DIR:-~/.claude}，并在 settings.json 里
+#                                    加上 statusLine（先备份；已经配了别的程序则停止）
+#   bash install.sh                 只复制脚本，不改 settings.json。git pull 之后用它更新
 #   bash install.sh --manage install|update|rollback main|plugin|both [--configure]
 #                                    独立安装、升级或恢复主栏与可选 AgentRow
 #   bash install.sh --with-subagent  同时安装 subagent 状态行
@@ -68,8 +69,20 @@ if [ "$WITH_SUB" = 1 ] || [ -e "$DEST/subagent-statusline.sh" ] || [ -L "$DEST/s
   FILES+=(subagent-statusline.sh)
 fi
 
-check_deps() {
+check_deps() {  # <安装器收到的参数…>
   local miss=0
+  # 版本下限问渲染脚本（--facts，bash 3.2 也能跑），不在这里另抄一份
+  local facts py_min bash_min jq_min jver newer cur=${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}
+  facts=$("$BASH" "$REPO/src/statusline-command.sh" --facts </dev/null 2>/dev/null)
+  py_min=$(sed -n 's/^py_min=//p' <<< "$facts"); bash_min=$(sed -n 's/^bash_min=//p' <<< "$facts")
+  jq_min=$(sed -n 's/^jq_min=//p' <<< "$facts")
+  [ -n "$py_min" ] && [ -n "$bash_min" ] && [ -n "$jq_min" ] || { echo "读不到版本下限：src/statusline-command.sh --facts 没有输出" >&2; return 1; }
+  # 运行安装器的 bash 太旧（macOS 自带 3.2）：和渲染脚本一样，换到已装好的新版重跑。放在最前面，提示不会出现两遍
+  if ! ver_ge "$cur" "$bash_min"; then
+    newer=$(newer_bash "$bash_min") && exec "${newer% *}" "$REPO/install.sh" "$@"
+    echo "需要 bash ≥ ${bash_min}（当前 ${cur}，/opt/homebrew/bin 等位置也没有更新的）。装在别处时，用它运行本脚本" >&2
+    miss=1
+  fi
   # bash / jq / python3 缺了状态栏跑不起来；git 只影响分支 / 目录状态项，与 doctor 的 WARN 同口径：
   # 提示一句照常安装，不当成硬依赖（11-30 用户裁定）
   for c in bash jq python3; do
@@ -77,12 +90,6 @@ check_deps() {
   done
   command -v git >/dev/null 2>&1 || \
     echo "提示：未找到 git；分支 / 目录状态项不会显示，其余照常" >&2
-  # 版本下限问渲染脚本（--facts，bash 3.2 也能跑），不在这里另抄一份
-  local facts py_min bash_min jq_min jver
-  facts=$("$BASH" "$REPO/src/statusline-command.sh" --facts </dev/null 2>/dev/null)
-  py_min=$(sed -n 's/^py_min=//p' <<< "$facts"); bash_min=$(sed -n 's/^bash_min=//p' <<< "$facts")
-  jq_min=$(sed -n 's/^jq_min=//p' <<< "$facts")
-  [ -n "$py_min" ] && [ -n "$bash_min" ] && [ -n "$jq_min" ] || { echo "读不到版本下限：src/statusline-command.sh --facts 没有输出" >&2; return 1; }
   if [ "$HAS_JQ" = 1 ]; then
     jver=$(jq --version 2>/dev/null)
     if ! ver_ge "${jver#jq-}" "$jq_min"; then
@@ -95,14 +102,11 @@ check_deps() {
     echo "需要 python3 ≥ ${py_min}（当前 $(py3 -V 2>&1)）：后台 token / 色板助手无法运行" >&2
     miss=1
   fi
-  # curl 只在 status_page = on 时用到（见 README），缺了只提示，不拦安装
+  # curl 只在 status_page = on 时用到，缺了只提示，不拦安装
   command -v curl >/dev/null 2>&1 || \
     echo "提示：未找到 curl；status_page = on 时状态页不可用，可设 status_page = off" >&2
-  local major=${BASH_VERSINFO[0]} minor=${BASH_VERSINFO[1]}
-  if [ $((major * 100 + minor)) -lt $(( ${bash_min%%.*} * 100 + ${bash_min#*.} )) ]; then
-    # 判的是运行本安装器的 bash：PATH 前面是自带 3.2 时，装了 Homebrew bash 也要显式用它跑
-    echo "需要 bash ≥ ${bash_min}（当前运行安装器的是 ${major}.${minor}）：用新版 bash 运行，如 /opt/homebrew/bin/bash install.sh；macOS 自带 3.2，没有的话先 brew install bash" >&2
-    miss=1
+  if [ "$miss" = 1 ]; then
+    case ${OSTYPE:-} in darwin*) echo "用 Homebrew 一次装齐：brew install bash jq python" >&2 ;; esac
   fi
   return "$miss"
 }
@@ -115,6 +119,8 @@ settings_cmd() {  # 用于卸载提示；只取有效的配置命令
 # settings.json 存在却解析失败：两个键都无从判断，要说它坏了，而不是报「尚未配置」
 SJ="$DEST/settings.json"; SJ_BAD=0
 SJ_BAD_MSG="settings.json 不是合法 JSON 配置（需要一个可读的 JSON 对象）：先修好它，statusLine / subagentStatusLine 无法检查：$SJ"
+# 手工写入时照抄的一行，与 --configure 写的相同（install_files.py 的 STATUS_LINE）
+SL_JSON='  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\"", "refreshInterval": 2}'
 has_file() {  # 当前 FILES 里是否有某个脚本
   local f; for f in "${FILES[@]}"; do [ "$f" = "$1" ] && return 0; done; return 1
 }
@@ -189,9 +195,12 @@ install)
       echo "安装失败：${dst} 不是普通文件，未安装任何副本" >&2; exit 1
     fi
   done
-  check_deps || exit 1
+  check_deps "$@" || exit 1
   mkdir -p "$DEST" || exit 1
   protect_sources
+  # statusLine 已经指向安装副本（写法不必与 --configure 写的一样）：没有要写的，照常安装
+  if [ "${#CONFIGURE[@]}" -gt 0 ] && [ "$SJ_BAD" != 1 ] && read_settings_command "$SJ" statusLine &&
+     points_to "$SL_CMD" statusline-command.sh "$DEST"; then CONFIGURE=(); fi
   config_target=
   if [ "$WITH_CONF" = 1 ]; then
     config_target=$CONF
@@ -209,16 +218,21 @@ install)
     points_to "$SL_CMD" statusline-command.sh "$DEST"; st=$?
     case $st in
       0) echo "settings.json 的 statusLine 已指向它：$DEST/statusline-command.sh$(command_detail "$SL_CMD")"
-         hooks_disabled "$SJ" && echo "⚠ settings.json 里 disableAllHooks 为 true：Claude Code 不运行 statusLine。删掉它或设为 false" ;;
+         hooks_disabled "$SJ" && echo "⚠ settings.json 里 disableAllHooks 为 true：Claude Code 不运行 statusLine。删掉它或设为 false"
+         if [ "${#CONFIGURE[@]}" -gt 0 ]; then
+           echo; echo "接下来重启 Claude Code。第一次显示的是纯文字，两秒后变成胶囊。"
+           echo "胶囊两端是方块时：iTerm2 在 Settings → Profiles → Text 勾选 Use built-in Powerline glyphs，"
+           echo "其他终端换用 Nerd Font 字体，或把 glyphs = ascii 写进 $CONF"
+         fi ;;
       2) echo "⚠ statusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$DEST/statusline-command.sh$(command_detail "$SL_CMD")"
-         echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
+         echo "$SL_JSON" ;;
       *) # 不建议 /statusline：它让模型另写一份状态栏脚本，可能覆盖刚装好的副本
          if [ -z "$SL_CMD" ]; then
            echo "⚠ settings.json 尚未配置 statusLine。运行 bash install.sh --configure 自动写入（先备份），或手工写入："
          else
            echo "⚠ settings.json 的 statusLine 配置的是别的程序（未改动）$(command_detail "$SL_CMD")。要换成 cc-pills，请手工改成："
          fi
-         echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
+         echo "$SL_JSON" ;;
     esac
   fi
   if has_file subagent-statusline.sh; then

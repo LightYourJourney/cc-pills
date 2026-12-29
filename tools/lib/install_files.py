@@ -79,6 +79,8 @@ HISTORY = 'statusline-history.py'
 SCRIPTS = CORE + (HISTORY, 'subagent-statusline.sh')
 SNAPSHOT = '.cc-pills-previous.json'
 COMMAND = 'bash "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"'
+# Claude Code only re-runs an idle status line when refreshInterval is set. Countdowns and highlights need it.
+STATUS_LINE = {'type': 'command', 'command': COMMAND, 'refreshInterval': 2}
 
 
 def private_json(path):
@@ -92,17 +94,21 @@ def private_json(path):
 def settings_entry(dest, stage):
     path = dest / 'settings.json'
     if path.is_symlink():
-        raise ValueError('settings.json 是符号链接，--configure 不改写它，请手动加入 statusLine')
+        raise ValueError('settings.json 是符号链接，--configure 不改写它。去掉 --configure 再运行，按提示手动加入 statusLine')
     before = identity(path)
-    obj = private_json(path) if before else {}
+    try:
+        obj = private_json(path) if before else {}
+    except ValueError as error:
+        raise ValueError(f'settings.json 不是合法 JSON，没有改动：{error}')
     if not isinstance(obj, dict):
         raise ValueError('settings.json 须为 JSON 对象')
     if 'statusLine' in obj:
         current = obj['statusLine']
         if isinstance(current, dict) and current.get('type') == 'command' and current.get('command') == COMMAND:
             return None
-        raise ValueError('已有 statusLine，保留原命令。请确认并手动调整，或省略 --configure')
-    obj['statusLine'] = {'type': 'command', 'command': COMMAND}
+        raise ValueError('settings.json 里已有别的 statusLine，没有改动。要换成 cc-pills，'
+                         '先从 settings.json 删掉 statusLine，再运行一次')
+    obj['statusLine'] = STATUS_LINE
     new = stage / 'settings.json'
     new.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     new.chmod(stat.S_IMODE(before[4]) if before else 0o600)   # 已有文件保留权限位，新建才用 0600

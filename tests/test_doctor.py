@@ -502,6 +502,18 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL')
         self.assertIn('statusLine', r.stdout)
 
+    def test_unconfigured_status_line_is_fixed_by_one_command(self):
+        """没有 settings.json、或里面没有 statusLine：建议的那条命令照抄就能修好。"""
+        self.sb.install(settings=False)
+        for settings, item in ((None, '安装/settings.json'), ({}, '安装/statusLine')):
+            with self.subTest(item=item):
+                if settings is not None:
+                    self.sb.write_settings(settings)
+                r = self.sb.run()
+                self.assertEqual(self.sb.status(r, item), 'FAIL')
+                fix = r.stdout.split(f'[FAIL] {item}', 1)[1].split('修：', 1)[1].split('\n', 1)[0]
+                self.assertEqual(fix, 'bash install.sh --configure')
+
     def test_corrupt_settings_is_fail(self):
         self.sb.install(settings=False)
         self.sb.write_settings('{ not json')
