@@ -1275,6 +1275,10 @@ class Semantics(unittest.TestCase):
             sb.write_tok('t1', q5lv='high', q7lv='high')
             self.assertEqual(color_of(sb.render(sb.stdin(q5=3, q7=40)), '3%'), th['T_NEU'],
                              '窗口刚重置、旧缓存为 high 时 5h 3% 不应变红')
+        for conf, key in (('', 'T_NEU'), ('bad_at = 60', 'T_BAD')):
+            with Sandbox(conf_extra=conf) as sb:
+                self.assertEqual(color_of(sb.render(sb.stdin(q5=70)), '70%'), sb.theme()[key],
+                                 f'配置 {conf!r} 下 5h 70% 的颜色')
 
     def test_exhausted(self):
         with Sandbox() as sb:
@@ -1389,6 +1393,8 @@ class Semantics(unittest.TestCase):
                 check(sb, period, label, dict(rtoday='21', rgest='ledger', runcertain='1'), '$4.20? $21.00', *day)
                 check(sb, period, label, dict(rtoday='21', rpartial='day', ralert='reached'),
                       '$4.20 $21.00?', ' '.join(['已达预算'] + day))
+            for state, text in (('pending', '计算中'), ('incomplete', '今日不全'), ('error', '计价异常')):
+                check(sb, None, None, dict(rstate=state), f'$4.20 {text}')     # 还没有今日金额
         with Sandbox(conf_extra='cost_source = ccswitch') as sb:
             src = dict(rsource='ccswitch')
             limit = dict(src, **estimate, rtoday='8', rglobal='33', rlimit='20', rpartial='day')
@@ -1418,10 +1424,17 @@ class Semantics(unittest.TestCase):
             self.assertNotIn('$17.54*', o)
 
     def test_cache_cold_only_when_expired(self):
+        """未到期时只有 warm 是 true 才显示倒计时（弱化与黄色告警两档都一样），也不判 cold；过期才判 cold。"""
         with Sandbox() as sb:
-            d = sb.stdin(cache=3000)
-            d['prompt_cache']['warm'] = False
-            self.assertNotIn('cold', strip(sb.render(d)))
+            for left, shown in ((900, 'cache 15m'), (300, 'cache 5m')):
+                self.assertIn(shown, strip(sb.render(sb.stdin(cache=left))), '对照失效：warm 时应当显示')
+                for warm in (False, None, 'true'):
+                    d = sb.stdin(cache=left)
+                    if warm is None:
+                        del d['prompt_cache']['warm']
+                    else:
+                        d['prompt_cache']['warm'] = warm
+                    self.assertNotIn('cache', strip(sb.render(d)), f'warm={warm!r} 剩 {left} 秒')
             self.assertIn('cache cold', strip(sb.render(sb.stdin(cache='cold'))))
 
     def test_cache_is_not_cold_unless_caching_was_observed(self):
@@ -1436,14 +1449,20 @@ class Semantics(unittest.TestCase):
                     d['prompt_cache']['caching_observed'] = observed
                 self.assertNotIn('cache', strip(sb.render(d)), f'caching_observed={observed!r} 仍判了 cold')
 
-    def test_spend_limit_of_zero_dollars_falls_back_to_percentage(self):
-        """网关给的 limit_usd ≤ 0 不是限额：退回百分比写法，不显示「$5.00/$0.00」。"""
+    def test_spend_limit_amounts_fall_back_to_percentage(self):
+        """网关金额用不上时只显示百分比：limit_usd ≤ 0 不是限额；金额 ≥ 100 万美元不可信；金额与
+        百分比不在「用尽」的同一侧（金额晚于百分比更新）时不拼金额。"""
         with Sandbox() as sb:
-            for limit in (0, -50):
-                d = sb.stdin(spend={'used_percentage': 40, 'used_usd': 5, 'limit_usd': limit, 'period': 'daily'})
-                o = strip(sb.render(d, env={'ANTHROPIC_BASE_URL': 'https://gw.example'}))
-                self.assertIn('今日 40%', o, f'limit_usd={limit}')
-                self.assertNotIn('/$', o, f'limit_usd={limit} 被当成了限额')
+            for percent, used, limit, want in (
+                    (99.6, 49.8, 50, '本周 $49.80/$50.00'),          # 对照：同一侧，金额照常显示
+                    (40, 5, 0, '本周 40%'), (40, 5, -50, '本周 40%'),
+                    (40, 400000, 1000000, '本周 40%'), (40, 1200000, 3000000, '本周 40%'),
+                    (99.6, 50, 50, '本周 99%'), (100.4, 49.9, 50, '本周 100%')):
+                with self.subTest(percent=percent, used=used, limit=limit):
+                    d = sb.stdin(spend={'used_percentage': percent, 'used_usd': used, 'limit_usd': limit,
+                                        'period': 'weekly'})
+                    o = strip(sb.render(d, env={'ANTHROPIC_BASE_URL': 'https://gw.example'}))
+                    self.assertIn(want, o)
 
     def test_risky_five_hour_survives_a_configured_drop_step(self):
         """默认序列不丢 5h，配置里写了 step = drop q5 才看得出：风险态（会提前用完 / 已用 ≥ BAD_AT）
@@ -2390,7 +2409,7 @@ class PriceConfigValues(unittest.TestCase):
         tp_root = os.path.join('.claude', 'projects', 'fixture')
         for key, when in (('model_price', ''), ('model_price_at', '2020-01-01T00:00:00Z,')):
             with self.subTest(key=key), Sandbox(conf_extra=(
-                f'{key} = {when}my-model[1m],3,0,0,0,0'
+                f'budget_timezone = UTC\n{key} = {when}my-model[1m],3,0,0,0,0'
             )) as sb:
                 logs = os.path.join(sb.home, tp_root)
                 os.makedirs(logs)

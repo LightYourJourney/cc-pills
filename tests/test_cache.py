@@ -308,35 +308,26 @@ class ContentSafety(CacheBase):
         self.assertEqual(outs['zzz'], outs['none'], '未知等级被当成了某个已知等级')
         self.assertNotEqual(outs['warn'], outs['none'], '对照失效：已知等级没有改变渲染')
 
-    def test_cache_owned_by_other_user_is_ignored(self):
-        """用 root 拥有的 /etc/passwd 做符号链接目标，验证 -O 跨用户拒读。"""
-        if not os.path.exists('/etc/passwd'):
-            self.skipTest('/etc/passwd 不存在')
-        if os.stat('/etc/passwd').st_uid == os.getuid():
-            self.skipTest('以 root 运行，无法构造跨用户场景')
+    def test_theme_cache_color_values(self):
+        """色板里的颜色值只收三段十进制 R;G;B，别的写法按缺这个键算；缺的键没有可退的旧键时整份色板
+        不用（无色）。收下的值前导零按十进制读，超过 255 截到 255。"""
         slt = os.path.join(self.d, 'slt')
         os.makedirs(slt, mode=0o700)
-        os.symlink('/etc/passwd', os.path.join(slt, 'claude-sl-tok-own.cache'))
-        out = self.render('own', {'CLAUDE_SL_TMP': slt})
-        self.assertIn('ctx 42%', out)
-        self.assertNotIn('↑', out, '别人拥有的同名缓存被当成 token 缓存读取了')
-
-    def test_theme_cache_rejects_non_numeric_values(self):
-        slt = os.path.join(self.d, 'slt')
-        os.makedirs(slt, mode=0o700)
-        with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-            f.write('THEME=dracula/12/tint/on/v8\n'
-                    'P_NEU=40;40;40\nP_CTX=x\x1b]0;pwn\x07\nT_NEU=230;230;230\n')
-        out = self.render('th', {'CLAUDE_SL_TMP': slt})
-        self.assertNotIn('\x1b]0;', out, '色板缓存里的非数值被拼进了 SGR')
-
-    def test_oversized_rgb_channels_saturate_before_shell_arithmetic(self):
-        slt = os.path.join(self.d, 'slt')
-        os.makedirs(slt)
-        with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-            f.write(palette('L_CTX=18446744073709551616;000000000000000000008;31'))
-        out = self.render('rgb', {'CLAUDE_SL_TMP': slt})
-        self.assertIn('38;2;255;8;31mctx', out)
+        cache = os.path.join(slt, 'claude-sl-theme-term-other.cache')
+        for value, want in (('a;b;c', None), ('1;2\x1b]0;pwn\x07', None), ('1;2', None), ('1;2;3;4', None),
+                            ('1;;3', None), (';2;3', None), ('1;2;', None),
+                            ('008;200;031', '8;200;31'), ('300;8;31', '255;8;31'),
+                            ('18446744073709551616;000000000000000000008;31', '255;8;31')):
+            with self.subTest(value=value):
+                with open(cache, 'w') as f:
+                    f.write(re.sub(r'(?m)^L_CTX=.*$', lambda _: f'L_CTX={value}', palette()))
+                r = self.render('th', {'CLAUDE_SL_TMP': slt}, raw=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''))
+                self.assertIn('ctx 42%', strip(r.stdout))
+                if want is None:
+                    self.assertNotIn('\x1b', r.stdout)
+                else:
+                    self.assertIn(f'38;2;{want}mctx', r.stdout)
 
     def test_optional_palette_values_cannot_come_from_environment(self):
         slt = os.path.join(self.d, 'slt')
@@ -906,12 +897,28 @@ class Lifecycle(CacheBase):
 
 class Hardening(CacheBase):
     def test_symlinked_cache_root_is_not_used(self):
+        """缓存根是符号链接时整个不用：里面现成的新鲜缓存不读，也不往里写，--facts 的 slt_ok 是 0。"""
         target = os.path.join(self.d, 'target')
-        os.makedirs(target)
+        os.makedirs(target, mode=0o700)
+        with open(os.path.join(target, 'claude-sl-tok-cachetest.cache'), 'w') as f:
+            f.write(tok_line(**{'in': '777M'}, msgs='999'))
+        self.old_ts(target, 'cachetest')
+        files = set(os.listdir(target))
+        self.assertIn('↑777M', self.render(env={'CLAUDE_SL_TMP': target}), '对照失效：真实目录里应当显示')
+        for name in set(os.listdir(target)) - files:          # 对照那一帧写下的状态文件
+            os.unlink(os.path.join(target, name))
         os.symlink(target, self.private())
-        out = self.render()
-        self.assertNotIn('↑', out)
-        self.assertEqual(os.listdir(target), [], '把缓存写进了符号链接指向的目录')
+        self.assertNotIn('↑', self.render())
+        self.assertEqual(set(os.listdir(target)), files, '把缓存写进了符号链接指向的目录')
+        self.assertEqual(run_facts(SCRIPT, self.env)[0]['slt_ok'], '0')
+
+    def test_cache_root_owned_by_another_user_is_not_used(self):
+        """缓存根是别人的目录时不用：--facts 的 slt_ok 是 0。"""
+        other = '/usr/share'
+        if not os.path.isdir(other) or os.path.islink(other) or os.stat(other).st_uid == os.getuid():
+            self.skipTest(f'{other} 不是别人拥有的真实目录（以 root 运行时如此）')
+        facts, _ = run_facts(SCRIPT, dict(self.env, CLAUDE_SL_TMP=other))
+        self.assertEqual((facts['slt'], facts['slt_ok']), (other, '0'))
 
     def test_symlinked_token_cache_is_ignored(self):
         slt = os.path.join(self.d, 'slt')

@@ -161,7 +161,7 @@ class Sandbox:
         self.set_status(self.status)
         self.env = {k: v for k, v in sandbox_git_env(os.environ).items()
                     if k not in ('TERM_PROGRAM', 'LC_TERMINAL', 'ITERM_PROFILE', 'ANTHROPIC_BASE_URL',
-                                 'CLAUDE_CONFIG_DIR')}
+                                 'CLAUDE_CONFIG_DIR', 'CLAUDE_SUBAGENT_SL_STATE')}
         self.env.update(CLAUDE_SL_TMP=self.tmp, CLAUDE_SL_NO_REFRESH='1', XDG_CONFIG_HOME=self.cfg,
                         HOME=self.home, COLORTERM='truecolor', TERM='xterm-256color', LC_ALL=LOCALE, LANG=LOCALE)
         subprocess.run(['git', 'init', '-q', '.'], cwd=self.repo, check=True, timeout=TIMEOUT, env=self.env)
