@@ -37,6 +37,8 @@
 # 渲染侧的配置、路径、阈值不在这里另抄：见下面的「事实来源」。
 
 set -u
+# GB2312、GBK、Big5、SJIS、eucJP 这类 locale 下 bash 会切坏源码里的中文（吃掉引号，语法错误）：不是 UTF-8 就按字节处理
+_u=$'\xe2\x80\xa6'; [ "${#_u}" = 1 ] || export LC_ALL=C   # 「…」的三个字节在 UTF-8 下才算一个字符
 unset CDPATH
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

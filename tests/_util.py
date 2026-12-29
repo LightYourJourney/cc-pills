@@ -61,6 +61,16 @@ def utf8_locale():
 LOCALE = utf8_locale()
 
 
+def multibyte_locales():
+    """本机装了的非 UTF-8 多字节 locale（macOS 自带；Linux 上多半没有，用例跳过）。"""
+    try:
+        have = subprocess.run(['locale', '-a'], capture_output=True, text=True, timeout=30).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    want = {'zh_cn.gb2312', 'zh_cn.gbk', 'zh_cn.gb18030', 'zh_tw.big5', 'ja_jp.sjis', 'ja_jp.eucjp', 'ko_kr.euckr'}
+    return [x for x in have if x.lower() in want]
+
+
 def iso_utc(t):
     """unix 秒 → transcript 的时间戳写法（UTC ISO8601，…Z）。"""
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))

@@ -17,6 +17,8 @@
 # 复制安装：线上文件是独立副本，改仓库后必须重新运行本脚本才生效。
 # 覆盖前把旧副本存为 <文件名>.bak.<时间戳>.<随机后缀>（内容相同则不备份）。
 set -u
+# GB2312、GBK、Big5、SJIS、eucJP 这类 locale 下 bash 会切坏源码里的中文（吃掉引号，语法错误）：不是 UTF-8 就按字节处理
+_u=$'\xe2\x80\xa6'; [ "${#_u}" = 1 ] || export LC_ALL=C   # 「…」的三个字节在 UTF-8 下才算一个字符
 unset CDPATH
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

@@ -13,7 +13,7 @@ import unicodedata
 import unittest
 
 from _util import (DISPLAY, EXAMPLE_CONF, LOCALE, RENDERER_FACTS, SCRIPT, STYLES, THEME, Sandbox, color_of,
-                   need_system_bash, run_facts, strip, width)
+                   multibyte_locales, need_system_bash, run_facts, strip, width)
 
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'golden', 'render.json')
 WIDTHS = (220, 120, 80)
@@ -588,6 +588,22 @@ class Robustness(unittest.TestCase):
             os.makedirs(deep)
             o = strip(sb.render(sb.stdin(cwd=deep)))
             self.assertNotIn('a/b', o, '末行 truncate_length = 1 没生效')
+
+    def test_non_utf8_multibyte_locales_render_like_the_c_locale(self):
+        """GB2312、eucJP 这类 locale 下 bash 按双字节切源码里的中文，切剩的半个字符吃掉后面的引号：整个脚本
+        语法错误，一行都不出。画面应与 C locale 相同。"""
+        locales = multibyte_locales()
+        if not locales:
+            self.skipTest('这台机器没有非 UTF-8 的多字节 locale')
+        with Sandbox() as sb:
+            d = sb.stdin(q5=100, q7=82)
+            want = sb.render(d, env={'LC_ALL': 'C', 'LANG': 'C'})
+            self.assertIn('用尽', strip(want))
+            for loc in locales:
+                for env in ({'LC_ALL': loc, 'LANG': loc}, {'LC_ALL': '', 'LANG': loc}):
+                    with self.subTest(env=env):
+                        r = sb.render(d, raw=True, env=env)
+                        self.assertEqual((r.returncode, r.stderr, r.stdout), (0, '', want))
 
     def test_c1_controls_stripped_in_c_locale(self):
         """C locale 下 [[:cntrl:]] 只认单字节，U+009B（UTF-8 终端里等同 CSI）的两个字节会漏过去；

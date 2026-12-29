@@ -18,7 +18,7 @@ import tempfile
 import time
 import unittest
 
-from _util import LOCALE, REPO, THEME, TOKENS, need_system_bash, sandbox_git_env, tok_line
+from _util import LOCALE, REPO, THEME, TOKENS, multibyte_locales, need_system_bash, sandbox_git_env, tok_line
 
 DOCTOR = os.path.join(REPO, 'tools', 'doctor.sh')
 PAL_KEYS = ('P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT '
@@ -3304,6 +3304,25 @@ class Doctor(unittest.TestCase):
             r = self.sb.run('--dir', where)
             self.assertEqual(self.sb.status(r, '缓存/git'), 'SKIP', r.stdout)
             self.assertIn('不是 git 仓库', self.sb.detail(r, '缓存/git'))
+
+    def test_runs_in_non_utf8_multibyte_locales(self):
+        """GB2312、eucJP 下诊断脚本自己语法错误，GBK、Big5、SJIS 下中途因「未绑定变量」退出。结论应与 C locale 相同。"""
+        locales = multibyte_locales()
+        if not locales:
+            self.skipTest('这台机器没有非 UTF-8 的多字节 locale')
+        self.sb.healthy()
+
+        def verdicts(shell, loc):
+            r = subprocess.run([shell, DOCTOR], capture_output=True, text=True, timeout=120,
+                               env=dict(self.sb.env, LC_ALL=loc, LANG=loc))
+            return r.returncode, r.stderr, {k: v[0] for k, v in self.sb.checks(r).items()}
+
+        for shell in [BASE_BASH] + ['/bin/bash'] * os.path.exists('/bin/bash'):
+            want = verdicts(shell, 'C')
+            self.assertGreater(len(want[2]), 20, want)
+            for loc in locales:
+                with self.subTest(shell=shell, locale=loc):
+                    self.assertEqual(verdicts(shell, loc), want)
 
     def test_terminal_colour_depth_is_reported(self):
         """色深由渲染脚本按 COLORTERM / TERM 判：真彩与 256 色是 PASS，判成无色（状态栏退化成

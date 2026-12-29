@@ -10,6 +10,8 @@
 # 结束（含 Ctrl-C）时整目录删除。此前借用共享的 /tmp/claude-sl-status.cache，播放告警场景时
 # 所有会话都会看到伪造的「claude major」，被中断还会残留（2026-10-28 终审）。
 set -u
+# GB2312、GBK、Big5、SJIS、eucJP 这类 locale 下 bash 会切坏源码里的中文（吃掉引号，语法错误）：不是 UTF-8 就按字节处理
+_u=$'\xe2\x80\xa6'; [ "${#_u}" = 1 ] || export LC_ALL=C   # 「…」的三个字节在 UTF-8 下才算一个字符
 unset CDPATH
 unset CLAUDE_CONFIG_DIR                # 预览用隔离缓存根；外层自定义配置目录会让渲染改走 profile 子目录
 HERE=$(cd "$(dirname "$0")" && pwd)

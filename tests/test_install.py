@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 from pathlib import Path
-from _util import need_system_bash
+from _util import multibyte_locales, need_system_bash
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALL = os.path.join(REPO, 'install.sh')
@@ -1138,6 +1138,32 @@ class Install(unittest.TestCase):
                             self.fail(f'{shell} 在 {loc} 下不返回：{cmd}')
         if not ran:
             self.skipTest('这台机器没有 Big5 / eucJP / GB2312 / SJIS 的 locale')
+
+    def test_check_and_preview_run_in_non_utf8_multibyte_locales(self):
+        """同一批 locale 下，安装器与预览脚本自己的中文也会把引号吃掉：语法错误，什么都没做就退出。"""
+        locales = multibyte_locales()
+        if not locales:
+            self.skipTest('这台机器没有非 UTF-8 的多字节 locale')
+        self.assertEqual(self.run_sh(settings=self.cmds(sub=False)).returncode, 0)
+
+        def run(script, shell, loc, *args):
+            r = subprocess.run([shell, script, *args], capture_output=True, text=True, timeout=120,
+                               env=dict(self.env, LC_ALL=loc, PREVIEW_COLS='100'))
+            return r.returncode, r.stdout, r.stderr
+
+        shells = ['bash'] + ['/bin/bash'] * os.path.exists('/bin/bash')
+        for shell in shells:
+            want = run(INSTALL, shell, 'C', '--check')
+            self.assertEqual((want[0], want[2]), (0, ''), want)
+            for loc in locales:
+                with self.subTest(shell=shell, locale=loc):
+                    self.assertEqual(run(INSTALL, shell, loc, '--check'), want)
+        preview = os.path.join(REPO, 'tools', 'preview.sh')
+        for loc in locales:
+            with self.subTest(preview=loc):
+                rc, out, err = run(preview, 'bash', loc, 'tint')
+                self.assertEqual((rc, err), (0, ''))
+                self.assertIn('ctx', out)
 
     def test_dash_c_inner_terminates_on_multibyte_char_ending_in_backslash(self):
         """直接调 dash_c_inner（不经过 points_to 里的按字节处理）：SJIS 下 `文\\` 是单个字符，
