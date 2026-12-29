@@ -225,21 +225,15 @@ main > .section > .wrap > .term.fill { min-height: max-content; }
       <div class="grid grid--top">
         <div class="span-5">
           <h2 id="install-h">Install from the repository</h2>
-          <p class="t-lead" style="margin-top: 24px">Three commands, then one setting to merge into <code>~/.claude/settings.json</code>.</p>
-          <p class="need">Needs macOS or Linux, bash 4.2, jq 1.6 and Python 3.9 or later versions. macOS ships bash 3.2: run <code>brew install bash</code> first, then use <code>/opt/homebrew/bin/bash install.sh --with-conf</code> as the third command (<code>/usr/local/bin/bash</code> on an Intel Mac).</p>
+          <p class="t-lead" style="margin-top: 24px">Three commands. The last one also adds the setting to <code>~/.claude/settings.json</code>.</p>
+          <p class="need">The first command is for macOS with Homebrew. On Linux, use your package manager to install git, bash 4.2, jq 1.6 and Python 3.9, or later versions.</p>
+          <p class="need">For round pill ends in iTerm2, tick <i>Use built-in Powerline glyphs</i> under Settings → Profiles → Text. Other terminals need a Nerd Font. Then restart Claude Code.</p>
           <div class="ui term narrow" role="img" aria-label="The status line in the cool style"><div class="term__bar" aria-hidden="true"><span class="term__dots"><i></i><i></i><i></i></span><span>pill_style = cool</span></div><div class="talk" aria-hidden="true"><p class="ask">&gt; Now update the refund flow</p><div class="sl sl--one"><span class="cp"><i style="background:#3e4662;box-shadow:1px 0 #3e4662"> </i><i style="background:#3e4662;box-shadow:1px 0 #3e4662;color:#a5b9e2;">web-shop</i><i style="background:#3e4662;box-shadow:1px 0 #3e4662;color:#797b88;"> </i><i style="background:#3e4662;box-shadow:1px 0 #3e4662;color:#ccb0ab;"><svg class="br" viewBox="0 0 10 16" aria-hidden="true"><path d="M3 2v12M7.5 3.5v3.2c0 2-4.5 1.6-4.5 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></i><i style="background:#3e4662;box-shadow:1px 0 #3e4662;color:#ccb0ab;"> main</i><i style="background:#3e4662;box-shadow:1px 0 #3e4662"> </i></span> <span class="cp"><i style="background:#45475a;box-shadow:1px 0 #45475a"> </i><i style="background:#45475a;box-shadow:1px 0 #45475a;color:#e3e5ed;">O5.5·H</i><i style="background:#45475a;box-shadow:1px 0 #45475a"> </i></span> <span class="cp"><i style="background:#025142;box-shadow:1px 0 #025142"> </i><i style="background:#025142;box-shadow:1px 0 #025142;color:#84c3c6;">ctx</i><i style="background:#025142;box-shadow:1px 0 #025142;color:#e3e5ed;font-weight:500;">62%</i><i style="background:#025142;box-shadow:1px 0 #025142;color:#797b88;"> </i><i style="background:#304047;box-shadow:1px 0 #304047;color:#b5b7c4;">620k</i><i style="background:#304047;box-shadow:1px 0 #304047"> </i></span> <span class="cp"><i style="background:#513f69;box-shadow:1px 0 #513f69"> </i><i style="background:#513f69;box-shadow:1px 0 #513f69;color:#b8b6d9;">5h</i><i class=tick style="background:#513f69;box-shadow:1px 0 #513f69;color:#e3e5ed;font-weight:500;">5</i><i style="background:#3f3b51;box-shadow:1px 0 #3f3b51;color:#e3e5ed;font-weight:500;">8%</i><i style="background:#3f3b51;box-shadow:1px 0 #3f3b51"> </i></span> <span class="cp"><i style="background:#45475a;box-shadow:1px 0 #45475a"> </i><i style="background:#45475a;box-shadow:1px 0 #45475a;color:#b5b7c4;">98%</i><i style="background:#45475a;box-shadow:1px 0 #45475a;color:#797b88;"> </i><i style="background:#45475a;box-shadow:1px 0 #45475a;color:#b5b7c4;">↑118M</i><i style="background:#45475a;box-shadow:1px 0 #45475a"> </i></span></div></div></div>
         </div>
         <div class="codes span-6 start-7">
-          <div class="ui code"><div class="code__bar"><span>Terminal</span><button class="code__copy" type="button" data-copy="cmd">Copy commands</button></div><pre id="cmd" tabindex="0"><code>git clone https://github.com/LightYourJourney/cc-pills.git
-cd cc-pills
-bash install.sh --with-conf</code></pre></div>
-          <div class="ui code"><div class="code__bar"><span>settings.json</span><button class="code__copy" type="button" data-copy="set">Copy setting</button></div><pre id="set" tabindex="0"><code>{
-  &quot;statusLine&quot;: {
-    &quot;type&quot;: &quot;command&quot;,
-    &quot;command&quot;: &quot;bash \&quot;${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\&quot;&quot;,
-    &quot;refreshInterval&quot;: 2
-  }
-}</code></pre></div>
+          <div class="ui code"><div class="code__bar"><span>Terminal</span><button class="code__copy" type="button" data-copy="cmd">Copy commands</button></div><pre id="cmd" tabindex="0"><code>brew install bash jq python
+git clone https://github.com/LightYourJourney/cc-pills.git
+bash cc-pills/install.sh --configure</code></pre></div>
           <div class="third"><div class="ui code"><div class="code__bar"><span>~/.config/claude-statusline.conf</span><button class="code__copy" type="button" data-copy="sty">Copy style</button></div><pre id="sty" tabindex="0"><code>pill_style = cool</code></pre></div></div>
         </div>
       </div>

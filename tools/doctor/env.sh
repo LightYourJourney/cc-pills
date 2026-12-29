@@ -15,13 +15,7 @@ if [ -z "$bbash" ]; then
 elif ver_ge "$bver" "$BASH_MIN"; then
   res PASS 环境/bash "${bver}（${bbash}）"
 else
-  alt=""
-  for b in /opt/homebrew/bin/bash /usr/local/bin/bash /usr/bin/bash; do
-    [ -x "$b" ] || continue
-    v=$("$b" -c 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"' 2>/dev/null)
-    if ver_ge "$v" "$BASH_MIN"; then alt="$b $v"; break; fi
-  done
-  if [ -n "$alt" ]; then
+  if alt=$(newer_bash "$BASH_MIN"); then
     res WARN 环境/bash "PATH 里的 bash 是 ${bver}，低于 ${BASH_MIN}；渲染脚本会换用 $alt" \
       "把新版 bash 放到 PATH 前面：brew install bash"
   else

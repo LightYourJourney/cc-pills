@@ -502,6 +502,18 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL')
         self.assertIn('statusLine', r.stdout)
 
+    def test_unconfigured_status_line_is_fixed_by_one_command(self):
+        """没有 settings.json、或里面没有 statusLine：建议的那条命令照抄就能修好。"""
+        self.sb.install(settings=False)
+        for settings, item in ((None, '安装/settings.json'), ({}, '安装/statusLine')):
+            with self.subTest(item=item):
+                if settings is not None:
+                    self.sb.write_settings(settings)
+                r = self.sb.run()
+                self.assertEqual(self.sb.status(r, item), 'FAIL')
+                fix = r.stdout.split(f'[FAIL] {item}', 1)[1].split('修：', 1)[1].split('\n', 1)[0]
+                self.assertEqual(fix, 'bash install.sh --configure')
+
     def test_corrupt_settings_is_fail(self):
         self.sb.install(settings=False)
         self.sb.write_settings('{ not json')
@@ -3213,6 +3225,22 @@ class Doctor(unittest.TestCase):
         os.symlink('/nonexistent', owner)
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/锁'), 'FAIL')
+
+    def test_lock_check_asks_the_differing_copy_for_its_version(self):
+        """git pull 之后、重装之前，已安装副本与仓库不同，不运行它，判据取自仓库；锁却是那份副本写的，里面有 owner
+        正不正常要看它自己的版本号。此前一律报 FAIL，还建议删掉正在用的锁（12-29）。"""
+        self.sb.healthy()
+        d = os.path.join(self.sb.cache, 'claude-sl-lock-live')
+        os.makedirs(d)
+        with open(os.path.join(d, 'owner'), 'w') as f:
+            f.write('12345.1\n')
+        for version, want in (('VERSION=1.0.9', 'PASS'), ('VERSION=1.0.8', 'FAIL'), ('', 'FAIL')):
+            with self.subTest(version=version):
+                self.sb.set_installed(lambda src: re.sub(r'(?m)^(VERSION=\S+)?(?=\s+# 发布版本)', version, src, count=1))
+                r = self.sb.run()
+                self.assertIn('已安装副本有差异', r.stdout.splitlines()[0])
+                self.assertEqual(self.sb.status(r, '缓存/锁'), want, self.sb.detail(r, '缓存/锁'))
+                self.assertEqual(r.stderr, '')
 
     def test_lock_owner_symlink_to_regular_file_fails(self):
         """owner 是指向普通文件的符号链接同样不是合法锁：渲染侧回收时不跟随、也删不干净；

@@ -1,16 +1,14 @@
 # Troubleshooting
 
-[Installation](../README.md#install) · [Configuration and cache](CONFIGURATION.md) · [Troubleshooting](TROUBLESHOOTING.md)
+[README](../README.md) · [Installation guide](INSTALL.md) · [Configuration and cache](CONFIGURATION.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
 Run these commands from the project root. If the installation check exits nonzero, check both the path and the invocation.
 A script name in a comment, printed string or argument to another program cannot confirm execution.
-Try the standard invocation in the README if a wrapper is inconclusive.
+If a wrapper is inconclusive, try the [standard command](INSTALL.md#adding-the-setting-by-hand).
 
 ```bash
 bash install.sh --check
-bash tools/doctor.sh                                      # alias: bash install.sh --doctor
-bash tools/doctor.sh --transcript ~/.claude/projects/<project>/<session>.jsonl
-bash tools/doctor.sh --dir <project dir>                  # git checks for that directory instead of $PWD
+bash tools/doctor.sh
 ```
 
 
@@ -22,6 +20,8 @@ Status requests default to off. Set `status_page = on` to see service alerts. If
 |---|---|
 | `bash install.sh --check` | Compare installed files and check whether the command invokes the expected script |
 | `bash tools/doctor.sh` | Check dependencies, installation, cache and data sources. The doctor compares each script separately and runs identical code from the checkout |
+| `bash tools/doctor.sh --dir <project dir>` | Run the git checks for that directory instead of the current one |
+| `bash tools/doctor.sh --transcript <file>` | Also check one session's transcript, `~/.claude/projects/<project>/<session>.jsonl` |
 | `bash tools/doctor.sh --runtime` | Allow locally modified copies to run, including the installed `statusline-tokens.py` provider probe (which does not support `--facts`). Only use this if you trust them; modified copies can have side effects |
 | `bash tools/doctor.sh --verbose` | Include filtered commands. The installer also supports this flag. It grants no execution permission |
 
@@ -40,7 +40,9 @@ diagnostic modules cannot load, 2 = bad arguments.
 | Symptom | Look at |
 |---|---|
 | Empty line | `安装/statusLine` (Claude Code runs no status line while `disableAllHooks` is `true`), `环境/jq`, `环境/bash`, `数据/stdin` (renders two fixtures in a temp dir; outputs must differ, must not echo stdin, and must include ctxin plus at least one of model / ctx% / cost / directory) |
-| Text but no pill colours | `缓存/色板`, `缓存/退避`, `环境/终端` |
+| Text but no pill colours | Normal for the first frame of a new installation. If it stays: `缓存/色板`, `缓存/退避`, `环境/终端` |
+| Boxes or question marks at the pill ends | The terminal lacks these glyphs. iTerm2: tick *Use built-in Powerline glyphs* under Settings → Profiles → Text. Elsewhere: switch to a Nerd Font, or set `glyphs = ascii` |
+| Countdowns stop while Claude Code is idle | `statusLine` has no `refreshInterval`, see [periodic refresh](CONFIGURATION.md#periodic-refresh) |
 | No `+$` (turn spend), `hit`, `io`, `msgs`, `out` | `缓存/token` (older than `TOK_STALE` drops derived items) |
 | No branch / directory | `环境/git`, `缓存/git` |
 | Service status missing | `缓存/状态页` (older than `STATUS_STALE` hides it) |

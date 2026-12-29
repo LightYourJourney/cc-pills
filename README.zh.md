@@ -1,6 +1,6 @@
 # cc-pills
 
-[介绍页（英文）](https://lightyourjourney.github.io/cc-pills/) · [安装](#安装) · [常用设置](#配置) · [故障排查](docs/TROUBLESHOOTING.zh.md) · [测试](#测试)
+[介绍页（英文）](https://lightyourjourney.github.io/cc-pills/) · [安装](#安装) · [常用设置](#配置) · [故障排查](docs/TROUBLESHOOTING.zh.md) · [测试](#测试) · [English](README.md)
 
 Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对「算不出来的东西」保持诚实。
 
@@ -11,6 +11,59 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
 ![状态栏的四种状态：平常、额度过半、跨过阈值时的反显、告急](docs/images/pills.png)
 
 从上到下：平常；额度过半，开始显示重置时间与 7 天限额；跨过阈值时反显 6 秒，同时缓存快过期；告急，并给出预计多久用完。图中数字是示例。
+
+## 安装
+
+**1. 运行这三条命令**（macOS，需要先装 [Homebrew](https://brew.sh)）：
+
+```bash
+brew install bash jq python
+git clone https://github.com/LightYourJourney/cc-pills.git
+bash cc-pills/install.sh --configure
+```
+
+Linux 上把第一条换成系统的包管理器，例如 `sudo apt install jq python3 git`。
+
+**2. 让终端画出胶囊两端的圆角。**
+
+- **iTerm2**：打开 Settings → Profiles → Text，勾选 *Use built-in Powerline glyphs*
+  （中文界面是「设置 → 配置文件 → 文本」里的「使用内置 Powerline 字形」）。
+- **其他终端**要用 [Nerd Font](https://www.nerdfonts.com/) 字体。macOS 上运行 `brew install font-fira-code-nerd-font` 装一种，
+  再到终端的字体设置里选 *FiraCode Nerd Font*。
+- **不想换字体**，就运行 `mkdir -p ~/.config && echo 'glyphs = ascii' >> ~/.config/claude-statusline.conf`，胶囊两端会变成直角。
+
+**3. 重启 Claude Code。** 状态栏先显示纯文字，约两秒后变成胶囊。
+
+安装器把脚本复制到 `~/.claude`，并在 `~/.claude/settings.json` 里加上 `statusLine`，改之前先备份这个文件。
+如果已经配了别的状态栏，它会停下来，什么都不改。想换过来，就删掉原来的 `statusLine`（以后可能还要用的话先另存一份），再运行一次最后那条命令。
+`cc-pills` 文件夹不要删，更新时还要用。
+
+显示不对时，运行 `bash cc-pills/tools/doctor.sh`。它不改动任何东西，会在每个问题下面写出修法（`修：`）；最后一行是「结论：全部通过」就没有问题。
+
+### 更新、回滚与卸载
+
+在 `cc-pills` 文件夹里运行：
+
+| | |
+|---|---|
+| 更新 | `git pull && bash install.sh` |
+| 退回上次更新之前的版本 | `bash install.sh --manage rollback main`（`main` 指主栏，不是 Git 分支） |
+| 卸载 | `bash install.sh --uninstall`，再从 `~/.claude/settings.json` 删掉 `statusLine` |
+
+开着的会话会自己换到新版本。安装器的全部选项、备份了什么、怎样手工加设置、支持哪些系统，见[安装说明](docs/INSTALL.zh.md)。
+
+### subagent 面板（可选）
+
+`cc-pills-agent-row` 插件为每个运行中的 subagent 显示一行：模型、token、增速、ctx 剩余和时长。需要 Claude Code 2.1.330 或更新的版本。
+在 Claude Code 的提示符里运行：
+
+```
+/plugin install cc-pills-agent-row --marketplace LightYourJourney/cc-pills
+```
+
+显示的内容、怎样更新，以及旧的 bash 面板，见[安装说明](docs/INSTALL.zh.md#subagent-面板)。
+
+## 功能
 
 - **单行，按优先级降级。** 每项有从长到短的写法，以及它在「丢弃 / 缩短」序列里的位置；
   默认保留十项。某一步一次省出很多列后，被牺牲的项会按逆序恢复。
@@ -30,6 +83,7 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
   两者的收尾依赖 `refreshInterval`，没设时会停在最后一帧。
 - **额度不只看百分比。** 用窗口均速与近期速率的 EWMA 外推「还要多久用完」（近期速率只用于
   5h 窗口与按日的限额，即本地日预算、CC Switch 供应商日限额和网关日限额；7d 及网关周 / 月限额只用窗口均速；5h 已用不足 20%、或预计只比重置早不到 30 分钟时不报，近期速率最多外推 45 分钟）；颜色只反映现状，预测只用来提醒。
+  同一账号的各个会话共用 5h / 7d 读数，闲置的会话不会停在旧的百分比上。
 - **本轮花费。** 费用胶囊末尾的 `+$1.84`：从你发出当前提问（Claude Code 的 `prompt_id`）起累计的花费，
   订阅、本地计价和 CC Switch 都适用。四舍五入后是 `$0.00`、会话费用被隐藏、或本轮新增了没有价格的消息时隐藏。
   配置里原有的 `step = drop rate` 继续有效（项名现在叫 `turn`）。
@@ -41,120 +95,23 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
   「用尽」而不是负数剩余。
   数值离谱同样隐藏该项：重置倒计时或 api 时长超过一年、token 数舍入后 ≥ 1000B、金额 ≥ 100 万美元。
 
-英文说明见 [README.md](README.md)；设计原因与历次裁定见 [docs/DECISIONS.md](docs/DECISIONS.md)。
-
-## 依赖
-
-- macOS 或 Linux。macOS 上的 iTerm2 支持读取终端配色，其他终端使用内置主题。
-- bash ≥ 4.2（macOS 自带 3.2，需 `brew install bash`；脚本会先尝试
-  `/opt/homebrew/bin/bash` 等位置的 ≥4.2 版本重跑。安装器不换壳：PATH 里的 `bash` 仍是 3.2 时，
-  用新版 bash 运行它，如 `/opt/homebrew/bin/bash install.sh`）
-- `jq` ≥ 1.6（Debian 12 / Ubuntu 22.04 自带的就是它）、`python3` ≥ 3.9（`str.removesuffix`）；
-  `git` 可选（缺了只是没有分支与目录状态两项，其余照常，安装器只提示一句），
-  `curl` 仅在 `status_page = on` 时使用
-
-| 环境 | 支持 | 说明 |
-|---|---|---|
-| macOS + Homebrew bash 5.x | 是 | 主目标 |
-| macOS 自带 `/bin/bash` 3.2 | 换壳 | 找 `/opt/homebrew/bin/bash` 等位置的 ≥4.2 重跑，找不到才退化成最简行 |
-| Linux（GNU coreutils） | 是 | Debian 12（bash 5.2 / Python 3.11）全量测试通过；CI 跑全量（并发写面板状态与 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；无 iTerm profile 时用内置主题 |
-| bash 4.2–4.4 | 是 | CI 在每次推送 main 与每个 PR 时，用源码编译的 bash 4.2.0 跑全量（并发写面板状态与 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；4.3 / 4.4 未单独跑。历史上修过 4.2 的三个差异：空格式 `printf -v`、秒级 `-nt`、`set -u` 下展开空数组 |
-| BSD `stat` / `mktemp` | 是 | `mktemp` 模板带 6 个 X，原子 `mv` |
-| `TMPDIR` 未设置 / 带尾斜杠 / 含空格与中文 | 是 | 归一后落到同一个私有根 |
-| python3 ≥ 3.9 | 是 | CI 在 Python 3.9 上跑全量（并发写面板用例与 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；低于 3.9 安装会拒绝，doctor 报 FAIL |
-| jq 1.6 | 是 | Debian 12 / Ubuntu 22.04 自带的版本，CI 单独一个作业跑全量（并发写面板用例与 system-bash-3.2 用例除外，后者只在 macOS 上真跑）。1.7 才放宽对象字面量语法，1.6 对 `{k: $n + 1}` 直接报语法错误 |
-
-Claude Code 和 CC Switch 的版本、样本来源及验证范围见[外部依赖兼容性矩阵](docs/COMPATIBILITY.md)。主栏无需安装 CC Switch 或 AgentRow 插件。
-
-## 安装
-
-```bash
-git clone https://github.com/LightYourJourney/cc-pills.git
-cd cc-pills
-bash install.sh --with-conf
-```
-
-`install.sh` 把脚本复制到 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`（面板脚本在
-`--with-subagent` 或之前装过时），并检查 `settings.json` 中的命令。默认保留 `settings.json`。请手动合入下面的 `statusLine`，或用 `bash install.sh --configure` 备份后补上缺失的键。遇到已有的其他命令，或 `settings.json` 是符号链接时会停止。原文件权限保持不变。
-
-```json
-{
-  "statusLine": { "type": "command",
-                  "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\"" }
-}
-```
-
-subagent 面板请装下面的 `cc-pills-agent-row` mod。只有 Claude Code < 2.1.330 或想继续用旧版 bash 面板时，
-才跑 `bash install.sh --with-subagent`，并另外加入：
-
-```json
-{
-  "subagentStatusLine": { "type": "command",
-                          "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh\"" }
-}
-```
-
-> **面板已被上游弃用。** Claude Code 2.1.330–2.1.332 的提示原文是
-> `subagentStatusLine is deprecated in favor of mods and will stop working in a future
-> release`，每个会话警告一次，官方文档也已删掉这一节。脚本本身照常工作，保留到上游真正停用为止（只修 bug、不加功能）；
-> 替代品是下面的 `cc-pills-agent-row` mod（`AgentRow` 渲染点），说明见 `docs/DECISIONS.md`。
-
-### 面板的替代品：`cc-pills-agent-row`（mod）
-
-仓库里的 `mods/agent-row` 是同一套面板的 mod 版本，用引擎的 `AgentRow` 渲染点：每个
-subagent 一行，内容不变（描述 · 模型与 effort · tok 与实测增速 · ctx 剩余 · 时长），
-数据直接来自引擎的 `AgentInfo`，不再解析 transcript、不再有共享状态与锁。这一行分层上色，只用
-终端自己的 16 色与 dim（深色浅色主题都能用）：描述不加色、最醒目，其余次一级或弱化，增速青色、
-`ctx` 标签绿色，剩余低于 30% 黄、低于 10% 红加粗（低于 20% 的 `⚠` 照旧），`[failed]` / `[error]` 标签红、
-`[waiting]` / `[pending]` 黄。bash 面板不加色。需要
-Claude Code ≥ 2.1.330（更早的版本没核实过有没有 `AgentRow`）。
-
-两个面板都会按列宽缩减描述。尾段自身超宽时也会逐步隐藏较次要的指标，优先保留上下文警告和任务状态。
-
-在 Claude Code 的提示符里：
-
-```
-/plugin install cc-pills-agent-row --marketplace LightYourJourney/cc-pills
-```
-
-装好后要停用 bash 面板：从 `settings.json` 删掉 `subagentStatusLine`，并删掉已安装的
-`${CLAUDE_CONFIG_DIR:-$HOME/.claude}/subagent-statusline.sh`（`install.sh --check` 以这个
-文件为准，留着会报「面板脚本已安装但未配置」）。bash 面板保留到上游真正停用为止，带 `--with-subagent` 重装即可换回。
-
-复制安装意味着仓库是源、线上文件是快照：`git pull` 之后要重新跑一次 `bash install.sh`。
-`--with-conf` 会保留已有配置。需要新建配置但写入失败时，安装会在替换脚本前停止。
-替换失败时按逆序恢复全部已替换脚本，仅删除本次新建且未改动的示例配置。若回滚失败，请保留提示的恢复目录。
-断电或强制终止可能打断恢复。
-`bash install.sh --check` 检查两边是否一致；
-`--uninstall` 删除线上副本。与仓库当前版本不同的那些（手改过，或 `git pull` 后没重装）保留，其余照删，退出码 1；全部删除加 `--force`。
-脚本目录和新建配置所在的文件系统需支持硬链接。安装和卸载都拒绝把仓库的 `src/` 当作安装目录，符号链接和 `--force` 也不例外。
-
-### 更新与回滚
-
-拉取仓库后，在仓库根目录使用统一入口。主栏和插件可以单独管理。
-
-```bash
-bash install.sh --manage update main
-bash install.sh --manage rollback main
-```
-
-主栏回滚恢复上一次更换前的完整普通文件副本，保留配置。如发现本地改动会停止。已删除的旧面板不会装回来。首次安装、卸载后重装或修复不完整的上一版，都不会留下可用回滚点；旧的逐文件备份仍保留。
-对于 Claude Code 2.1.346 的新插件安装，可选用 `bash install.sh --manage install plugin` 注册由本工具管理的用户级本地市场。此方式与上面的 GitHub 市场安装二选一。更新和回滚分别使用 `--manage update plugin` 和 `--manage rollback plugin`，完成后重启 Claude Code。外部管理的同名市场不会被接管。其他 CLI 版本继续由 Claude Code 管理插件。
-
-用 `both` 代替 `main` 或 `plugin` 可依次处理两者。一个失败时保留另一个成功的结果，命令返回非零。主栏默认安装和 `--check` 不操作插件。
+设计原因与历次裁定见 [docs/DECISIONS.md](docs/DECISIONS.md)。
 
 ## 配置
 
-在 `${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf` 中每行写一个设置。
-从 1.5.0 起，新装和升级默认关闭状态页请求。需要服务告警时设置 `status_page = on`。下面的示例使用内置主题和 ASCII 图标。
+每项设置都有默认值，配置文件可以没有。想改的话，新建 `~/.config/claude-statusline.conf`
+（设了 `XDG_CONFIG_HOME` 就放在那个目录里），每行写一项，例如 `pill_style = tokyo-glass`，不用重启就会生效。影响外观的几项：
 
-```ini
-theme = nord
-glyphs = ascii
-status_page = off
-```
+| 设置 | 取值 |
+|---|---|
+| `pill_style` | `tint`（默认）、`cool`、`jewel`、`glass`、`mono`、`pastel`、`tokyo-glass` |
+| `theme` | `auto`（默认：iTerm2 里取当前 profile 的配色，其他终端用 `tokyonight`）、`tokyonight`、`dracula`、`catppuccin`、`onedark`、`nord` |
+| `glyphs` | `nerd`（默认）或 `ascii`：胶囊两端是直角，不需要特殊字体 |
 
-用 `bash tools/preview.sh` 比较风格。所有选项、窄屏降级和定时刷新见[配置指南](docs/CONFIGURATION.zh.md)。
+`bash tools/preview.sh` 并排预览五种风格，想看别的就写上名字，例如 `bash tools/preview.sh mono pastel`。
+全部设置、窄屏降级和定时刷新见[配置指南](docs/CONFIGURATION.zh.md)，[示例文件](config/claude-statusline.conf.example)里逐项写了说明。
+
+默认不联网。设置 `status_page = on` 之后，才会约每分钟查询一次 Anthropic 的状态页。
 
 ## 缓存
 
@@ -162,11 +119,8 @@ status_page = off
 
 ## 故障排查
 
-先运行 `bash install.sh --check`，再运行 `bash tools/doctor.sh`。默认隐藏配置命令；有差异的副本仍会比较并报告，但不会执行（跳过其自述与冒烟）。仅在信任副本时使用 `--runtime`，它还会允许运行已安装的 `statusline-tokens.py` 探针。分享 `--verbose` 输出前请检查敏感信息。
-
-### 故障场景与诊断结果
-
-[按症状查找故障及修复建议](docs/TROUBLESHOOTING.zh.md) · [诊断结果表](docs/TROUBLESHOOTING.zh.md#故障场景与诊断结果)
+`bash tools/doctor.sh` 检查依赖、安装、缓存和数据来源，在每个问题下面写出修法。
+也可以[按症状查找](docs/TROUBLESHOOTING.zh.md)，或查[每种结果的含义](docs/TROUBLESHOOTING.zh.md#故障场景与诊断结果)。
 
 ## 目录
 
@@ -179,7 +133,7 @@ src/subagent-statusline.sh    agent 面板里每个 subagent 的状态行（上�
 mods/agent-row/               替代 subagentStatusLine 的 AgentRow mod
 .claude-plugin/               /plugin install 用的 marketplace 清单
 config/                       用户示例配置
-docs/                         DECISIONS.md（现行规则）、HISTORY.md（审查沿革）、index.html（介绍页）
+docs/                         INSTALL.zh.md 等说明、DECISIONS.md（现行规则）、HISTORY.md（审查沿革）、index.html（介绍页）
 GLOSSARY.md                   术语表：代码注释与 docs/DECISIONS.md 里的说法
 tools/lib/install_files.py    安装暂存与回滚
 tools/manage.py               `--manage` 统一入口：主栏与插件的更新和回滚
@@ -189,7 +143,7 @@ tools/doctor.sh               默认只读诊断（入口）
 tools/doctor/*.sh             检查分组：环境 / 安装 / 缓存 / 数据来源
 tools/lib/points_to.sh        install 与 doctor 共用的 settings 命令判定
 tools/lib/scrub.sh            install 与 doctor 共用的凭据过滤
-tools/lib/version.sh          install 与 doctor 共用的依赖版本比较（`ver_ge`）
+tools/lib/version.sh          install 与 doctor 共用的版本比较，以及查找新版 bash
 tests/                        单元 + 金样 + 性质 + 对比度矩阵测试
 .github/workflows/tests.yml   CI：macOS、Linux、bash 4.2、Python 3.9、jq 1.6 五个作业各跑全量，另有 ShellCheck 与独立插件测试
 install.sh  run_tests.sh
@@ -197,14 +151,14 @@ install.sh  run_tests.sh
 
 ## 测试
 
-```bash
-bash run_tests.sh              # 并行分片，8 核机器约 1 分钟；全隔离（不读线上缓存、不联网）
-bash run_tests.sh tokens       # 单模块：render / tokens / accounting / theme / cache / subagent / freshness / install / doctor / parallel / infra / compat / state_files
-claude plugin test mods/agent-row          # 本机 CLI 支持 plugin test 时，run_tests.sh 也会运行
-UPDATE_GOLDEN=1 bash run_tests.sh render   # 有意改变渲染结果后更新金样
-```
+| 命令 | 运行什么 |
+|---|---|
+| `bash run_tests.sh` | 全部测试。并行分片，8 核机器约 1 分钟；全隔离（不读线上缓存、不联网） |
+| `bash run_tests.sh tokens` | 单个模块：render / tokens / accounting / theme / cache / subagent / freshness / install / doctor / parallel / infra / compat / state_files |
+| `claude plugin test mods/agent-row` | 插件的测试。本机 CLI 支持 `plugin test` 时，`run_tests.sh` 也会运行 |
+| `UPDATE_GOLDEN=1 bash run_tests.sh render` | 有意改变渲染结果后更新金样 |
 
-CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 PATH 里的 bash 换成源码编译的 4.2.0、把 python3 换成 3.9、把 jq 换成 1.6 再跑一遍。另有一项输入和账本测试，以及三项使用不同 Claude Code 版本和空配置的插件测试。Linux、bash 4.2、Python 3.9 与 jq 1.6 的实测结论见上面的兼容性矩阵；其中
+CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 PATH 里的 bash 换成源码编译的 4.2.0、把 python3 换成 3.9、把 jq 换成 1.6 再跑一遍。另有一项输入和账本测试，以及三项使用不同 Claude Code 版本和空配置的插件测试。Linux、bash 4.2、Python 3.9 与 jq 1.6 的实测结论见[支持的系统](docs/INSTALL.zh.md#支持的系统)；其中
 「多进程并发写面板状态」用例在四个 ubuntu 作业上跳过——该 runner 的跨进程 `mkdir`
 可见性异常，锁语义无法在那里验证；另有几个要求 `/bin/bash` 是 3.x 的用例也只在 macOS
 上真跑（证据见 [docs/DECISIONS.md](docs/DECISIONS.md)）。
