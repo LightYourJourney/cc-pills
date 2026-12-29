@@ -269,9 +269,10 @@ class Accounting(fixtures.Base):
         out = self.read_turn('b')
         self.assertGreater(float(out['turn']), 5)                       # 补全的 400000 输出 ≈ $10
 
-    def test_long_stream_matches_the_bill_written_at_its_end(self):
-        """一条响应可以流十几分钟：消息的时刻是首块的，账本行写在结束时。同一笔不能各算一次；晚一小时以上的不认。"""
-        for late, cost in ((1400, '0.5000'), (3500, '0.5000'), (3700, '0.5100')):
+    def test_bill_matches_from_ten_minutes_before_to_one_hour_after_the_message(self):
+        """账本行与消息按时刻认同一笔：一条响应可以流十几分钟（消息的时刻是首块的，账本行写在结束时），
+        账本行最多晚一小时、早 600 秒。认得出的只计账本金额；认不出的账本行与自算尾部都计。"""
+        for late, cost in ((-700, '0.5100'), (-500, '0.5000'), (1400, '0.5000'), (3500, '0.5000'), (3700, '0.5100')):
             with self.subTest(late=late):
                 self.write('a.jsonl', [self.row('m', age=4000)])
                 self.query('delete from proxy_request_logs')
@@ -1685,6 +1686,18 @@ class LocalAccounting(fixtures.Base):
         self.assertNotIn('rstate', result)
         self.assertEqual(result['rtoday'], '4.0000')
         self.assertFalse((root / 'today.json').read_text() == deep)
+
+    def test_account_directory_open_to_others_is_refused(self):
+        """账目目录对同组或其他人开放时拒绝使用：只报计价异常，不往里写账目。"""
+        usage = Path(self.d, 'usage')
+        for mode in (0o750, 0o705):
+            with self.subTest(mode=oct(mode)):
+                usage.mkdir(exist_ok=True)
+                usage.chmod(mode)
+                result = self.local()
+                self.assertEqual(result.get('rstate'), 'error')
+                self.assertNotIn('rcost', result)
+                self.assertEqual(os.listdir(usage), [])
 
     def test_unreadable_project_directory_is_skipped(self):
         if os.geteuid() == 0:

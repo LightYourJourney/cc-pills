@@ -1,4 +1,5 @@
 """statusline-tokens.py 单元测试：计数去重、追踪器、节奏分级、花费限额、中转站对账。"""
+import atexit
 import contextlib
 from decimal import Decimal
 import fcntl
@@ -21,6 +22,10 @@ from unittest import mock
 from _util import DISPLAY, FIELDS, IDX, RENDERER_FACTS, REPO, SRC, iso_utc
 
 PATH = os.path.join(SRC, 'statusline-tokens.py')
+# 用例看到的家目录，里面没有 ~/.claude。整个进程共用一个，不建在用例自己的目录里：苹果自带的 python 把字节码
+# 缓存写在 HOME 下，每条用例换一个就次次重新编译，还会让核对目录内容的用例看到多出来的目录。
+HOME = tempfile.mkdtemp(prefix='ccpills-home-')
+atexit.register(shutil.rmtree, HOME, ignore_errors=True)
 
 
 def load():
@@ -42,9 +47,18 @@ def line(mid, inp, out, stop, ts='2026-10-28T06:00:00Z', extra=None):
 class Base(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix='ccpills-tok-')
+        # 子进程与进程内的调用都不读运行者的 ~/.claude 与 CC Switch 账本
+        isolated = mock.patch.dict(os.environ, HOME=HOME)
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        os.environ.pop('CLAUDE_CONFIG_DIR', None)
         self.env = dict(os.environ, CLAUDE_SL_TMP=self.d)
         self.t = load()
         self.t.TMP = self.d
+        # 用例按「今天」造数据，中途跨过本地零点就对不上：离零点不足 5 秒时先等过去
+        left = self.t.day_bounds(time.time())[1] - time.time()
+        if left < 5:
+            time.sleep(left + 0.1)
 
     def tearDown(self):
         shutil.rmtree(self.d, ignore_errors=True)
@@ -157,15 +171,17 @@ class Counting(Base):
             self.assertTrue(out, '一行形状不对就让整个会话不出数')
         self.assertEqual([out[IDX['in']], out[IDX['out']]], ['23', '44'])   # 3 + 20；形状不对的值按 0
 
-    def test_huge_token_integer_counts_as_zero(self):
-        """合法 JSON 的超大整数（1 后面 400 个 0）按 0：没有上界时累计量变成 10^400，
-        fmt 的除法抛 OverflowError，而游标与状态已落盘，该会话以后永久不出数。"""
-        tp = self.write('huge.jsonl', [line('mhuge', 10 ** 400, 0, 'end_turn'),
-                                       line('m2', 20, 40, 'end_turn')])
-        for _ in range(2):                    # 第二次走已落盘的状态
-            out = self.fields(self.run_tok(tp, 'huge').stdout)
-            self.assertTrue(out, '超大整数让整个会话不出数')
-            self.assertEqual([out[IDX['in']], out[IDX['out']]], ['20', '40'], '超大整数应按 0 计')
+    def test_token_counts_from_two_to_the_53_count_as_unreported(self):
+        """token 数 ≥ 2^53 按没有上报处理（累计里只剩正常值），2^53 − 1 照收（累计大到不显示）。
+        没有上界时 10^400 这样的合法 JSON 整数让 fmt 的除法抛 OverflowError，该会话以后永久不出数。"""
+        for i, (count, shown) in enumerate(((10 ** 400, '20'), (2 ** 53, '20'), (2 ** 53 - 1, '-'))):
+            with self.subTest(row=i):
+                tp = self.write(f'huge{i}.jsonl', [line('mhuge', count, 0, 'end_turn'),
+                                                   line('m2', 20, 40, 'end_turn')])
+                for _ in range(2):                    # 第二次走已落盘的状态
+                    out = self.fields(self.run_tok(tp, f'huge{i}').stdout)
+                    self.assertTrue(out, '超大整数让整个会话不出数')
+                    self.assertEqual([out[IDX['in']], out[IDX['out']]], [shown, '40'])
 
     def test_unforeseen_extraction_error_drops_only_that_line(self):
         """字段守卫之外的意外（将来新加字段漏了守卫）只丢那一行：不能让异常逃出 scan_chunk，
@@ -344,20 +360,26 @@ class Counting(Base):
         self.assertEqual(out[IDX['msgs']], '4', '主对话 3 条（a 的三行只算一次）+ subagent 1 条')
 
     def test_time_budget_shared_across_files(self):
-        tp = self.write('e.jsonl', [line('m1', 1, 1, 'end_turn')])
-        for i in range(6):
-            self.write(f'e/subagents/agent-{i}.jsonl', [line(f's{i}', 1, 1, 'end_turn')])
-        orig = self.t.scan_chunk
+        """一次刷新的扫描预算由所有日志共用：这一轮扫不完的下一轮接着扫，追平之前不出数。"""
+        tp = self.write('e.jsonl', [line('m0', 1, 1, 'end_turn')])
+        for i in range(1, 6):
+            self.write(f'e/subagents/agent-{i}.jsonl', [line(f'm{i}', 1, 1, 'end_turn')])
+        clock, scanned, scan = [0], [], self.t.scan_chunk
 
-        def slow(*a, **k):
-            time.sleep(0.4)
-            return orig(*a, **k)
-        self.t.scan_chunk = slow
-        sys.argv = ['x', tp, 'c5']
-        t0 = time.time()
-        with contextlib.redirect_stdout(io.StringIO()):
+        def slow(path, *args):
+            clock[0] += 0.4 * self.t.TIME_BUDGET            # 每片耗掉四成预算：一轮够扫三片
+            scanned.append(path)
+            return scan(path, *args)
+
+        with mock.patch.object(self.t.time, 'monotonic', side_effect=lambda: clock[0]), \
+                mock.patch.object(self.t, 'scan_chunk', side_effect=slow), \
+                mock.patch.object(self.t, 'emit') as emit, mock.patch.object(sys, 'argv', ['x', tp, 'c5']):
             self.t.main()
-        self.assertLess(time.time() - t0, 3.0)  # 共享预算约 1.2 s；6 倍则是 2.4 s+，3.0 s 仍能区分且容忍慢 runner
+            self.assertEqual(len(scanned), 3)
+            emit.assert_not_called()
+            self.t.main()
+        self.assertEqual((len(scanned), len(set(scanned))), (6, 6))
+        self.assertIn('in=6', emit.call_args.args[0])
 
     def test_fifo_checkpoint_is_replaced_without_blocking(self):
         tp = self.write('fifo.jsonl', [line('m1', 10, 1, 'end_turn')])
@@ -474,6 +496,16 @@ class Incremental(Base):
         self.write('i4.jsonl', [line('a', 77, 5, 'end_turn'), last])
         self.assertEqual(os.path.getsize(tp), size, '夹具前提：改写前后等长，只有指纹能发现')
         self.assertEqual(self.io(tp, 'i4'), ['174', '12', '2'])
+
+    def test_large_log_edited_just_before_the_cursor_is_rescanned_at_once(self):
+        """超过一个校验区块（256 KB）的日志每轮只轮换核对一块；已读末尾附近被原地改写、同时又有追加时，
+        当轮就要靠末尾指纹发现并整份重扫。"""
+        head = [line('a', 10, 5, 'end_turn'), ' ' * 300000]
+        tp = self.write('i6.jsonl', head + [line('b', 20, 7, 'end_turn')])
+        self.assertEqual(self.io(tp, 'i6'), ['30', '12', '2'])
+        edited = line('b', 20, 7, 'end_turn').replace('"cache_read_input_tokens": 0', '"cache_read_input_tokens": 9')
+        self.write('i6.jsonl', head + [edited, line('c', 100, 1, 'end_turn')])      # 同一个 inode，b 那行等长
+        self.assertEqual(self.io(tp, 'i6'), ['139', '13', '3'])
 
     def test_progress_is_saved_after_each_chunk(self):
         """约束 1：每片之后落盘。读到第 3 片时被杀，前两片的进度必须已经在状态文件里。"""
@@ -616,6 +648,20 @@ class Trackers(Base):
         t = st['trk']['day']
         self.assertEqual((t['t0'], t['lt'], t['lv'], t['ew']), (2300, 2300, 13.0, 0.0),
                          't0 ≤ now < lt 的时钟回拨没有重置基线')
+
+    def test_only_a_drop_of_more_than_half_restarts_the_warmup(self):
+        """追踪值回落超过一半按重置处理、从头预热；回落不到一半只挪基准，已有的速率保留。"""
+        for value, kept in ((66, True), (64, False)):
+            with self.subTest(value=value):
+                st = {'trk': {}}
+                for k in range(0, 301, 10):
+                    self.t.track(st, 'day', 100 + k / 10, 1000 + k, epoch='x')      # 末值 130
+                self.t.track(st, 'day', value, 1310, epoch='x')
+                latest = self.t.rate(st, 'day', 1310)
+                if kept:
+                    self.assertGreater(latest, 0)
+                else:
+                    self.assertIsNone(latest)
 
     def test_gap_over_fifteen_minutes_restarts_sampling(self):
         st = {'trk': {}}
@@ -1096,6 +1142,15 @@ class Pace(Base):
         resets = now + 604800 - 3 * 86400 + 6 * 3600
         out = self.fields(self.run_tok(tp, 'q7b', f'q7=60,{int(resets)}').stdout)
         self.assertEqual(out[IDX['q7lv']], 'warn', '窗口已过 3 天，按均速会在重置前用完，应判 warn')
+
+    def test_seven_day_running_out_within_six_hours_is_urgent(self):
+        """7d 预计 6 小时内用完判 bad，晚于 6 小时只判 warn。已用 90%（告警线设 95%）时，
+        按窗口均速用完剩下的 10% 要花已过时长的九分之一。"""
+        now = 1_000_000
+        for elapsed, want in ((189_270, ('bad', '5h50m')), (200_070, ('warn', '6h10m'))):
+            with self.subTest(elapsed=elapsed):
+                got = self.t.forecast({'trk': {}}, 'q7', 90, now + 604800 - elapsed, now, [50, 95], {})
+                self.assertEqual(got, want)
 
     def test_past_reset_windows_are_hidden(self):
         """已过重置时刻的窗口输出 '-'：窗口已经重开，旧百分比不再代表现在（拿它算节奏会

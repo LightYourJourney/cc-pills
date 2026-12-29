@@ -5,6 +5,7 @@
   2. 两份文件对不上、写到一半被杀、别的版本改过时，安全退回，不让 $ / 本轮花费 / 追踪器出错；
   3. 摘要相符才免校验，不符或没有摘要走原来的完整校验。
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -105,6 +107,39 @@ class DailyLog(unittest.TestCase):
         self.assertTrue(self.mod['daily_ok'](data))
         self.assertIn('lid', data)
         self.assertTrue(raw.startswith(b'{"version":1,"zone":"UTC","day":['), '日界要在开头，expire 靠它免解析整份')
+
+    def test_books_wait_while_the_lock_is_held_elsewhere(self):
+        """账目目录的锁被别人持有时要等：拿到锁之前不写账目，放锁后照常完成。"""
+        self.root.mkdir(mode=0o700)
+        done = threading.Event()
+
+        def open_books():
+            with self.mod['books'](self.root, Path(self.d) / 'cache', self.now, 'UTC'):
+                pass
+            done.set()
+
+        with open(self.root / 'lock', 'w') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            threading.Thread(target=open_books, daemon=True).start()
+            self.assertFalse(done.wait(0.2), '别人持锁时没有等')
+            self.assertFalse((self.root / 'prices.json').exists())
+        self.assertTrue(done.wait(30), '放锁后没有完成')
+        self.assertTrue((self.root / 'prices.json').exists())
+
+    def test_clearing_prices_keeps_the_saved_budget_zone(self):
+        """clear-prices 清掉价格记录但保留已保存的预算时区；没有保存过时区时直接删掉文件。"""
+        now = 1_800_000_000                                     # 2027-01-15 08:00 UTC
+        cache, prices = Path(self.d) / 'cache', self.root / 'prices.json'
+        with mock.patch.dict(os.environ, TZ='UTC'):             # 系统时区与保存的不同
+            with self.mod['books'](self.root, cache, now, 'Asia/Kolkata', 'claude-x,1,1,1,1,1'):
+                pass
+            self.mod['manage'](self.root, cache, 'clear-prices')
+            self.assertEqual(json.loads(prices.read_text())['events'], {})
+            with self.mod['books'](self.root, cache, now) as book:
+                self.assertEqual(book.day, (1_799_951_400, 1_800_037_800))      # +05:30 的 1 月 15 日
+            prices.write_text('{"version":1,"active":{},"events":{}}')
+            self.mod['manage'](self.root, cache, 'clear-prices')
+        self.assertFalse(prices.exists())
 
     def test_a_change_appends_only_the_changed_rows(self):
         with self.mod['exclusive'](self.root):
@@ -341,6 +376,54 @@ class DailyLog(unittest.TestCase):
             self.assertEqual(target.read_text(), 'keep')
 
 
+class ForeignOwner(fixtures.Base):
+    """不属于本人的文件一律不用。造不出别人的文件，改成让当前进程的 uid 与文件属主不同。"""
+
+    def test_every_entry_refuses_files_of_another_user(self):
+        history = runpy.run_path(HISTORY)
+        main = self.write('p/s.jsonl', [line('a', 1, 1, 'end_turn')])
+        self.write('p/s/subagents/agent-x.jsonl', [line('b', 1, 1, 'end_turn')])
+        checkpoint = os.path.join(self.d, 'claude-statusline-own.json')
+        self.t.save(checkpoint, self.t.new_state())
+        quota = self.write('quota.cache', ['-\t-\t10'])
+        account = Path(self.write('account.json', ['{}']))
+
+        def other_log():
+            with self.t.transcript_stream(main, True):
+                return True
+
+        def quota_lock():
+            os.close(self.t.quota_locked(os.path.join(self.d, 'quota.lock')))
+            return True
+
+        def account_dir():
+            root = Path(tempfile.mkdtemp(dir=self.d))
+            try:
+                with history['exclusive'](root):
+                    pass
+            except PermissionError:
+                pass
+            return os.listdir(root)                # 用了这个目录就会在里面建锁文件
+
+        stranger = os.getuid() + 1
+        for name, use in (('子任务日志', lambda: self.t.transcript_files(main)[1:]),
+                          ('别的会话的日志', other_log),
+                          ('会话断点', lambda: self.t.load_checkpoint(checkpoint)),
+                          ('今日合计枚举的日志', lambda: list(self.t.project_logs(self.d, 0))),
+                          ('共享额度文件', lambda: self.t.read_quota_file(quota)),
+                          ('共享额度文件的锁', quota_lock),
+                          ('账目文件', lambda: history['slurp'](account)),
+                          ('账目目录', account_dir)):
+            with self.subTest(name):
+                self.assertTrue(use(), '前提：本人的文件照用')
+                with mock.patch.object(os, 'getuid', return_value=stranger):
+                    try:
+                        got = use()
+                    except (OSError, ValueError):
+                        got = None                 # 拒绝
+                self.assertFalse(got, '用了别人的文件')
+
+
 class StateFiles(fixtures.Base):
     """statusline-tokens.py：会话断点分成大文件与小文件，带摘要。"""
 
@@ -503,7 +586,7 @@ class StateFiles(fixtures.Base):
         env = {'CLAUDE_CONFIG_DIR': os.path.join(self.d, 'cfg')}
         self.env.update(env)
 
-        def row(mid, stamp=now - 60, stop='end_turn', drop=(), **usage):
+        def row(mid, stamp=now, stop='end_turn', drop=(), **usage):      # 取过去的时刻在零点刚过时会落到昨天
             event = json.loads(line(mid, 10, 20, stop, ts=iso_utc(stamp)))
             event['message']['usage'].update(usage)
             for key in drop:
