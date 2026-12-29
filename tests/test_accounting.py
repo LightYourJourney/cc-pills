@@ -669,7 +669,10 @@ class LocalAccounting(fixtures.Base):
             self.assertEqual(self.quote_full(row), (Decimal(expected[0]), expected[1]))
 
     def test_custom_price_overrides_deepseek_builtin_with_a_flat_rate(self):
-        row = ['deepseek-v4.1-flash', 1000000, 1000000, 1000000, 0, 0, self.utc(18, '02:00:00'), 0]
+        # 自定义价从首次检测到（now）起生效：消息取 now 之后最近一个工作日的 02:00 UTC（高峰），写死日期过了那天就必败
+        peak = next(t for t in range((self.now // 86400 + 1) * 86400 + 7200, self.now + 5 * 86400, 86400)
+                    if time.gmtime(t).tm_wday < 5)
+        row = ['deepseek-v4.1-flash', 1000000, 1000000, 1000000, 0, 0, peak, 0]
         self.assertEqual(self.quote_full(row, 'deepseek-v4.1-flash,1,2,3,4,5'), (Decimal(6), False))
         row[0] = 'deepseek-v4.1-flash-1214'      # 日期后缀同样用配给无后缀名的价（与 Claude 一致）；配了完整名的优先
         self.assertEqual(self.quote_full(row, 'deepseek-v4.1-flash,1,2,3,4,5'), (Decimal(6), False))
