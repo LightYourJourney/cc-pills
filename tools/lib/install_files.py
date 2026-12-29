@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -26,6 +27,16 @@ def identity(path):
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_mode
 
 
+def in_git(contents):
+    """Whether this repository holds the same contents, so that replacing them loses nothing. No git means unknown."""
+    blob = hashlib.sha1(b'blob %d\0' % len(contents) + contents, usedforsecurity=False).hexdigest()
+    try:
+        return subprocess.run(['git', '-C', Path(__file__).resolve().parents[2], 'cat-file', '-e', blob],
+                              capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
 def prepare(repo, dest, stage, names):
     entries = []
     for name in names:
@@ -39,7 +50,7 @@ def prepare(repo, dest, stage, names):
                 raise OSError(f'{dst} 不是普通文件')
             os.link(dst, old)
         before = identity(dst)
-        if dst.is_file() and dst.read_bytes() != new.read_bytes():
+        if dst.is_file() and (contents := dst.read_bytes()) != new.read_bytes() and not in_git(contents):
             prefix = name + time.strftime('.bak.%Y%m%d%H%M%S.')
             fd, backup = tempfile.mkstemp(dir=dest, prefix=prefix)
             os.close(fd)
@@ -48,7 +59,7 @@ def prepare(repo, dest, stage, names):
             except OSError:
                 os.unlink(backup)
                 raise
-            report(f'  备份旧副本 → {backup}')
+            report(f'  备份旧副本（仓库里没有这份内容）→ {backup}')
         entries.append((dst, new, old, before))
     return entries
 

@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 from pathlib import Path
-from _util import multibyte_locales, need_system_bash
+from _util import multibyte_locales, need_system_bash, sandbox_git_env
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALL = os.path.join(REPO, 'install.sh')
@@ -1956,6 +1956,50 @@ class Install(unittest.TestCase):
                 with open(os.path.join(self.dest, backup)) as f:
                     contents.append(f.read())
         self.assertCountEqual(contents, ['first', 'second'])
+
+    def test_only_contents_git_does_not_have_are_backed_up(self):
+        """旧副本是仓库里有过的版本就不留 .bak，更新与回滚都一样；手改过的照旧留一份（12-29 用户裁定）。
+        没有 git 时无从判断，也照旧留。"""
+        repo, dest = Path(self.d, 'repo'), Path(self.dest)
+        repo.mkdir()
+        shutil.copy(INSTALL, repo)
+        for part in ('src', 'tools'):
+            shutil.copytree(os.path.join(REPO, part), repo / part)
+        scripts = ('statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py', 'statusline-history.py')
+
+        def commit(message):
+            for args in (('init', '-q'), ('add', '-A'), ('commit', '-qm', message)):
+                subprocess.run(['git', '-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                               check=True, capture_output=True, env=sandbox_git_env(self.env), timeout=60)
+
+        def next_version(message):   # 相当于 git pull 到下一版：每个脚本都变
+            for name in scripts:
+                with (repo / 'src' / name).open('a') as f:
+                    f.write(f'# {message}\n')
+            commit(message)
+
+        def install(*args, **env):
+            r = subprocess.run(['bash', repo / 'install.sh', *args], capture_output=True, text=True,
+                               env=dict(self.env, **env), timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return sorted(p.name.split('.bak.')[0] for p in dest.glob('*.bak.*'))
+
+        commit('first')
+        self.assertEqual(install(), [])
+        next_version('second')
+        self.assertEqual(install(), [], '更新留下了备份')
+        self.assertEqual(install('--manage', 'rollback', 'main'), [], '回滚留下了备份')
+        theme = dest / 'statusline-theme.py'
+        self.assertNotIn('# second', theme.read_text())
+        with theme.open('a') as f:
+            f.write('# 手改\n')
+        edited = theme.read_text()
+        self.assertEqual(install(), ['statusline-theme.py'])
+        backup, = dest.glob('*.bak.*')
+        self.assertEqual(backup.read_text(), edited)
+        backup.unlink()
+        next_version('third')
+        self.assertEqual(install(PATH=self.minimal_path(omit=('git',))), sorted(scripts))
 
     def test_fifo_script_is_reported_without_reading_or_overwriting_it(self):
         path = os.path.join(self.dest, 'statusline-tokens.py')

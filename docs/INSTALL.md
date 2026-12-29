@@ -36,7 +36,7 @@ iTerm2 on macOS supports profile detection. Other terminals use the built-in the
 ## What the installer changes
 
 - **Scripts** go to `~/.claude`, or to `$CLAUDE_CONFIG_DIR` if you set it. They are copies: `git pull` alone changes nothing until you run the installer again.
-- **Backups:** a script that is about to change is first saved next to it as `<name>.bak.<time>.<random>`. Nothing reads these files, delete them whenever you like. Rollback uses its own copy, `.cc-pills-previous.json`.
+- **Backups:** an installed script that you edited is saved next to the new one as `<name>.bak.<time>.<random>` before it is replaced. Versions found in this repository's Git history are not saved; without Git, every changed script is. Nothing reads these files, delete them whenever you like. Rollback uses its own copy of the last version, `.cc-pills-previous.json`.
 - **`settings.json`** is only written by `--configure`, and only when `statusLine` is missing. The old file is saved as `settings.json.bak.<random>` and permissions are kept. A `statusLine` that already runs the installed script is left as it is. With a different command, a symlinked file or invalid JSON the installer stops before copying anything.
 - **All or nothing:** if replacing one script fails, the ones already replaced are restored. If that fails too, keep the recovery folder named in the message. A power cut or a forced kill can interrupt recovery.
 - **`--with-conf`** creates the file before any script is replaced, and stops if it cannot. After a failed installation only a config file that this run created and nobody changed is removed.
