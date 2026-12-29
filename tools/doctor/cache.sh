@@ -341,8 +341,12 @@ fi
 # 刷新锁：活跃会话的残锁下一轮就被抢掉，已结束会话的由每日清理删；锁路径被普通文件 / 符号链接占住时，渲染侧会先
 # rm -f 再重试、下一轮自愈，但私有目录里出现这种占位不正常，报 WARN 提醒
 lock_n=0; lock_old=""; lock_bad=""; lock_full=""
-lock_owns_file=0
-[ "$COPY_OLD" != 1 ] && ver3_ge "${F_version:-}" 1.0.9 && lock_owns_file=1
+lock_owns_file=0; lock_ver=${F_version:-}
+# 锁是已安装副本写的。它与仓库不同时不采用它的自述，版本号从文件里读（不执行它）
+if [ "$COPY_OLD" = 1 ]; then
+  lock_ver=$(LC_ALL=C grep -m1 '^VERSION=' "$DEST/statusline-command.sh"); lock_ver=${lock_ver#VERSION=}; lock_ver=${lock_ver%%[!0-9.]*}
+fi
+[ -n "$lock_ver" ] && ver3_ge "$lock_ver" 1.0.9 && lock_owns_file=1
 if [ "$SLT_OK" = 1 ]; then
 for l in "$SLT"/claude-sl-lock-*; do
   { [ -e "$l" ] || [ -L "$l" ]; } || continue

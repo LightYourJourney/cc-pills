@@ -3226,6 +3226,22 @@ class Doctor(unittest.TestCase):
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/锁'), 'FAIL')
 
+    def test_lock_check_asks_the_differing_copy_for_its_version(self):
+        """git pull 之后、重装之前，已安装副本与仓库不同，不运行它，判据取自仓库；锁却是那份副本写的，里面有 owner
+        正不正常要看它自己的版本号。此前一律报 FAIL，还建议删掉正在用的锁（12-29）。"""
+        self.sb.healthy()
+        d = os.path.join(self.sb.cache, 'claude-sl-lock-live')
+        os.makedirs(d)
+        with open(os.path.join(d, 'owner'), 'w') as f:
+            f.write('12345.1\n')
+        for version, want in (('VERSION=1.0.9', 'PASS'), ('VERSION=1.0.8', 'FAIL'), ('', 'FAIL')):
+            with self.subTest(version=version):
+                self.sb.set_installed(lambda src: re.sub(r'(?m)^(VERSION=\S+)?(?=\s+# 发布版本)', version, src, count=1))
+                r = self.sb.run()
+                self.assertIn('已安装副本有差异', r.stdout.splitlines()[0])
+                self.assertEqual(self.sb.status(r, '缓存/锁'), want, self.sb.detail(r, '缓存/锁'))
+                self.assertEqual(r.stderr, '')
+
     def test_lock_owner_symlink_to_regular_file_fails(self):
         """owner 是指向普通文件的符号链接同样不是合法锁：渲染侧回收时不跟随、也删不干净；
         只看 -f（会跟随链接）会误报 PASS。"""
