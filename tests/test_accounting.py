@@ -1534,7 +1534,7 @@ class LocalAccounting(fixtures.Base):
         from _util import SCRIPT
         import subprocess
         with Sandbox(conf_extra='model_price_at = 2020-01-01T00:00:00Z,claude-opus-5-5,2,9,0.1,3,4\ndaily_budget_usd = 9.50') as sb:
-            argv = ['bash', SCRIPT, '--refresh', sb.repo, self.tp, 'local', 'relay', '999']
+            argv = ['bash', SCRIPT, '--refresh', sb.repo, self.tp, 'local', 'relay', 'cost=999']
             def refresh():
                 subprocess.run(argv, check=True, capture_output=True, env=sb.env, timeout=60)
 

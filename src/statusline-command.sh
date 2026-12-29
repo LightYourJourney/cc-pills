@@ -17,7 +17,7 @@
 # 同步路径（每次刷新执行，目标 <20 ms）：
 #   stdin → 1 次 jq 提取全部字段 → 读缓存（配色 / git / token / 中转站 / claude 状态）
 #   → 按降级序列缩短 / 丢弃、放得下后按逆序回填 → 组装输出 → 脱钩后台刷新进程 → 退出。
-# 后台刷新（--refresh 模式，本脚本自调用；同会话同一时刻只跑一个，见约束 9）：
+# 后台刷新（--refresh <dir> <transcript> <sid> <mode> [键=值 …]，本脚本自调用；同会话同一时刻只跑一个，见约束 9）：
 #   （下列文件都在 $SLT：默认 ${TMPDIR:-/tmp}/claude-sl-<uid>（0700，只读本人）；
 #     预览 / 测试用 CLAUDE_SL_TMP 指定隔离目录。旧版写在 /tmp 的本会话文件在首次刷新时迁入；
 #     默认根内 30 天没动过的会话 / 路径缓存由后台每天清一次，显式根由调用方负责）
@@ -40,7 +40,7 @@
 #                                           没有 5h 时前两项写 -；7d 的 resets_at 充当账号标识。只有后台 python
 #                                           助手持锁（同名 .lock）合并写，同步路径只读第一行、不 fork；可选的第二行是助手共享的 5h 追踪器；见 docs/DECISIONS.md「额度账号级共享」）
 #   并发刷新幂等（同输入同输出 + mv 原子替换）；被 abort 杀掉的刷新进程由下一周期重试补上。
-#   token 缓存仍可读、输入（transcript 属性 / 费用 / 额度及阈值 / 共享额度的整数取整 / 提问 ID）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
+#   token 缓存仍可读、输入（transcript 属性 / 交给助手的整张参数表 / 共享额度的整数取整）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
 #
 # 外观契约
 # --------
@@ -803,10 +803,13 @@ countdown() {
   else CD="$((s / 86400))d$((s % 86400 / 3600))h"; fi
 }
 
-# ── 后台刷新模式（--refresh <dir> <tp> <sid> <mode> <cost> <q5> <q7> <sp> <prompt_id>）──────
+# ── 后台刷新模式（--refresh <dir> <tp> <sid> <mode> [键=值 …]）──────────
+# mode 之后的参数是交给 token 助手的包（见同步路径 jq 里的 pack），原样转交，不认识的键也照转。
+# 助手以后多要一个 stdin 字段，只改 jq 里的 pack 与助手读取的那一行（跳过签名随参数表自动带上）。
 if [ "${1:-}" = "--refresh" ]; then
-  dir=${2:-}; tp=${3:-}; sid=${4:-}; mode=${5:-sub}; costraw=${6:--}; q5arg=${7:--}; q7arg=${8:--}; sparg=${9:--}
-  pidarg=${10:--}                          # 提问 ID：jq 里已按 [A-Za-z0-9_-]{1,64} 过滤，助手收参数时再核一次
+  dir=${2:-}; tp=${3:-}; sid=${4:-}; mode=${5:-sub}
+  q7arg=""                                 # 共享额度按包里的 7d 读数定位（见 quota_shared）
+  for v in "${@:6}"; do [[ $v == q7=* ]] && q7arg=${v#q7=}; done
   printf -v now '%(%s)T' -1
   session_key "$sid"
   # 私有缓存目录：默认位置不存在则创建（0700）；已存在但不是我们的就整轮放弃写缓存。
@@ -905,20 +908,22 @@ if [ "${1:-}" = "--refresh" ]; then
     [ "$need" = 1 ] && put "$gc" "git-${key}" "$(git_data)"$'\t'"$now"
   fi
 
-  relayarg="-"
-  if [ "$mode" = relay ]; then
-    cost_key
-    if [ "$COST_SOURCE" = ccswitch ]; then relayarg=$CCSWITCH_DB; else relayarg=$COST_KEY; fi
-  fi
-
   if [ -f "$DATA_ROOT/today.json" ] && { [ -z "$tp" ] || [ "$tp" = "-" ] || [ ! -f "$tp" ] || [ -z "$sid" ] || [ "$sid" = "-" ]; }; then
     python3 -I "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" expire 2>/dev/null
   fi
   if [ -n "$tp" ] && [ "$tp" != "-" ] && [ -n "$sid" ] && [ "$sid" != "-" ]; then
+    # 交给助手的完整参数表只在这里拼；跳过签名用的也是它
+    args=("$tp" "$sid" "th=${WARN_AT},${BAD_AT}" "fmt=${TOK_V}" "data=$DATA_ROOT" "${@:6}")
+    if [ "$mode" = relay ]; then
+      if [ "$COST_SOURCE" = ccswitch ]; then
+        args+=("relay=$CCSWITCH_DB")
+      else
+        cost_key
+        args+=("local=$COST_KEY" "prices=$MODEL_PRICES" "budget=$DAILY_BUDGET" "dated=$DATED_PRICES" "zone=$BUDGET_ZONE")
+      fi
+    fi
     # 输入都没变、且距上次不足 TOK_MIN_GAP 秒 → 跳过 python
-    sig="${TOK_V}|$(transcript_sig "$tp")|${costraw}|${q5arg}|${q7arg}|${sparg}|${relayarg}|${WARN_AT},${BAD_AT}"
-    [ "$pidarg" != - ] && sig+="|p${pidarg}"       # 换提问立即重算本轮花费；没有提问 ID 时签名与此前逐字相同
-    [[ $skey == _h* ]] && sig+="|${sid}"
+    sig="$(transcript_sig "$tp")|${args[*]}"
     # 共享额度的整数取整进签名：别的会话把读数推到新的整数时，空闲会话要重算预测；小数波动不算，
     # 所以每个会话最多随显示值变化多跑几十次（而不是每 2 秒一次）。不共享时签名不变。
     quota_shared
@@ -927,26 +932,14 @@ if [ "${1:-}" = "--refresh" ]; then
       [ -n "$sq5r" ] && { qdisp "$sq5p"; sigr="$sq5r:$QD"; }
       sig+="|q${sigr}:${sigq}"
     fi
+    sig=${sig//$'\t'/ }; sig=${sig//$'\n'/ }        # 跳过文件是一行、tab 分隔，而会话 ID 与路径里可能有这两种字符
     skipf="${SLT}/claude-sl-skip-${skey}"
     lsig=""; lts=0
     cache_ok "$skipf" && IFS=$'\t' read -r lsig lts < "$skipf"
     case "$lts" in ''|*[!0-9]*|???????????????????*) lts=0 ;; *) lts=$((10#$lts)) ;; esac
     not_future "$lts" lts
     if [ "$sig" != "$lsig" ] || [ $((now - lts)) -ge "$TOK_MIN_GAP" ] || ! cache_ok "$tokf0"; then
-      args=("th=${WARN_AT},${BAD_AT}" "fmt=${TOK_V}" "data=$DATA_ROOT")
-      [ "$costraw" != "-" ] && args+=("cost=${costraw}")
-      [ "$q5arg" != "-" ] && args+=("q5=${q5arg}")
-      [ "$q7arg" != "-" ] && args+=("q7=${q7arg}")
-      [ "$sparg" != "-" ] && args+=("sp=${sparg}")
-      [ "$pidarg" != "-" ] && args+=("pid=${pidarg}")
-      if [ "$mode" = relay ]; then
-        if [ "$COST_SOURCE" = ccswitch ]; then
-          args+=("relay=$CCSWITCH_DB")
-        else
-          args+=("local=$COST_KEY" "prices=$MODEL_PRICES" "budget=$DAILY_BUDGET" "dated=$DATED_PRICES" "zone=$BUDGET_ZONE")
-        fi
-      fi
-      tok=$(CLAUDE_SL_TMP=$SLT python3 -I "${HERE}/statusline-tokens.py" "$tp" "$sid" "${args[@]}" 2>/dev/null)
+      tok=$(CLAUDE_SL_TMP=$SLT python3 -I "${HERE}/statusline-tokens.py" "${args[@]}" 2>/dev/null)
       # 约束 10：输出为空不覆盖旧缓存。新鲜度时间戳：同步路径据此丢弃长期未更新的派生值
       # （约束 10 只防抖，不防永久陈旧）
       # 助手总是最后打印 tp=…：末行不是它就是半截输出（非 UTF-8 locale 下打印「用尽」抛异常那次，
@@ -1097,13 +1090,16 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
   claude_frame as $in | $in.cache as $p |
   ($in.gateway | if .reset != null and .reset <= $now then {} else . end) as $sl |
   $in.context as $ctx |
+  quota($in.short) as $q5 | quota($in.week) as $q7 | ($in.cost | usd) as $cost |
+  (if $sl.percent == null or $sl.reset == null or $sl.period == null then "-"
+   else "\($sl.percent),\($sl.reset + 0),\($sl.period)" end) as $sp |
   [ $in.dir, $in.model, $in.effort,
     (if $ctx == null then "-" else ($ctx | tostring) end),
     (if $ctx == null then "-" elif $ctx >= $bad then "bad" elif $ctx >= $warn then "warn" else "ok" end),
     (if $in.input == null then "-" else ($in.input | hfmt) end),
-    (quota($in.short) | .[]),
-    (quota($in.week) | .[]),
-    ($in.cost | usd),
+    ($q5 | .[]),
+    ($q7 | .[]),
+    $cost,
     # 超过一年不是 api 时长（1e300 毫秒会打出「api 1.157e+292d15h」），隐藏该项（12-10）
     (if $in.api_ms == null or ($in.api_ms / 1000 | floor) > 31536000 then "-"
      else ($in.api_ms / 1000 | floor | dfmt) end),
@@ -1120,8 +1116,7 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
     $in.transcript, $in.sid,
     # 网关花费限额 rate_limits.spend_limit（官方 schema：已用可超过 100；resets_at 已过则不出现）
     (if $sl.percent == null then "-" else ($sl.percent | if . < 0 then 0 elif . > 999 then 999 else . + 0 end | pct | tostring) end),
-    (if $sl.percent == null or $sl.reset == null or $sl.period == null then "-"
-     else "\($sl.percent),\($sl.reset + 0),\($sl.period)" end),
+    $sp,
     ($sl.period // "-"),
     # 网关金额更新慢于百分比。跨越用尽边界或相差超过一个百分点时只显示当前百分比。
     (if $sl.amount != null and $sl.cap > 0 and $sl.percent != null
@@ -1132,14 +1127,19 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
     $in.prompt,
     # 缓存意外失效（MISS_LIVE 秒内）："<本会话失效次数> <这些请求共重写的 token>"；两个数都是会话累计，官方没给单次的
     (if $p.observed != true or $p.miss_at == null or $p.expired or $p.miss_at > $now + 60 or $now - $p.miss_at >= $misslive then "-"
-     else "\([($p.misses // 1 | floor), 999] | min) \(if $p.rewritten == null then "-" else ($p.rewritten | hfmt) end)" end)
+     else "\([($p.misses // 1 | floor), 999] | min) \(if $p.rewritten == null then "-" else ($p.rewritten | hfmt) end)" end),
+    # pack：交给 token 助手的 stdin 字段，空格分隔的「键=值」，没有的不写。派生后台时不加引号展开：值只有
+    # 数字写法与逗号、expired、三个周期名和 [A-Za-z0-9_-]（提问 ID），不含空白与通配符
+    ([ "cost=\($cost)", "q5=\(if $q5[0] == "expired" then "expired" else $q5[2] end)",
+       "q7=\($q7[2])", "sp=\($sp)", "pid=\($in.prompt)" ]
+     | map(select(endswith("=-") | not)) | join(" "))
   ] | map(tostring | gsub("[\t\n]"; " ") | gsub("\\p{Cc}"; "")   # 约束 16：按 Unicode 剔除控制字符（含 C1，
          | if . == "" then "-" else . end)                         # C locale 下 bash 的 [[:cntrl:]] 认不出）；空串也占位
     | join("\t")' 2>/dev/null <<< "$input")
 
 # 变量名单只写一份，顺序与上面 jq 数组一致；read 与占位符清空共用
 F_STDIN="dir model eff ctx ctxlv ctxin q5 q5r q5arg q7 q7r q7arg costraw apidur cache recache hit hit0 tp sid
-  sp sparg spper spusd splim promptid miss"
+  sp sparg spper spusd splim promptid miss pack"
 # shellcheck disable=SC2229  # 有意展开成变量名单
 IFS=$'\t' read -r $F_STDIN <<< "$fields"
 # @uri 已将原文中的百分号和反斜杠编码；%b 只会解释由编码生成的 \xHH。
@@ -1152,9 +1152,9 @@ mode=sub
 WCALC=0                  # 各组宽度算过没有（液位用）；先清空，不继承环境变量
 [ -z "$q5" ] && [ -z "$q7" ] && relay_env && mode=relay
 # 过期窗口仍能识别订阅模式，旧窗口的百分比与用尽提醒均已失效。
-# q5=expired 交给助手：本会话的 5h 窗口已过、别的会话已进入新窗口时，预测也要跟到新窗口（见 quota_effective）
+# 过期的 5h 在包里是 q5=expired：本会话的窗口已过、别的会话已进入新窗口时，预测也要跟到新窗口（见 quota_effective）
 q5exp=0
-[ "$q5" = expired ] && { q5=""; q5exp=1; q5arg=expired; }
+[ "$q5" = expired ] && { q5=""; q5exp=1; }
 [ "$q7" = expired ] && q7=""
 
 # ── 色板缓存（约束 11）→ SGR 片段：truecolor "2;R;G;B"，否则 256 色 "5;N" ──
@@ -2100,7 +2100,8 @@ render
 printf '%s' "$out"                     # 约束 16：%s 而非 %b，外部文本里的反斜杠不被解释
 
 # ── 脱钩后台刷新（慢段下一周期更新；abort 杀掉也无害，下轮重试）──────────
+# shellcheck disable=SC2086  # $pack 有意按空格拆成逐个参数：值里没有空白与通配符，见 jq 里的 pack
 [ -n "${CLAUDE_SL_NO_REFRESH:-}" ] || \
-( "$BASH" "$SELF" --refresh "$dir" "${tp:--}" "${sid:--}" "$mode" "${costraw:--}" "${q5arg:--}" "${q7arg:--}" "${sparg:--}" "${promptid:--}" >/dev/null 2>&1 & ) 2>/dev/null   # 测试 / 预览设 CLAUDE_SL_NO_REFRESH=1：不派生后台刷新，结果确定、无残留进程
+( "$BASH" "$SELF" --refresh "$dir" "${tp:--}" "${sid:--}" "$mode" $pack >/dev/null 2>&1 & ) 2>/dev/null   # 测试 / 预览设 CLAUDE_SL_NO_REFRESH=1：不派生后台刷新，结果确定、无残留进程
 
 true

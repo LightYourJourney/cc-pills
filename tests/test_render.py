@@ -1776,6 +1776,67 @@ class Semantics(unittest.TestCase):
                 got = [a for a in args if a.startswith('pid=')]
                 self.assertEqual(got, [f'pid={pid}'] if ok else [], f'prompt_id={pid!r}')
 
+    def test_stdin_fields_reach_the_helper_as_one_pack(self):
+        """端到端：一帧 stdin 里交给 token 助手的字段由 jq 打成「键=值」包，经 --refresh 原样转交。
+        没有的、过期的、不合格的项不出现；过期的 5h 例外，传 q5=expired。假 python3 记下助手收到的参数。"""
+        with Sandbox() as sb:
+            tp = os.path.join(sb.dir, 't.jsonl')
+            with open(tp, 'w') as f:
+                f.write('{}\n')
+            b = os.path.join(sb.dir, 'fakebin')
+            os.makedirs(b)
+            log = os.path.join(sb.dir, 'args.log')
+            with open(os.path.join(b, 'python3'), 'w') as f:
+                f.write('#!/bin/sh\n{ printf "ARGS\\n"; for a in "$@"; do printf "%s\\n" "$a"; done; '
+                        'printf "END\\n"; } >> "' + log + '"\nexit 0\n')
+            os.chmod(os.path.join(b, 'python3'), 0o755)
+            env = {'CLAUDE_SL_NO_REFRESH': '', 'PATH': b + os.pathsep + sb.env['PATH']}
+            r5, r7, rs, past = sb.now + 7200, sb.now + 3 * 86400, sb.now + 9000, sb.now - 60
+            short, week = {'used_percentage': 24, 'resets_at': r5}, {'used_percentage': 40, 'resets_at': r7}
+            gate = {'used_percentage': 30, 'resets_at': rs, 'period': 'weekly'}
+            full = {'cost': 'cost=7.5', 'q5': f'q5=24,{r5}', 'q7': f'q7=40,{r7}', 'sp': f'sp=30,{rs},weekly',
+                    'pid': 'pid=abc'}
+
+            def frame(cost=7.5, short=short, week=week, gate=gate, pid='abc'):
+                rl = {k: v for k, v in (('five_hour', short), ('seven_day', week), ('spend_limit', gate)) if v}
+                return {'cost': {} if cost is None else {'total_cost_usd': cost}, 'rate_limits': rl,
+                        **({} if pid is None else {'prompt_id': pid})}
+
+            def without(key):
+                return [v for k, v in full.items() if k != key]
+
+            cases = [
+                ('全部字段', frame(), list(full.values())),
+                ('费用为 0', frame(cost=0), ['cost=0'] + without('cost')),
+                ('费用缺失', frame(cost=None), without('cost')),
+                ('5h 窗口过期', frame(short=dict(short, resets_at=past)),
+                 [full['cost'], 'q5=expired', full['q7'], full['sp'], full['pid']]),
+                ('7d 过期', frame(week=dict(week, resets_at=past)), without('q7')),
+                ('网关过期', frame(gate=dict(gate, resets_at=past)), without('sp')),
+                ('网关没有周期', frame(gate=dict(gate, period=None)), without('sp')),
+                ('网关没有重置时刻', frame(gate={'used_percentage': 30, 'period': 'weekly'}), without('sp')),
+                ('提问 ID 不合格', frame(pid='a b'), without('pid')),
+                ('全部缺失', frame(cost=None, short=None, week=None, gate=None, pid=None), []),
+            ]
+            for i, (name, fields, want) in enumerate(cases):
+                with self.subTest(name):
+                    sid = f'pack{i}'
+                    d = sb.stdin(sid, transcript_path=tp)
+                    d.update(fields)
+                    sb.render(d, env=env)
+                    deadline = time.time() + 30
+                    args = None
+                    while time.time() < deadline and args is None:
+                        time.sleep(0.05)
+                        if os.path.exists(log):
+                            with open(log) as f:
+                                blocks = [x.split('\n') for x in f.read().split('ARGS\n') if x.endswith('END\n')]
+                            args = next((x[:-2] for x in blocks
+                                         if sid in x and any('statusline-tokens' in a for a in x)), None)
+                    self.assertIsNotNone(args, '助手没有被调用')
+                    start = next(n for n, a in enumerate(args) if a.startswith('data=')) + 1
+                    self.assertEqual(args[start:], want)
+
     def test_context_tokens_just_under_one_million_round_to_1m(self):
         """999600 四舍五入到千位已是 1000k：应进位显示成 1M。"""
         with Sandbox() as sb:
@@ -3477,8 +3538,8 @@ class QuotaShareRender(unittest.TestCase):
         def helper(sid, q5, q7):
             d = sb.stdin(sid, q5=q5, q7=q7)
             rl = d['rate_limits']
-            r = subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, tp, sid, 'sub', '-',
-                                f"{q5},{rl['five_hour']['resets_at']}", f"{q7},{rl['seven_day']['resets_at']}"],
+            r = subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, tp, sid, 'sub',
+                                f"q5={q5},{rl['five_hour']['resets_at']}", f"q7={q7},{rl['seven_day']['resets_at']}"],
                                env=sb.env, capture_output=True, timeout=60)
             self.assertEqual((r.returncode, r.stderr), (0, b''))
             return d

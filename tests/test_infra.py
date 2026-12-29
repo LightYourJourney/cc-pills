@@ -52,7 +52,7 @@ class SandboxIsolation(unittest.TestCase):
             with open(os.path.join(b, 'python3'), 'w') as f:
                 f.write(f'#!/bin/sh\nprintf \'%s\\n\' "$@" >> {shlex.quote(log)}\n')
             os.chmod(os.path.join(b, 'python3'), 0o755)
-            subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, tp, 'relayhome', 'relay', '1.5'],
+            subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, tp, 'relayhome', 'relay', 'cost=1.5'],
                            env=dict(sb.env, PATH=b + os.pathsep + sb.env['PATH']),
                            capture_output=True, timeout=TIMEOUT)
             with open(log) as f:

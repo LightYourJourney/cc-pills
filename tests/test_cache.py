@@ -1037,6 +1037,100 @@ class RefreshState(unittest.TestCase):
         with open(marker) as f:
             return len(f.read().split())
 
+    # ── 交给 token 助手的参数表与跳过签名 ────────────────────────────────
+    def stub_helper(self):
+        """假 python3 只应答 token 助手：记下最近一次收到的参数、输出一份完整（以 tp= 行结尾）的结果。
+        → (环境变量, 调用次数的函数, 最近一次参数表的函数)。"""
+        log = os.path.join(self.sb.dir, 'helper-args')
+        env, _ = self.fake_python(
+            f'case "$*" in *statusline-tokens.py*) printf \'%s\\0\' "$@" > "{log}"; echo x >> "{log}.n"; '
+            'printf \'tp=/x\\n\' ;; esac')
+
+        def args():                                  # 去掉 -I 与脚本路径
+            with open(log, 'rb') as f:
+                return f.read().decode().split('\0')[2:-1]
+        return env, lambda: self.calls(log + '.n'), args
+
+    def test_every_helper_argument_is_part_of_the_skip_signature(self):
+        """跳过签名就是交给助手的整张参数表：包里任何一项（含助手不认识的键）、阈值、价格、定时价、日预算、
+        时区、计价来源，改了就重跑、改回来也重跑；都没变才跳过。"""
+        env, calls, _ = self.stub_helper()
+        tp = os.path.join(self.sb.dir, 't.jsonl')
+        with open(tp, 'w') as f:
+            f.write('{}\n')
+        conf = os.path.join(self.sb.cfg, 'claude-statusline.conf')
+        with open(conf) as f:
+            base_conf = f.read()
+        r5, r7 = self.now + 7200, self.now + 3 * 86400
+        pack = {'cost': '1.5', 'q5': f'24,{r5}', 'q7': f'40,{r7}', 'sp': f'30,{r7},daily', 'pid': 'p1', 'zz': '1'}
+
+        def run(pack, extra=''):
+            with open(conf, 'w') as f:
+                f.write(base_conf + extra + '\n')
+            skip = os.path.join(self.sb.tmp, 'claude-sl-skip-sig')
+            if os.path.exists(skip):                  # 时间戳续到现在：重跑只能是因为签名变了
+                with open(skip) as f:
+                    old = f.read().split('\t')[0]
+                with open(skip, 'w') as f:
+                    f.write(f'{old}\t{int(time.time())}\n')
+            before = calls()
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'sig', 'relay',
+                            *(f'{k}={v}' for k, v in pack.items())],
+                           env=env, capture_output=True, check=True, timeout=60)
+            return calls() - before
+
+        self.assertEqual(run(pack), 1)
+        self.assertEqual(run(pack), 0, '什么都没变却又跑了一次 token 助手')
+        changes = [(k, dict(pack, **{k: v}), '') for k, v in
+                   (('cost', '1.6'), ('q5', 'expired'), ('q7', f'41,{r7}'), ('sp', f'31,{r7},daily'),
+                    ('pid', 'p2'), ('zz', '2'))]
+        changes += [(line, pack, line) for line in (
+            'warn_at = 60', 'bad_at = 70', 'model_price = custom-x,1,2,3,4,5',
+            'model_price_at = 2026-12-14T00:00:00Z,custom-x,1,2,3,4,5', 'daily_budget_usd = 20',
+            'budget_timezone = Asia/Taipei', 'cost_source = ccswitch')]
+        for name, changed, extra in changes:
+            with self.subTest(name):
+                self.assertEqual(run(changed, extra), 1, '改了却沿用旧结果')
+                self.assertEqual(run(changed, extra), 0)
+                self.assertEqual(run(pack), 1, '改回来却沿用旧结果')
+
+    def test_refresh_forwards_the_pack_untouched(self):
+        """--refresh 在 mode 之后的参数原样交给助手：逐项、按序，不认识的键也照转。"""
+        env, _, args = self.stub_helper()
+        tp = os.path.join(self.sb.dir, 't.jsonl')
+        with open(tp, 'w') as f:
+            f.write('{}\n')
+        pack = ['pid=p1', 'future_key=a b *', 'q5=expired', 'cost=0', '17.54']
+        subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'fwd', 'sub', *pack],
+                       env=env, capture_output=True, check=True, timeout=60)
+        got = args()
+        self.assertEqual(got[:2], [tp, 'fwd'])
+        self.assertEqual([a.split('=')[0] for a in got[2:5]], ['th', 'fmt', 'data'])
+        self.assertEqual(got[5:], pack)
+
+    def test_tabs_and_newlines_in_the_arguments_do_not_defeat_the_skip(self):
+        """跳过文件是一行、tab 分隔：会话 ID 或 transcript 路径里的制表符 / 换行写进签名前换成空格，
+        否则读回来永远对不上、每轮都重跑。"""
+        env, calls, _ = self.stub_helper()
+        for i, ch in enumerate('\t\n'):
+            for where in ('sid', 'path'):
+                with self.subTest(ch=ch, where=where):
+                    sid = f'ws{i}{ch}x' if where == 'sid' else f'wp{i}'
+                    tp = os.path.join(self.sb.dir, f't{i}{ch}{where}' if where == 'path' else 't.jsonl')
+                    with open(tp, 'w') as f:
+                        f.write('{}\n')
+                    old = set(os.listdir(self.sb.tmp))
+                    before = calls()
+                    for _ in range(2):
+                        subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, sid, 'sub'],
+                                       env=env, capture_output=True, check=True, timeout=60)
+                    self.assertEqual(calls() - before, 1, '输入没变却又跑了一次 token 助手')
+                    new = [n for n in set(os.listdir(self.sb.tmp)) - old if n.startswith('claude-sl-skip-')]
+                    self.assertEqual(len(new), 1, new)
+                    with open(os.path.join(self.sb.tmp, new[0]), newline='') as f:
+                        line = f.read()
+                    self.assertEqual((line.count('\n'), line.count('\t')), (1, 1), repr(line))
+
     # ── git 缓存 ─────────────────────────────────────────────────────────
     def test_fresh_git_cache_is_reused(self):
         """GIT_TTL 内且 HEAD / index 没动：不重算（git status 是后台刷新里最贵的一项）。"""
@@ -1236,7 +1330,7 @@ exec "$TEST_MKDIR" "$@"
                                                           'cache_creation_input_tokens': 0,
                                                           'cache_read_input_tokens': 0}}}) + '\n')
             env = dict(sb.env, CLAUDE_SL_TMP='slt')
-            r = subprocess.run(['bash', SCRIPT, '--refresh', other, tp, 'rel', 'sub', '1.5'],
+            r = subprocess.run(['bash', SCRIPT, '--refresh', other, tp, 'rel', 'sub', 'cost=1.5'],
                                cwd=base, env=env, capture_output=True, timeout=60)
             self.assertEqual(r.returncode, 0)
             files = os.listdir(slt)
@@ -1430,14 +1524,14 @@ exec "$TEST_MKDIR" "$@"
 
     def test_overflowing_skip_timestamp_does_not_freeze_helper(self):
         tp, env, marker = self._gap_fixture()
-        self.refresh_clean(tp, 'wrapskip', 'sub', '1.5', env=env)
+        self.refresh_clean(tp, 'wrapskip', 'sub', 'cost=1.5', env=env)
         self.assertEqual(self.calls(marker), 1)
         skip = os.path.join(self.sb.tmp, 'claude-sl-skip-wrapskip')
         with open(skip) as f:
             sig = f.read().split('\t')[0]
         with open(skip, 'w') as f:
             f.write(f'{sig}\t{self.wrapped()}\n')
-        self.refresh_clean(tp, 'wrapskip', 'sub', '1.5', env=env)
+        self.refresh_clean(tp, 'wrapskip', 'sub', 'cost=1.5', env=env)
         self.assertEqual(self.calls(marker), 2, '回绕的跳过时刻让 token 助手被节流')
 
     def test_overflowing_status_try_timestamp_still_fetches(self):
@@ -1638,7 +1732,7 @@ exec "$TEST_MKDIR" "$@"
         env, marker = self.fake_python(f'exec "{sys.executable}" "$@"')
 
         def run():
-            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, link, 'gap', 'sub', '1.5'],
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, link, 'gap', 'sub', 'cost=1.5'],
                            env=env, capture_output=True, timeout=60)
         run()
         self.assertEqual(self.calls(marker), 1)
@@ -1675,8 +1769,8 @@ exec "$TEST_MKDIR" "$@"
         shared = os.path.join(self.sb.tmp, f'claude-sl-quota-{r7}.cache')
 
         def run():
-            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'share', 'sub', '-',
-                            f'24,{r5}', f'40,{r7}'], env=env, capture_output=True, timeout=60)
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'share', 'sub',
+                            f'q5=24,{r5}', f'q7=40,{r7}'], env=env, capture_output=True, timeout=60)
 
         def publish(a, b):
             with open(shared, 'w') as f:
@@ -1699,16 +1793,6 @@ exec "$TEST_MKDIR" "$@"
         publish('25', '41')
         run()
         self.assertEqual(self.calls(marker), 3, '共享文件重建成同样的值不该重跑')
-
-    def test_no_shared_quota_leaves_the_skip_signature_alone(self):
-        """没有 7d 重置时刻（不共享）时，签名与此前逐字相同：升级后不会因此让所有会话多算一轮。"""
-        import sys
-        tp, env, marker = self._gap_fixture()
-        subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'nosh', 'sub', '1.5'],
-                       env=env, capture_output=True, timeout=60)
-        with open(os.path.join(self.sb.tmp, 'claude-sl-skip-nosh')) as f:
-            sig = f.read().split('\t')[0]
-        self.assertTrue(sig.endswith('|1.5|-|-|-|-|50,80'), sig)
 
     def _gap_fixture(self):
         """一条 transcript + 假 python（计数后转给真解释器），返回 (tp, env, marker)。"""
@@ -1740,7 +1824,7 @@ exec "$TEST_MKDIR" "$@"
                     f.write(text)
             env, marker = self.fake_python(
                 f'case "$*" in *statusline-tokens.py*) printf \'{body}\' ;; *) exit 1 ;; esac')
-            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'half', 'sub', '1.5'],
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'half', 'sub', 'cost=1.5'],
                            env=env, capture_output=True, timeout=60)
             self.assertGreaterEqual(self.calls(marker), 1, '假 token 助手没被调用，用例没测到目标')
             got = {}
@@ -1825,7 +1909,7 @@ exec "$TEST_MKDIR" "$@"
         tp, env, marker = self._gap_fixture()
 
         def run():
-            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'gap2', 'sub', '1.5'],
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'gap2', 'sub', 'cost=1.5'],
                            env=env, capture_output=True, timeout=60)
         run()
         self.assertEqual(self.calls(marker), 1)
@@ -1838,12 +1922,12 @@ exec "$TEST_MKDIR" "$@"
         self.assertEqual(self.calls(marker), 2, '未来时刻的跳过标记让 token 助手一直不跑')
 
     def test_mode_switch_reruns_token_helper_within_min_gap(self):
-        """跳过签名包含 relayarg：切到中转站时输入没变也要重算，否则最多延迟 TOK_MIN_GAP 秒
+        """跳过签名包含计价来源的参数：切到中转站时输入没变也要重算，否则最多延迟 TOK_MIN_GAP 秒
         才换成中转站口径。"""
         tp, env, marker = self._gap_fixture()
 
         def run(mode):
-            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'modegap', mode, '1.5'],
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'modegap', mode, 'cost=1.5'],
                            env=env, capture_output=True, timeout=60)
         run('sub')
         self.assertEqual(self.calls(marker), 1)
@@ -1853,8 +1937,8 @@ exec "$TEST_MKDIR" "$@"
     def test_token_refresh_uses_current_thresholds_and_restores_missing_cache(self):
         tp, env, marker = self._gap_fixture()
         cache = os.path.join(self.sb.tmp, 'claude-sl-tok-level.cache')
-        args = ['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'level', 'sub', '-',
-                f'75,{self.now + 17999}']
+        args = ['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'level', 'sub',
+                f'q5=75,{self.now + 17999}']
 
         def refresh():
             subprocess.run(args, env=env, capture_output=True, check=True, timeout=60)
