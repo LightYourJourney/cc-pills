@@ -129,7 +129,7 @@ from collections import defaultdict, deque, namedtuple
 from itertools import chain
 from contextlib import contextmanager
 from datetime import datetime
-from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 import glob
 import hashlib
 from pathlib import Path
@@ -979,12 +979,24 @@ def history_module():
     return runpy.run_path(os.path.join(os.path.dirname(__file__), 'statusline-history.py'))
 
 
+def data_root(kv):
+    return Path(kv.get('data') or os.path.join(TMP, 'usage'))
+
+
+def expire_day(kv):
+    """不开本地账的刷新：过期的当日留存在这里清（开账时 books 会清）。"""
+    if (data_root(kv) / 'today.json').exists():
+        try:
+            history_module()['manage'](data_root(kv), Path(TMP), 'expire')
+        except (OSError, ValueError, KeyError, TypeError, IndexError, ImportError, RecursionError):
+            pass
+
+
 def local_bill(st, turn, now, kv, scan_budget):
     """本地计价的账单。本地账读写出错也是一份账单：没有总额，state='error'。"""
     source = kv['local']
     try:
-        root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
-        with history_module()['books'](root, Path(TMP), now, kv.get('zone'), kv.get('prices', ''),
+        with history_module()['books'](data_root(kv), Path(TMP), now, kv.get('zone'), kv.get('prices', ''),
                                        kv.get('dated', '')) as book:
             return local_ledger(st, turn, book, source, _limit_usd(kv.get('budget')), scan_budget)
     except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError,
@@ -1967,7 +1979,7 @@ def main():
     local = kv.get('local')
     relay_path = None if local else kv.get('relay')
     db = relay_path if relay_path and os.path.isfile(relay_path) else None
-    if not os.path.isfile(path) or not sid or re.search(r'[\x00-\x1f\x7f-\x9f]', sid):
+    if not sid or re.search(r'[\x00-\x1f\x7f-\x9f]', sid):
         return
     skey = session_key(sid)
     hashed = skey.startswith('_h')
@@ -1976,7 +1988,12 @@ def main():
     loaded = load_checkpoint(state_path)       # 与 bash 侧同一条：只读本人的普通文件，不跟随符号链接
     if loaded is not None and (not hashed or loaded.get('sid') == sid):
         st = loaded
-    file_stats = {p: os.stat(p) for p in transcript_files(path)}
+    # Claude Code 从会话一开始就给出日志路径，文件要等第一问才建：还没花过钱的按一份空日志算，今日合计与日预算
+    # 照常给。别的情形（日志被删、不是普通文件、不写日志的会话）没有可信的读数，不出数，渲染侧沿用旧缓存。
+    fresh = not os.path.isfile(path)
+    if fresh and (cost != 0 or st['files'] or os.path.lexists(path)):
+        return expire_day(kv)
+    file_stats = {} if fresh else {p: os.stat(p) for p in transcript_files(path)}
     # 路径移走但旧文件仍在，或首次接入账本时，旧游标不再代表这次要统计的文件与尾部。
     ledger_key = local or db
     rebuild_ledger = ledger_key and ledger_key != st.get('ledger_db')
@@ -1999,18 +2016,13 @@ def main():
             break
 
     now = time.time()
-    data_root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
     turn, spent, bill = Turn(st), None, None
     # 按来源分支的只有这一处：挑账单函数。本地计价与 CC Switch 要等日志追平；订阅没追平也给账单，本轮花费
     # 照常记下金额（下一问的起点才对）。设了中转站而拿不到账单时不回落到 stdin 费用——口径不同。
     if local and caught_up:
         bill = local_bill(st, turn, now, kv, scan_budget)
     else:
-        if (data_root / 'today.json').exists():      # 这一轮不开本地账：过期的当日留存在这里清
-            try:
-                history_module()['manage'](data_root, Path(TMP), 'expire')
-            except (OSError, ValueError, KeyError, TypeError, IndexError, ImportError, RecursionError):
-                pass
+        expire_day(kv)
         if db and caught_up:
             bill = ccswitch_bill(db, sid, st, turn, now)
         elif not (relay_path or local) and cost is not None:
@@ -2078,6 +2090,8 @@ def main():
     else:
         d['splv'] = d['spout'] = d['spwindow'] = '-'
     d['msgs'] = str(len(st['msgs']))
+    if fresh:                                  # 这几个计数来自日志，没有日志就不报
+        d.update(dict.fromkeys(('in', 'out', 'msgs'), '-'))
     lines = [f"TOK={kv.get('fmt', '0')}"]
     if hashed:
         lines.append(f'sid={sid}')  # 摘要只用于定位，读数仍按完整 ID 核对归属。

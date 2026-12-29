@@ -1841,6 +1841,18 @@ exec "$TEST_MKDIR" "$@"
         env, marker = self.fake_python(f'exec "{sys.executable}" "$@"')
         return tp, env, marker
 
+    def test_idle_new_session_does_not_start_python_every_frame(self):
+        """日志还没建的新会话算过一次就照常节流：没提问前每帧都起 python 是白耗电。有当日留存时也不另起一个去清。"""
+        _, env, marker = self._gap_fixture()
+        usage = os.path.join(self.sb.tmp, 'usage')
+        os.mkdir(usage, 0o700)
+        with open(os.path.join(usage, 'today.json'), 'w') as f:
+            json.dump({'version': 1, 'zone': 'UTC', 'day': [self.now - 3600, self.now + 3600], 'rows': {}}, f)
+        for _ in range(3):
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, os.path.join(self.sb.dir, 'new.jsonl'), 'new', 'sub',
+                            'cost=0'], env=env, check=True, capture_output=True, timeout=60)
+        self.assertEqual(self.calls(marker), 1)
+
     def test_token_helper_output_must_end_with_tp_line(self):
         """token 助手总是最后打印 tp=…：输出不以 tp= 行结尾就是半截（非 UTF-8 locale 下打印
         「用尽」抛异常时出现过），拿它覆盖会把完整的旧缓存换成缺项的——旧缓存、.ts、跳过标记都不动。"""

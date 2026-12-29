@@ -919,10 +919,10 @@ if [ "${1:-}" = "--refresh" ]; then
   fi
   case $tp in ''|-|/*) ;; *) tp=$PWD/$tp ;; esac      # 相对的日志路径按工作目录补全：助手不在这里启动（见 py）
 
-  if [ -f "$DATA_ROOT/today.json" ] && { [ -z "$tp" ] || [ "$tp" = "-" ] || [ ! -f "$tp" ] || [ -z "$sid" ] || [ "$sid" = "-" ]; }; then
-    py "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" expire 2>/dev/null
-  fi
-  if [ -n "$tp" ] && [ "$tp" != "-" ] && [ -n "$sid" ] && [ "$sid" != "-" ]; then
+  if [ -z "$tp" ] || [ "$tp" = "-" ] || [ -z "$sid" ] || [ "$sid" = "-" ]; then
+    # 不起 token 助手的刷新：过期的当日留存在这里清（助手自己会清）
+    [ -f "$DATA_ROOT/today.json" ] && py "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" expire 2>/dev/null
+  else
     # 交给助手的完整参数表只在这里拼；跳过签名用的也是它
     args=("$tp" "$sid" "th=${WARN_AT},${BAD_AT}" "fmt=${TOK_V}" "data=$DATA_ROOT" "${@:6}")
     if [ "$mode" = relay ]; then

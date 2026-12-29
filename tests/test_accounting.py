@@ -389,6 +389,29 @@ class LocalAccounting(fixtures.Base):
                 self.assertNotIn('rlimit', result)
                 self.assertNotIn('dout', result)
 
+    def test_new_session_is_priced_before_its_log_exists(self):
+        """Claude Code 从会话一开始就给出日志路径，文件要等第一问才建。还没花过钱的按空日志算，今日合计与日预算
+        照常给出；token 与消息数来自日志，没有日志就不报。"""
+        new = os.path.join(self.d, 'cfg/projects/a/new.jsonl')
+
+        def run(sid, *extra):
+            out = self.run_tok(new, sid, 'local=local', 'budget=3', *extra).stdout
+            return dict(l.split('=', 1) for l in out.splitlines())
+
+        got = run('new', 'cost=0')
+        self.assertEqual((got['rcost'], got['rtoday'], got['dout']), ('0.0000', '4.0000', '用尽'))
+        self.assertFalse({'in', 'out', 'msgs'} & got.keys())
+        # 第一问从 0 起算，哪怕第一次见到它时首个响应已经写进日志
+        self.write('cfg/projects/a/new.jsonl', [self.row('n')])
+        self.assertEqual(run('new', 'cost=4', 'pid=p1')['turn'], '4.0000')
+        # 没有可信读数的不出数（渲染侧沿用旧缓存）：日志被删、已经花过钱却没有日志、花费未知、断链
+        os.unlink(new)
+        self.assertEqual(run('new', 'cost=0'), {}, '日志被删')
+        self.assertEqual(run('spent', 'cost=4'), {}, '已经花过钱')
+        self.assertEqual(run('unknown'), {}, '花费未知')
+        os.symlink(os.path.join(self.d, 'nowhere'), new)
+        self.assertEqual(run('link', 'cost=0'), {}, '断链')
+
     def test_partial_day_drops_the_day_rate_tracker(self):
         """今日不完整时合计偏低：丢掉日限额的追踪器，补齐后的差额不当成增速。"""
         self.local()
@@ -1649,10 +1672,13 @@ class LocalAccounting(fixtures.Base):
         with Sandbox() as sb:
             path = Path(sb.tmp, 'usage/today.json')
             path.parent.mkdir(mode=0o700)
-            path.write_text(json.dumps(dict(version=1, day=[1, 2], rows={})))
-            subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, '-', 'idle', 'sub'], env=sb.env,
-                           timeout=20, check=True)
-            self.assertFalse(path.exists())
+            # 没有日志路径；新会话的日志还没建；日志没了（花过钱却没有日志）
+            for tp, cost in (('-', 0), (os.path.join(sb.dir, 'new.jsonl'), 0), (os.path.join(sb.dir, 'gone.jsonl'), 3)):
+                with self.subTest(tp=os.path.basename(tp)):
+                    path.write_text(json.dumps(dict(version=1, day=[1, 2], rows={})))
+                    subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, tp, 'idle', 'sub', f'cost={cost}'], env=sb.env,
+                                   timeout=20, check=True)
+                    self.assertFalse(path.exists())
 
     def test_refresh_without_transcript_ignores_a_file_named_dash(self):
         """tp=- 是「无 transcript」哨兵；工作目录里恰好有名为 - 的文件时也要过期清理。"""
