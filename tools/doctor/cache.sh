@@ -264,19 +264,27 @@ for f in "$SLT"/claude-sl-git-*.cache; do
   case "$_t" in ''|*[!0-9]*|???????????????????*) gcache_bad=$((gcache_bad + 1)) ;; esac
 done
 fi
+# 只留错误输出；LC_ALL=C 让错误信息不被翻译，下面要认它的原文
+git_err() { cd "$DIR" && LC_ALL=C git --no-optional-locks -c core.fsmonitor=false rev-parse --show-toplevel >/dev/null; }
 if [ -z "$git" ]; then
   res SKIP 缓存/git "git 不可用（见 环境/git）"
+elif [ "$git_ok" != 1 ]; then
+  res SKIP 缓存/git "git 无法运行（见 环境/git）"
 elif [ ! -d "$DIR" ]; then
   res WARN 缓存/git "--dir 指向的目录不存在：$DIR" "传一个存在的项目目录"
-elif ( cd "$DIR" 2>/dev/null && git --no-optional-locks -c core.fsmonitor=false rev-parse --show-toplevel >/dev/null 2>&1 ); then
+elif gerr=$(git_err 2>&1); then
   badnote=""
   [ "$gcache_link" -gt 0 ] && badnote="（${gcache_link} 个符号链接会被后台原子替换）"
   [ "$gcache_bad" -gt 0 ] && badnote="${badnote}（${gcache_bad} 个格式异常，后台会重算）"
   res PASS 缓存/git "$DIR 是 git 仓库；缓存 ${gcache_n} 个${badnote}（缺失时首次渲染会同步算一次）"
-else
+elif [[ $gerr == *"not a git repository"* || $gerr == *"must be run in a work tree"* ]]; then   # 后者：裸仓库、.git 目录里
   linknote=""
   [ "$gcache_link" -gt 0 ] && linknote="（${gcache_link} 个符号链接，渲染不会读取）"
   res SKIP 缓存/git "$DIR 不是 git 仓库；缓存 $gcache_n 个${linknote}"
+else
+  gerr=${gerr%%$'\n'*}; gerr=${gerr//[[:cntrl:]]/}
+  res WARN 缓存/git "git 读不了 ${DIR}：$gerr" \
+    "按 git 的提示处理（所有者不符时：git config --global --add safe.directory <仓库路径>）；在此之前状态栏没有分支与状态"
 fi
 
 # 状态页缓存：只报年龄，不主动拉取（默认不联网）。缺失 / status_page=off 都是 SKIP。
@@ -307,11 +315,21 @@ else
              "确认系统时钟与网络可用；后台每分钟会重试"
          else
            age=$(( NOW - st_t ))
-           if [ "$age" -gt "$STATUS_STALE" ]; then
-             res WARN 缓存/状态页 "状态缓存 ${age}s 未更新（超过 STATUS_STALE=${STATUS_STALE}）：服务状态项被隐藏" \
-               "确认网络与 curl 可用（见 环境/curl）；后台每分钟会重试"
-           else
+           if [ "$age" -le "$STATUS_STALE" ]; then
              res PASS 缓存/状态页 "${age}s 前更新"
+           else
+             # 没有会话在跑就没人拉取，缓存变旧是常态。后台每次拉取前把时刻写进 .try：近期试过仍没
+             # 更新才是拉取失败。读不到、不合法或在未来的按没试过（渲染侧对未来时间戳同样处理）
+             stry="${SLT}/claude-sl-status.try"; tried=""
+             [ -f "$stry" ] && [ -r "$stry" ] && [ ! -L "$stry" ] && [ -O "$stry" ] && { read -r tried < "$stry"; } 2>/dev/null
+             case "$tried" in ''|*[!0-9]*|???????????????????*) tried=0 ;; *) tried=$((10#$tried)) ;; esac
+             [ "$tried" -gt "$NOW" ] && tried=0
+             if [ $(( NOW - tried )) -gt "$STATUS_STALE" ]; then
+               res PASS 缓存/状态页 "状态缓存 ${age}s 未更新：这段时间没有后台刷新，属正常"
+             else
+               res WARN 缓存/状态页 "状态缓存 ${age}s 未更新（超过 STATUS_STALE=${STATUS_STALE}）：服务状态项被隐藏" \
+                 "确认网络与 curl 可用（见 环境/curl）；后台每分钟会重试"
+             fi
            fi
          fi
          ;;

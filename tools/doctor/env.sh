@@ -55,10 +55,16 @@ else
 fi
 
 git=$(command -v git 2>/dev/null)
+git_ok=0                                  # 缓存/git 用：在 PATH 里的 git 不一定跑得起来
 if [ -z "$git" ]; then
   res WARN 环境/git "未找到 git" "分支 / 目录状态项会消失，其余照常：xcode-select --install"
+elif gver=$(git --version 2>/dev/null) && [ -n "$gver" ]; then
+  git_ok=1
+  res PASS 环境/git "${gver#git version }（${git}）"
 else
-  res PASS 环境/git "$(git --version 2>/dev/null | sed 's/^git version //')（${git}）"
+  # 如 macOS 升级后的「xcrun: error」
+  gerr=$(git --version 2>&1); gerr=${gerr%%$'\n'*}; gerr=${gerr//[[:cntrl:]]/}
+  res WARN 环境/git "git 无法运行：${gerr:-没有任何输出}" "xcode-select --install，或修正 PATH"
 fi
 
 curl=$(command -v curl 2>/dev/null)

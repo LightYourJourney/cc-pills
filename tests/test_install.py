@@ -82,6 +82,42 @@ class Install(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('subagentStatusLine', r.stdout)
 
+    def test_statusline_advice_tells_missing_from_foreign_command(self):
+        """/statusline 会让模型另写一份状态栏脚本、可能覆盖刚装好的，不能建议运行它。没配置时指向
+        --configure；已配置别的程序时照实说（--configure 不会改它），命令默认不显示。"""
+        r = self.run_sh()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('尚未配置 statusLine。运行 bash install.sh --configure 自动写入（先备份）', r.stdout)
+        self.assertIn('"statusLine": {"type": "command"', r.stdout)
+        self.assertNotIn('/statusline ', r.stdout)
+        other = {'statusLine': {'type': 'command', 'command': 'node /opt/other-bar.js'}}
+        r = self.run_sh(settings=other)
+        self.assertIn('statusLine 配置的是别的程序（未改动）', r.stdout)
+        self.assertIn('要换成 cc-pills，请手工改成：', r.stdout)
+        self.assertIn('"statusLine": {"type": "command"', r.stdout)
+        for absent in ('尚未配置 statusLine', '--configure', '/statusline ', 'other-bar'):
+            self.assertNotIn(absent, r.stdout)
+        self.assertIn('node /opt/other-bar.js', self.run_sh('--verbose').stdout)
+
+    def test_install_warns_when_all_hooks_are_disabled(self):
+        """disableAllHooks 为 true 时装好、指对了也不会运行。"""
+        r = self.run_sh(settings=dict(self.cmds(sub=False), disableAllHooks=True))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('statusLine 已指向它', r.stdout)
+        self.assertIn('⚠ settings.json 里 disableAllHooks 为 true：Claude Code 不运行 statusLine', r.stdout)
+        r = self.run_sh(settings=self.cmds(sub=False))
+        self.assertIn('statusLine 已指向它', r.stdout)
+        self.assertNotIn('disableAllHooks', r.stdout)
+
+    def test_rollback_reports_the_panel_script_it_removes(self):
+        self.assertEqual(self.run_sh().returncode, 0)
+        self.assertEqual(self.run_sh('--with-subagent').returncode, 0)
+        r = self.run_sh('--manage', 'rollback', 'main')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.lexists(os.path.join(self.dest, 'subagent-statusline.sh')))
+        self.assertIn('  已删除 subagent-statusline.sh（上一组安装里没有它）', r.stdout)
+        self.assertIn('settings.json 的 subagentStatusLine 若仍指向它，请删掉该键', r.stdout)
+
     def test_configure_only_merges_missing_key_with_private_backup(self):
         before = {'env': {'HELLO': 'world'}, 'permissions': {'allow': []}}
         settings = Path(self.dest) / 'settings.json'
@@ -161,6 +197,8 @@ class Install(unittest.TestCase):
         rollback = ('--manage', 'rollback', 'main')
         r = self.run_sh(*rollback)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('  已删除 statusline-history.py（上一组安装里没有它）', r.stdout)
+        self.assertNotIn('subagentStatusLine', r.stdout)
         self.assertEqual((dest / 'statusline-command.sh').read_text(), old)
         self.assertFalse((dest / 'statusline-history.py').exists())
         self.assertEqual((dest / 'settings.json').read_bytes(), settings)

@@ -1,8 +1,13 @@
-# settings.json 里的命令是否指向已安装的脚本。install.sh 与 tools/doctor.sh 共用这一份
+# settings.json 里的命令是否指向已安装的脚本（以及 disableAllHooks）。install.sh 与 tools/doctor.sh 共用这一份
 # （此前两边各抄一份、靠测试比对结论）。只随仓库提供，不进安装副本；必须保持 bash 3.2 兼容。
 
 settings_object() {
   [ -f "$1" ] && [ -r "$1" ] && jq -se 'length == 1 and (.[0] | type == "object")' "$1" >/dev/null 2>&1
+}
+
+# disableAllHooks 为 true 时 Claude Code 不运行自定义状态栏（官方设置表与程序内提示都写明），指得对也没用。
+hooks_disabled() {  # hooks_disabled <settings.json> [jq 路径] → 0 顶层这个键是布尔 true
+  [ -f "$1" ] && [ -r "$1" ] && "${2:-jq}" -e '.disableAllHooks == true' "$1" >/dev/null 2>&1
 }
 
 # 只校验本工具关心的已知字段，不用 settings 里的命令或 shell 解释 JSON。

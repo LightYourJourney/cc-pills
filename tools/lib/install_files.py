@@ -271,6 +271,10 @@ def install(repo, dest, cfg, names, configure=False, remove=None):
         report(f'  已写入示例配置 → {cfg}')
     for name in names:
         report(f'  已安装 {name} → {dest / name}')
+    for name in remove:
+        report(f'  已删除 {name}（上一组安装里没有它）')
+        if name == 'subagent-statusline.sh':
+            report('  settings.json 的 subagentStatusLine 若仍指向它，请删掉该键')
 
 
 if __name__ == '__main__':

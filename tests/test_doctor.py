@@ -13,11 +13,12 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
-from _util import REPO, THEME, TOKENS, need_system_bash, sandbox_git_env, tok_line
+from _util import LOCALE, REPO, THEME, TOKENS, need_system_bash, sandbox_git_env, tok_line
 
 DOCTOR = os.path.join(REPO, 'tools', 'doctor.sh')
 PAL_KEYS = ('P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT '
@@ -117,6 +118,18 @@ FACTS_V = read_const('FACTS_V', DOCTOR)
 # 面板写回失败的原因码 → doctor 文案里的关键词（集合由契约测试与两边源码对齐）
 PANEL_FAIL_TEXT = {'busy': '抢锁超时', 'merge': '状态合并失败', 'tmp': '临时文件创建失败',
                    'write': '写入失败', 'mv': '替换失败'}
+
+
+# 只实现 doctor 与渲染脚本用到的 GNU stat 写法（-c / -Lc 配 %a %Y %s）：%a 带 setgid 位，macOS 自带的
+# stat -f %Lp 不带，在 macOS 上要靠它模拟 Linux
+GNU_STAT = """#!{py}
+import os, stat, sys
+flag, fmt, *paths = [a for a in sys.argv[1:] if a != '--']
+for p in paths:
+    s = os.stat(p) if 'L' in flag else os.lstat(p)
+    print(format(stat.S_IMODE(s.st_mode), 'o') if fmt == '%a'
+          else {{'%Y': int(s.st_mtime), '%s': s.st_size}}[fmt])
+"""
 
 
 class DoctorSandbox:
@@ -708,6 +721,40 @@ class Doctor(unittest.TestCase):
                                  text=True, env=self.sb.env, timeout=60)
             self.assertEqual(chk.returncode, rc, f'{cmd}\n{chk.stdout}')
 
+    def test_disable_all_hooks_fails_the_statusline_key(self):
+        """disableAllHooks 为 true 时 Claude Code 不运行 statusLine：doctor 与 install --check 都要说出来。
+        只认顶层的布尔 true；本来就 FAIL 的键保持原来的原因，面板键不重复报。"""
+        self.sb.healthy()
+        main = {'type': 'command', 'command': f'bash {self.sb.dest}/statusline-command.sh'}
+        panel = {'type': 'command', 'command': f'bash {self.sb.dest}/subagent-statusline.sh'}
+        base = {'statusLine': main, 'subagentStatusLine': panel}
+        self.sb.write_settings(dict(base, disableAllHooks=True))
+        r = self.sb.run()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL', r.stdout)
+        self.assertEqual(self.sb.detail(r, '安装/statusLine'),
+                         'settings.json 里 disableAllHooks 为 true：Claude Code 不运行 statusLine')
+        self.assertIn('修：删掉 disableAllHooks 或设为 false', r.stdout)
+        self.assertEqual(self.sb.status(r, '安装/subagentStatusLine'), 'PASS', r.stdout)
+        self.assertEqual(r.stdout.count('disableAllHooks 为 true'), 1, r.stdout)
+        check = self.sb.check_install()
+        self.assertEqual(check.returncode, 1, check.stdout)
+        self.assertIn('disableAllHooks 为 true：Claude Code 不运行 statusLine', check.stdout)
+        for extra in ({'disableAllHooks': False}, {'disableAllHooks': 'true'},
+                      {'env': {'disableAllHooks': True}}):
+            with self.subTest(extra=extra):
+                self.sb.write_settings(dict(base, **extra))
+                r = self.sb.run()
+                self.assertEqual(self.sb.status(r, '安装/statusLine'), 'PASS', r.stdout)
+                check = self.sb.check_install()
+                self.assertEqual(check.returncode, 0, check.stdout)
+                self.assertNotIn('disableAllHooks', check.stdout)
+        self.sb.write_settings({'statusLine': {'type': 'command', 'command': 'unrelated'},
+                                'disableAllHooks': True})
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL', r.stdout)
+        self.assertIn('未指向', self.sb.detail(r, '安装/statusLine'))
+
     # ── 3. 安装副本不一致 ───────────────────────────────────────────────
     def test_installed_copy_drift_warns(self):
         self.sb.healthy()
@@ -953,6 +1000,21 @@ class Doctor(unittest.TestCase):
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/权限'), 'WARN')
         self.assertIn('chmod 700', r.stdout)
+
+    def test_setgid_bit_on_cache_dir_is_not_a_permission_problem(self):
+        """Linux 上父目录带 setgid 时新建目录是 2700，chmod 700 去不掉这一位：权限只看后三位。"""
+        self.sb.healthy()
+        b = os.path.join(self.sb.d, 'gnustat')
+        os.makedirs(b)
+        self.sb.fake(b, 'stat', GNU_STAT.format(py=sys.executable))
+        env = {'OSTYPE': 'linux-gnu', 'PATH': b + os.pathsep + BASE_PATH}
+        for mode, want, shown in ((0o2700, 'PASS', '0700'), (0o2750, 'WARN', '目录权限 750，')):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(self.sb.cache, mode)
+                self.assertTrue(os.stat(self.sb.cache).st_mode & 0o2000, '前提：setgid 位设上了')
+                r = self.sb.run(env=env)
+                self.assertEqual(self.sb.status(r, '缓存/权限'), want, r.stdout)
+                self.assertIn(shown, self.sb.detail(r, '缓存/权限'))
 
     @unittest.skipIf(os.geteuid() == 0, 'root 不受文件权限限制')
     def test_read_only_cache_root_is_fail(self):
@@ -1241,16 +1303,38 @@ class Doctor(unittest.TestCase):
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/状态页'), 'PASS')
 
-    def test_stale_status_cache_warns(self):
+    def stale_status_cache(self):
+        """开着状态页、状态缓存超过 STATUS_STALE；返回后台记「上次尝试拉取时刻」的 .try 路径。"""
         self.sb.healthy()
         self.sb.enable_status_page()
         p = os.path.join(self.sb.cache, 'claude-sl-status.cache')
         with open(p, 'w') as f:
             f.write(f'{int(time.time()) - STATUS_STALE - 60}\tminor\n')
         os.chmod(p, 0o600)
+        return os.path.join(self.sb.cache, 'claude-sl-status.try')
+
+    def test_stale_status_cache_warns(self):
+        """近期尝试拉取过、缓存却没更新：拉取在失败。"""
+        with open(self.stale_status_cache(), 'w') as f:
+            f.write(f'{int(time.time()) - STATUS_STALE + 60}\n')
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/状态页'), 'WARN')
         self.assertIn('隐藏', self.sb.detail(r, '缓存/状态页'))
+
+    def test_stale_status_cache_without_recent_attempt_passes(self):
+        """没有会话在跑就没人拉取，状态缓存变旧是正常的。"""
+        stry = self.stale_status_cache()
+        now = int(time.time())
+        for label, body in (('没有尝试记录', None), ('尝试也很久以前', f'{now - STATUS_STALE - 60}\n'),
+                            ('内容不合法', 'a[$(id)]\n'), ('时间戳在未来', f'{now + 5000}\n')):
+            with self.subTest(label):
+                if body is not None:
+                    with open(stry, 'w') as f:
+                        f.write(body)
+                r = self.sb.run()
+                self.assertEqual(self.sb.status(r, '缓存/状态页'), 'PASS', r.stdout)
+                self.assertIn('这段时间没有后台刷新，属正常', self.sb.detail(r, '缓存/状态页'))
+                self.assertEqual(r.stderr, '')
 
     def test_corrupt_status_cache_warns(self):
         self.sb.healthy()
@@ -2694,6 +2778,23 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.assert_scrub('Authorization: Digest dGVzdDEyMw', absent=('dGVzdDEyMw',)),
                          'Authorization: Digest ***')
 
+    def test_scrub_authorization_scheme_with_digits_or_hyphens(self):
+        """方案名带数字、连字符或下划线时分不清它是方案还是令牌：从它起到引号 / 分号 / 行尾整段抹掉。
+        AWS4 的 SignedHeaders 列表里的分号不算结束，否则 Signature 漏出来。"""
+        for text, want, secrets in (
+                ('curl -H "Authorization: Api-Key SEKRIT99" https://x',
+                 'curl -H "Authorization: ***" https://x', ('SEKRIT99',)),
+                ("curl -H 'Authorization: AWS4-HMAC-SHA256 Credential=AKID/20130524/us-east-1/s3/aws4_request, "
+                 "SignedHeaders=host;range;x-amz-date, Signature=fe5f80f7' url",
+                 "curl -H 'Authorization: ***' url", ('AKID', 'fe5f80f7', 'SignedHeaders')),
+                ('authorization:\tApiKey2 "SEKRIT99"; bash /x', 'authorization:\t***; bash /x', ('SEKRIT99',)),
+                ('Authorization: token-v2 SEKRIT99 tail77; bash /x', 'Authorization: ***; bash /x',
+                 ('SEKRIT99', 'tail77')),
+                ('Authorization: Api_Key SEKRIT99', 'Authorization: ***', ('SEKRIT99',)),
+                ('Authorization: Api-Key SEKRIT99\nbash /x', 'Authorization: ***\nbash /x', ('SEKRIT99',))):
+            with self.subTest(text=text):
+                self.assertEqual(self.assert_scrub(text, absent=secrets), want)
+
     def test_scrub_url_fragment_parameters(self):
         """# 后面的参数（OAuth 回调把令牌放在 fragment 里）与 ? / & 后面的一样只抹值。"""
         self.assertEqual(
@@ -2706,9 +2807,16 @@ class Doctor(unittest.TestCase):
     def test_no_network(self):
         self.sb.install()
         marker = os.path.join(self.sb.d, 'curl-was-called')
-        b = self.sb.minimal_path(extra={'curl': f'#!/bin/sh\ntouch "{marker}"\nexit 7\n'})
+        # 用重定向记下调用：临时 PATH 里没有 touch
+        b = self.sb.minimal_path(extra={'curl': f'#!/bin/sh\n: > "{marker}"\nexit 7\n'})
         self.sb.run(env={'PATH': b})
         self.assertFalse(os.path.exists(marker), 'doctor 默认不得发起任何网络请求')
+        # 状态页开着、缓存已过期：这时也只读缓存
+        self.stale_status_cache()
+        r = self.sb.run(env={'PATH': b})
+        self.assertIn('status_page = on', self.sb.detail(r, '环境/curl'), '前提：状态页开着')
+        self.assertIn('缓存/状态页', self.sb.checks(r))
+        self.assertFalse(os.path.exists(marker), 'status_page = on 时 doctor 也不得联网')
 
     # ── 8. 契约：常量与判据不得与渲染脚本漂移 ───────────────────────────
     def _points_to_verdict(self, cmd):
@@ -3021,7 +3129,8 @@ class Doctor(unittest.TestCase):
                        'AUTHORIZATION: BASIC UPBASIC444; BEARER "tok with space 555"; '
                        'https://usr:pa/ss@relay.example/v1 https://usr:p@ss@relay.example/v2 '
                        'bash /wrong/statusline-command.sh'}})
-        r = self.sb.run()
+        r = self.sb.run('--verbose')
+        self.assertIn('/wrong/statusline-command.sh', r.stdout, '前提：命令显示出来了')
         for sec in ('UPKEY111', 'UPKEY222', 'UPTOK333', 'UPBASIC444', 'tok with space 555',
                     'with space', 'pa/ss', 'p@ss'):
             self.assertNotIn(sec, r.stdout, f'{sec!r} 泄露到了诊断输出')
@@ -3117,6 +3226,58 @@ class Doctor(unittest.TestCase):
         self.assertIn('git 不可用', self.sb.detail(r, '缓存/git'))
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '环境/git'), 'PASS', r.stdout)
+
+    def fake_git(self, body):
+        """PATH 最前面放一个假 git（脚本体是 sh）。"""
+        b = os.path.join(self.sb.d, 'fakegit')
+        os.makedirs(b, exist_ok=True)
+        self.sb.fake(b, 'git', '#!/bin/sh\n' + body)
+        return b + os.pathsep + BASE_PATH
+
+    def test_git_that_cannot_run_warns_with_its_error(self):
+        """git 在 PATH 里却跑不起来（macOS 升级后的 xcrun 报错）或什么都不输出：不是「不是 git 仓库」。"""
+        self.sb.healthy()
+        for body, word in (("printf '\\033[31mxcrun: error: invalid active developer path\\nsecond line\\n' >&2; exit 1\n",
+                            'xcrun: error: invalid active developer path'),
+                           ('exit 0\n', '没有任何输出')):
+            with self.subTest(word=word):
+                r = self.sb.run(env={'PATH': self.fake_git(body)})
+                self.assertEqual(self.sb.status(r, '环境/git'), 'WARN', r.stdout)
+                d = self.sb.detail(r, '环境/git')
+                self.assertIn('git 无法运行：', d)
+                self.assertIn(word, d)
+                self.assertNotIn('\x1b', r.stdout, '错误信息里的控制字符要去掉')
+                self.assertNotIn('second line', r.stdout, '只取首行')
+                self.assertIn('xcode-select --install', r.stdout)
+                self.assertEqual(self.sb.status(r, '缓存/git'), 'SKIP', r.stdout)
+                self.assertNotIn('不是 git 仓库', r.stdout)
+
+    def test_only_not_a_git_repository_is_called_that(self):
+        """git 读不了仓库（dubious ownership）要照实报；只有它说 not a git repository 才说不是仓库，
+        按 LC_ALL=C 问，翻译过的错误信息认不出。"""
+        self.sb.healthy()
+        version = 'case "$*" in --version) echo "git version 9.9.9"; exit 0 ;; esac\n'
+        dubious = version + ('echo "fatal: detected dubious ownership in repository at \'/srv/x\'" >&2\n'
+                             'echo "To add an exception for this directory, call:" >&2; exit 128\n')
+        r = self.sb.run(env={'PATH': self.fake_git(dubious)})
+        self.assertEqual(self.sb.status(r, '缓存/git'), 'WARN', r.stdout)
+        d = self.sb.detail(r, '缓存/git')
+        self.assertIn('git 读不了 ', d)
+        self.assertIn("fatal: detected dubious ownership in repository at '/srv/x'", d)
+        self.assertNotIn('To add an exception', r.stdout)
+        self.assertIn('safe.directory', r.stdout)
+        self.assertIn('分支', r.stdout)
+        translated = version + ('if [ "${LC_ALL:-}" = C ]; then echo "fatal: not a git repository" >&2\n'
+                                'else echo "致命错误：不是 git 仓库" >&2; fi; exit 128\n')
+        r = self.sb.run(env={'PATH': self.fake_git(translated), 'LC_ALL': LOCALE})
+        self.assertEqual(self.sb.status(r, '缓存/git'), 'SKIP', r.stdout)
+        self.assertIn('不是 git 仓库', self.sb.detail(r, '缓存/git'))
+        bare = os.path.join(self.sb.d, 'bare.git')
+        subprocess.run(['git', 'init', '-q', '--bare', bare], check=True, env=self.sb.env, timeout=30)
+        for where in (self.sb.home, bare):              # 真 git：不是仓库 / 裸仓库没有工作区
+            r = self.sb.run('--dir', where)
+            self.assertEqual(self.sb.status(r, '缓存/git'), 'SKIP', r.stdout)
+            self.assertIn('不是 git 仓库', self.sb.detail(r, '缓存/git'))
 
     def test_terminal_colour_depth_is_reported(self):
         """色深由渲染脚本按 COLORTERM / TERM 判：真彩与 256 色是 PASS，判成无色（状态栏退化成

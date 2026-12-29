@@ -82,19 +82,26 @@ sec() { printf '\n── %s ──\n' "$1"; }
 if [ "${OSTYPE#darwin}" != "$OSTYPE" ] && [ -x /usr/bin/stat ]; then
   mtime() { /usr/bin/stat -f %m "$1" 2>/dev/null; }
   mtimes() { /usr/bin/stat -Lf %m -- "$@" 2>/dev/null; }     # 一次取多个文件，每行一个（文件须都存在）
-  stat_mode() { /usr/bin/stat -f %Lp "$1" 2>/dev/null; }
+  stat_perm() { /usr/bin/stat -f %Lp "$1" 2>/dev/null; }
   fsize() { /usr/bin/stat -Lf %z -- "$1" 2>/dev/null; }
 elif stat -c %Y / >/dev/null 2>&1; then
   mtime() { stat -c %Y "$1" 2>/dev/null; }
   mtimes() { stat -Lc %Y -- "$@" 2>/dev/null; }
-  stat_mode() { stat -c %a "$1" 2>/dev/null; }
+  stat_perm() { stat -c %a "$1" 2>/dev/null; }
   fsize() { stat -Lc %s -- "$1" 2>/dev/null; }
 else
   mtime() { stat -f %m "$1" 2>/dev/null; }
   mtimes() { stat -Lf %m -- "$@" 2>/dev/null; }
-  stat_mode() { stat -f %Lp "$1" 2>/dev/null; }
+  stat_perm() { stat -f %Lp "$1" 2>/dev/null; }
   fsize() { stat -Lf %z -- "$1" 2>/dev/null; }
 fi
+# 只给 rwx 那后三位：Linux 上父目录带 setgid 时新建目录是 2700（GNU stat 会带出这一位），
+# chmod 700 也去不掉它，它也不放宽谁能读
+stat_mode() {
+  local m; m=$(stat_perm "$1") || return
+  [ "${#m}" -gt 3 ] && m=${m:${#m}-3}
+  printf '%s\n' "$m"
+}
 
 # 三段点分版本比较：ver3_ge <实际> <最低>（如 1.0.9 >= 1.0.9；解析失败返回 1）
 ver3_ge() {

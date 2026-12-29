@@ -54,6 +54,9 @@ keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> [文件
     0) script_access "$DEST/$f"
        if [ -n "$SCRIPT_ACCESS" ]; then
          res FAIL "安装/$key" "命令指向 $DEST/${f}：$SCRIPT_ACCESS" "chmod $SCRIPT_MODE \"$DEST/$f\""
+       elif [ -f "$DEST/$f" ] && [ "$key" = statusLine ] && hooks_disabled "$sj" "$jq"; then
+         res FAIL "安装/$key" "settings.json 里 disableAllHooks 为 true：Claude Code 不运行 statusLine" \
+           "删掉 disableAllHooks 或设为 false"
        elif [ -f "$DEST/$f" ]; then
          res PASS "安装/$key" "指向 $DEST/$f$(command_detail "$cmd")"
        else

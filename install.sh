@@ -8,7 +8,7 @@
 #   bash install.sh --with-subagent  同时安装 subagent 状态行
 #   bash install.sh --with-conf      用户配置不存在时写入示例配置（${XDG_CONFIG_HOME:-~/.config}/claude-statusline.conf）
 #   bash install.sh --verbose       附加经脱敏的配置命令，分享前仍需检查
-#   bash install.sh --check          核对线上副本与 settings 两个键（不改任何文件）
+#   bash install.sh --check          核对线上副本、settings 两个键与 disableAllHooks（不改任何文件）
 #   bash install.sh --doctor [参数]  运行诊断（别名：tools/doctor.sh，默认只读，见其文件头）；
 #                                    --doctor 必须是第一个参数，其余参数原样交给诊断脚本
 #   bash install.sh --uninstall      删除已安装的副本（线上有改动时拒绝，需 --force），
@@ -201,10 +201,16 @@ install)
   else
     points_to "$SL_CMD" statusline-command.sh "$DEST"; st=$?
     case $st in
-      0) echo "settings.json 的 statusLine 已指向它：$DEST/statusline-command.sh$(command_detail "$SL_CMD")" ;;
+      0) echo "settings.json 的 statusLine 已指向它：$DEST/statusline-command.sh$(command_detail "$SL_CMD")"
+         hooks_disabled "$SJ" && echo "⚠ settings.json 里 disableAllHooks 为 true：Claude Code 不运行 statusLine。删掉它或设为 false" ;;
       2) echo "⚠ statusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$DEST/statusline-command.sh$(command_detail "$SL_CMD")"
          echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
-      *) echo "⚠ settings.json 尚未配置 statusLine。请在 Claude Code 里运行 /statusline 选择，或手工写入："
+      *) # 不建议 /statusline：它让模型另写一份状态栏脚本，可能覆盖刚装好的副本
+         if [ -z "$SL_CMD" ]; then
+           echo "⚠ settings.json 尚未配置 statusLine。运行 bash install.sh --configure 自动写入（先备份），或手工写入："
+         else
+           echo "⚠ settings.json 的 statusLine 配置的是别的程序（未改动）$(command_detail "$SL_CMD")。要换成 cc-pills，请手工改成："
+         fi
          echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
     esac
   fi
@@ -243,6 +249,10 @@ check)
   fi
   [ "$SJ_BAD" = 1 ] && { echo "  $SJ_BAD_MSG"; exit 1; }
   check_key statusLine statusline-command.sh || rc=1
+  if hooks_disabled "$SJ"; then
+    echo "  settings.json 里 disableAllHooks 为 true：Claude Code 不运行 statusLine（删掉它或设为 false）"
+    rc=1
+  fi
   if has_file subagent-statusline.sh; then
     check_key subagentStatusLine subagent-statusline.sh || rc=1
   else
