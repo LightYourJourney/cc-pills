@@ -2938,7 +2938,7 @@ class RelayGauge(unittest.TestCase):
 
     def test_daily_budget_fills_by_amount(self):
         with Sandbox() as sb:
-            for today, pct in (('0', 0), ('0.1', 0), ('5', 25), ('17', 85), ('20', 100), ('31', 100)):
+            for today, pct in (('0', 0), ('0.1', 0), ('5', 25), ('17', 85), ('18.1234567891', 90), ('20', 100), ('31', 100)):
                 self.check(sb, self.pill(sb, '/$20.00', rtoday=today, rlimit='20', dlv='ok'), pct)
 
     def test_gateway_limit_fills_with_wide_label_in_any_locale(self):
