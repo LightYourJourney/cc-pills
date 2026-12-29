@@ -18,7 +18,8 @@ import tempfile
 import time
 import unittest
 
-from _util import LOCALE, REPO, THEME, TOKENS, multibyte_locales, need_system_bash, sandbox_git_env, tok_line
+from _util import (LOCALE, REPO, THEME, TOKENS, multibyte_locales, need_system_bash, run_facts, sandbox_git_env,
+                   tok_line)
 
 DOCTOR = os.path.join(REPO, 'tools', 'doctor.sh')
 PAL_KEYS = ('P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT '
@@ -472,6 +473,27 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '环境/bash'), 'WARN' if alt else 'FAIL', r.stdout)
         self.assertIn('4.2', r.stdout)
 
+    def test_bash_below_minimum_without_substitute_is_fail(self):
+        """PATH 里的 bash 低于下限、固定候选位置也没有够新的：FAIL。下限取自脚本自述，这里把已安装
+        副本的下限抬到哪个 bash 都达不到。"""
+        self.sb.install(subagent=False)
+        self.sb.set_installed(lambda src: src.replace('BASH_MIN=402 ', 'BASH_MIN=9900 ', 1))
+        r = self.sb.run('--runtime')
+        self.assertEqual(self.sb.status(r, '环境/bash'), 'FAIL', r.stdout)
+        self.assertIn('低于 99.0', self.sb.detail(r, '环境/bash'))
+        self.assertIn('找不到', self.sb.detail(r, '环境/bash'))
+
+    def test_missing_bash_and_python_are_fail(self):
+        b = self.sb.minimal_path()
+        os.unlink(os.path.join(b, 'bash'))
+        os.unlink(os.path.join(b, 'python3'))
+        r = self.sb.run(env={'PATH': b})
+        self.assertEqual(self.sb.status(r, '环境/bash'), 'FAIL', r.stdout)
+        self.assertIn('没有 bash', self.sb.detail(r, '环境/bash'))
+        self.assertEqual(self.sb.status(r, '环境/python3'), 'FAIL', r.stdout)
+        self.assertIn('未找到', self.sb.detail(r, '环境/python3'))
+        self.assertEqual(r.returncode, 1)
+
     # ── 2. settings.json：缺失 / 损坏 / 路径错误 ────────────────────────
     def test_missing_settings_is_fail(self):
         self.sb.install(settings=False)
@@ -519,6 +541,52 @@ class Doctor(unittest.TestCase):
         self.assertIn('不是目录', d)
         self.assertNotIn('不存在', d)
 
+    def test_missing_config_dir_is_fail(self):
+        """安装目录不存在：目录与脚本副本都 FAIL。同一次运行里临时目录也建不出来，冒烟只能 SKIP。"""
+        os.rmdir(self.sb.dest)
+        r = self.sb.run(env={'TMPDIR': os.path.join(self.sb.d, 'no-such-tmp')})
+        for name, word in (('安装/目录', '不存在'), ('安装/副本-statusline-command.sh', '未安装')):
+            self.assertEqual(self.sb.status(r, name), 'FAIL', r.stdout)
+            self.assertIn(word, self.sb.detail(r, name))
+        self.assertEqual(self.sb.status(r, '数据/stdin'), 'SKIP', r.stdout)
+        self.assertIn('临时目录', self.sb.detail(r, '数据/stdin'))
+        self.assertEqual(r.returncode, 1)
+
+    def test_settings_path_that_is_not_a_file_is_fail(self):
+        self.sb.install(settings=False)
+        sj = os.path.join(self.sb.dest, 'settings.json')
+        for kind in ('dir', 'dangling'):
+            with self.subTest(kind=kind):
+                if kind == 'dir':
+                    os.mkdir(sj)
+                else:
+                    os.symlink(os.path.join(self.sb.d, 'gone'), sj)
+                r = self.sb.run()
+                (os.rmdir if kind == 'dir' else os.unlink)(sj)
+                self.assertEqual(self.sb.status(r, '安装/settings.json'), 'FAIL', r.stdout)
+                self.assertIn('不是普通文件', self.sb.detail(r, '安装/settings.json'))
+
+    def test_repository_with_missing_sources_skips_what_needs_them(self):
+        """仓库缺源文件时，对应副本的比对与限额探针都是 SKIP。渲染脚本在诊断途中消失（如并发卸载）时
+        冒烟也是 SKIP：假 mktemp 在冒烟建临时目录时删掉它。"""
+        env = self.sb.healthy(relay=True)
+        self.sb.make_ccswitch([('p1', 'claude', 1, 50, None)])
+        repo = os.path.join(self.sb.d, 'repo')
+        for part in ('tools', 'src'):
+            shutil.copytree(os.path.join(REPO, part), os.path.join(repo, part))
+        os.remove(os.path.join(repo, 'src', 'statusline-tokens.py'))
+        b = os.path.join(self.sb.d, 'bin')
+        os.makedirs(b)
+        self.sb.fake(b, 'mktemp', f'#!/bin/sh\nrm -f "{repo}/src/statusline-command.sh"\n'
+                                  f'exec "{shutil.which("mktemp")}" "$@"\n')
+        r = subprocess.run([BASE_BASH, os.path.join(repo, 'tools', 'doctor.sh')], capture_output=True,
+                           text=True, env=dict(self.sb.env, **env, PATH=b + os.pathsep + BASE_PATH), timeout=120)
+        for name, word in (('安装/副本-statusline-tokens.py', '没有对应源文件'),
+                           ('数据/stdin', '找不到'),
+                           ('数据/CCSwitch库', '找不到')):
+            self.assertEqual(self.sb.status(r, name), 'SKIP', r.stdout)
+            self.assertIn(word, self.sb.detail(r, name))
+
     def test_script_path_not_regular_file_is_named(self):
         """主脚本路径是目录 / FIFO 时，「安装/statusLine」与「安装/副本-…」要说同一句话。"""
         for kind in ('dir', 'fifo'):
@@ -534,6 +602,7 @@ class Doctor(unittest.TestCase):
                 (os.rmdir if kind == 'dir' else os.unlink)(p)
                 self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL')
                 self.assertIn('不是普通文件', self.sb.detail(r, '安装/statusLine'))
+                self.assertEqual(self.sb.status(r, '安装/副本-statusline-command.sh'), 'FAIL')
                 self.assertIn('不是普通文件',
                               self.sb.detail(r, '安装/副本-statusline-command.sh'))
 
@@ -797,22 +866,50 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '缓存/根'), 'SKIP')
         self.assertNotEqual(self.sb.status(r, '缓存/色板'), 'FAIL')
 
-    def test_cache_root_not_a_directory_is_fail(self):
+    def test_cache_root_that_is_a_file_or_symlink_is_fail(self):
+        """缓存根被普通文件占住或是符号链接（渲染不跟随）时整轮放弃写缓存，必须 FAIL。默认根、显式
+        CLAUDE_SL_TMP、自定义配置目录下的父根与 profile 子目录都一样。"""
         self.sb.install()
-        with open(self.sb.cache, 'w') as f:
-            f.write('x')
-        r = self.sb.run()
-        self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL')
-
-    def test_cache_root_symlink_is_fail(self):
-        """渲染不跟随符号链接：根是链接时整轮放弃写缓存，必须当故障报出来。"""
-        self.sb.install()
+        profile = os.path.join(self.sb.d, 'profile')
         target = os.path.join(self.sb.d, 'target')
-        os.makedirs(target)
-        os.symlink(target, self.sb.cache)
-        r = self.sb.run()
-        self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL')
-        self.assertIn('符号链接', self.sb.detail(r, '缓存/根'))
+        os.makedirs(profile)
+        os.makedirs(target, mode=0o700)
+        explicit = os.path.join(self.sb.d, 'slt')
+        scoped = {'CLAUDE_CONFIG_DIR': profile, 'CLAUDE_SL_TMP': explicit}
+        sub = run_facts(env=dict(self.sb.env, **scoped))[0]['slt']
+        self.assertEqual(os.path.dirname(sub), explicit, '前提：profile 子目录在显式根下面')
+        for where, env, path in (('默认根', {}, self.sb.cache),
+                                 ('显式根', {'CLAUDE_SL_TMP': explicit}, explicit),
+                                 ('父根', scoped, explicit),
+                                 ('profile 子目录', scoped, sub)):
+            for kind, word in (('file', '不是目录'), ('symlink', '符号链接')):
+                if where == '父根' and kind == 'symlink':
+                    continue                          # 见 test_scoped_explicit_symlink_root_fails
+                with self.subTest(where=where, kind=kind):
+                    if path == sub:
+                        os.mkdir(explicit, 0o700)
+                    if kind == 'file':
+                        with open(path, 'w') as f:
+                            f.write('x')
+                    else:
+                        os.symlink(target, path)
+                    r = self.sb.run(env=env)
+                    os.unlink(path)
+                    if path == sub:
+                        os.rmdir(explicit)
+                    self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL', r.stdout)
+                    self.assertIn(word, self.sb.detail(r, '缓存/根'))
+
+    @unittest.skipIf(os.geteuid() == 0, '运行者是 root 时没有「别人的目录」')
+    def test_cache_root_owned_by_another_user_is_fail(self):
+        """缓存根不属于本人时渲染拒绝读取。用系统里 root 拥有的 /usr 当显式根（默认模式只读）。"""
+        profile = os.path.join(self.sb.d, 'profile')
+        os.makedirs(profile)
+        for env in ({}, {'CLAUDE_CONFIG_DIR': profile}):
+            with self.subTest(env=env):
+                r = self.sb.run(env=dict(env, CLAUDE_SL_TMP='/usr'))
+                self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL', r.stdout)
+                self.assertIn('不属于当前用户', self.sb.detail(r, '缓存/根'))
 
     def test_symlinked_token_cache_warns(self):
         self.sb.healthy()
@@ -1289,10 +1386,35 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '缓存/token'), 'PASS')
 
     def test_theme_header_mismatch_warns(self):
+        """首行与配置不符：主题相同还能按旧色板上色；主题不同就不能上色，此时再有生成失败的退避
+        记录，要说没有可用色板。"""
         self.sb.install()
         self.sb.make_cache(theme_line=f'THEME=auto/12/tint/on/v{PALETTE_V}old')
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/色板'), 'WARN')
+        self.assertIn('仍按旧色板', self.sb.detail(r, '缓存/色板'))
+        self.sb.make_cache(theme_line=f'THEME=nord/12/tint/on/v{PALETTE_V}')
+        with open(os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache.fail'), 'w') as f:
+            f.write(f'{int(time.time())}\n')
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '缓存/色板'), 'WARN', r.stdout)
+        self.assertIn('不能上色', self.sb.detail(r, '缓存/色板'))
+        self.assertEqual(self.sb.status(r, '缓存/退避'), 'WARN', r.stdout)
+        self.assertIn('没有可用色板', self.sb.detail(r, '缓存/退避'))
+
+    def test_future_palette_time_passes_and_symlinked_backoff_warns(self):
+        """色板时间戳在未来不算故障，说明里点出时钟回拨；退避文件是符号链接时渲染不读它，WARN。"""
+        self.sb.install()
+        self.sb.make_cache(theme_line=f'THEME=auto/12/tint/on/v{PALETTE_V}', theme_age=-3600)
+        target = os.path.join(self.sb.d, 'fail-target')
+        with open(target, 'w') as f:
+            f.write(f'{int(time.time())}\n')
+        os.symlink(target, os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache.fail'))
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '缓存/色板'), 'PASS', r.stdout)
+        self.assertIn('时钟回拨', self.sb.detail(r, '缓存/色板'))
+        self.assertEqual(self.sb.status(r, '缓存/退避'), 'WARN', r.stdout)
+        self.assertIn('符号链接', self.sb.detail(r, '缓存/退避'))
 
     def test_missing_palette_names_the_terminal_readably(self):
         """终端键在文件名里是转义过的（iterm-_cDark_sMode），给人看时要还原。"""
@@ -2333,6 +2455,14 @@ class Doctor(unittest.TestCase):
                      '--auth-token ***', '--token=***', '--password ***', '--passwd ***',
                      '--secret ***'),
             absent=('A1', 'B2', 'C3', 'D4', 'E5', 'F6', 'G7', 'H8', 'I9'))
+        self.assert_scrub(
+            '--pat J1x --pat=J2x --auth K3x --auth=K4x --proxy-auth L5x --proxy-auth=L6x',
+            present=('--pat ***', '--pat=***', '--auth ***', '--auth=***',
+                     '--proxy-auth ***', '--proxy-auth=***'),
+            absent=('J1x', 'J2x', 'K3x', 'K4x', 'L5x', 'L6x'))
+        # 反例：只是以这些关键词开头的参数名不动
+        plain = '--patch file --author name --path x'
+        self.assertEqual(self.assert_scrub(plain), plain)
 
     def test_scrub_pass_and_pwd_names(self):
         """12-01 用户裁定：pass / pwd 作为名字片段加入名单，与 password / secret / token 同等
@@ -2346,6 +2476,8 @@ class Doctor(unittest.TestCase):
         self.assert_scrub('{"pass": "hunter2"}', present=('"pass": "***"',),
                           absent=('hunter2',))
         self.assert_scrub('pass: hunter2', present=('pass: ***',), absent=('hunter2',))
+        self.assert_scrub('{"db_pwd": "hunter2"}', present=('"db_pwd": "***"',), absent=('hunter2',))
+        self.assert_scrub('pwd: hunter2', present=('pwd: ***',), absent=('hunter2',))
         self.assert_scrub('--pass hunter2 --pass=hunter2 --db-pwd hunter2',
                           present=('--pass ***', '--pass=***', '--db-pwd ***'),
                           absent=('hunter2',))
@@ -2483,7 +2615,9 @@ class Doctor(unittest.TestCase):
 
     def test_scrub_json_bare_numeric_value(self):
         """名单内的键跟裸数字值（{"token": 123456789012345}）同样要抹：不是所有 JSON 都加引号。
-        shell 里转义过的写法（{\\"token\\": 123…}）也要抹。"""
+        单引号键、shell 里转义过的写法（{\\"token\\": 123…}）也要抹。"""
+        self.assertEqual(self.assert_scrub("{'token': 123456789012345}", absent=('123456789012345',)),
+                         "{'token': ***}")
         self.assertEqual(self.assert_scrub('{"token": 123456789012345}', absent=('123456789012345',)),
                          '{"token": ***}')
         self.assertEqual(self.assert_scrub('{\\"token\\": 123456789012}',
