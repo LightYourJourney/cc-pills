@@ -626,165 +626,192 @@ class Trackers(Base):
 
 
 class TurnSpend(Base):
-    """本轮花费（12-16 用户裁定，取代 $/h）：从用户发出当前提问起累计的花费。规则见 turn_update。"""
+    """本轮花费（12-16 用户裁定，取代 $/h）：从用户发出当前提问起累计的花费。规则见 Turn。
+    单元用例按采样喂给 settle，断言 (本轮花费, rise, 提问 ID)。"""
 
-    def u(self, st, pid, cur, ep='stdin', now=1000, **kw):
-        return self.t.turn_update(st, pid, Decimal(str(cur)), ep, now, **{k: (Decimal(str(v)) if k == 'fresh' else v)
-                                                                          for k, v in kw.items()})
+    def step(self, st, now, pid, total, dated=None, unpriced=0, uncertain=0, source='stdin'):
+        """采一次样。dated 是 [(mid | None, 时刻, 金额)]，None 表示只有总额。"""
+        if dated is not None:
+            dated = [(mid, stamp, Decimal(str(amount))) for mid, stamp, amount in dated]
+        turn = self.t.Turn(st)
+        spent = turn.settle(pid, source, now, Decimal(str(total)), dated, unpriced, uncertain)
+        return spent, turn.rise, turn.id
 
-    def test_new_prompt_starts_from_the_last_seen_amount(self):
+    def test_rule1_new_prompt_starts_from_the_last_seen_amount(self):
         """没设 refreshInterval 时第一帧已含首个响应的花费：起点是「上次见到的金额」，不是当前金额。"""
         st = {}
-        self.assertIsNone(self.u(st, None, 10), '首次提问前没有 prompt_id：只记金额，不显示')
-        self.assertEqual(self.u(st, 'a', 12), 2)             # 第一帧 12 已含首个响应 2
-        self.assertEqual(self.u(st, 'a', 15), 5)
-        self.assertEqual(self.u(st, 'a', 15), 5)
-        self.assertEqual(self.u(st, 'b', 15.5), Decimal('0.5'))   # 起点 15 = 上次见到的金额，不是 15.5
-        self.assertEqual(self.u(st, 'b', 20), Decimal('5'))
-        self.assertEqual(self.u(st, None, 21), 6, '提问 ID 缺席（字段偶尔不给）时沿用上一问')
+        self.assertEqual(self.step(st, 100, None, 10), (None, 0, None), '首次提问前没有 prompt_id：只记金额，不显示')
+        self.assertEqual(self.step(st, 110, 'a', 12), (2, 110, 'a'))     # 第一帧 12 已含首个响应 2
+        self.assertEqual(self.step(st, 120, 'a', 15), (5, 120, 'a'))
+        self.assertEqual(self.step(st, 130, 'a', 15), (5, 120, 'a'), '没涨：rise 不动')
+        self.assertEqual(self.step(st, 140, 'b', 15.5), (Decimal('0.5'), 140, 'b'))   # 起点 15，不是 15.5
+        self.assertEqual(self.step(st, 150, 'b', 20), (5, 150, 'b'))
+        self.assertEqual(self.step(st, 160, None, 21), (6, 160, 'b'), '提问 ID 缺席（字段偶尔不给）时沿用上一问')
+        self.assertEqual(self.step(st, 170, 'c', 21), (0, 160, 'c'))
 
-    def test_no_old_record_rules(self):
+    def test_rule2_no_old_record(self):
         """没有旧记录：没有 prompt_id 就记下金额；有 prompt_id 时只有金额为 0 才能以 0 为起点，
         否则本轮不显示，等下一次提问（中途接手的会话无法归属）。"""
         st = {}
-        self.assertEqual(self.u(st, 'a', 0), 0)               # 金额为 0：起点就是 0
-        self.assertEqual(self.u(st, 'a', 3), 3)
+        self.assertEqual(self.step(st, 100, 'a', 0), (0, 0, 'a'))         # 金额为 0：起点就是 0
+        self.assertEqual(self.step(st, 110, 'a', 3), (3, 110, 'a'))
         st = {}
-        self.assertIsNone(self.u(st, 'a', 7), '中途接手：起点未知，不能把 7 全算进本轮')
-        self.assertIsNone(self.u(st, 'a', 9))
-        self.assertEqual(st['turn']['base'], None)
-        self.assertEqual(self.u(st, 'b', 11), 2)              # 下一次提问：起点 = 上次见到的 9
+        self.assertEqual(self.step(st, 100, 'a', 7), (None, 0, 'a'), '中途接手：起点未知，不能把 7 全算进本轮')
+        self.assertEqual(self.step(st, 110, 'a', 9), (None, 110, 'a'))
+        self.assertEqual(self.step(st, 120, 'b', 11), (2, 120, 'b'))      # 下一次提问：起点 = 上次见到的 9
         st = {}
-        self.assertIsNone(self.u(st, None, 7))
-        self.assertEqual(Decimal(st['turn']['base']), 7)
+        self.assertEqual(self.step(st, 100, None, 7), (None, 0, None))
+        self.assertEqual(self.step(st, 110, None, 8), (None, 110, None), '没有提问 ID 的记录不显示')
+        self.assertEqual(self.step(st, 120, 'a', 9), (1, 120, 'a'))
 
-    def test_rise_marks_the_last_time_the_turn_grew(self):
-        """rise = 本轮花费最近一次上涨的时刻：没涨、回落、历史补记都不更新；1.7.0 的记录没有这个键，照样可用。"""
+    def test_rule2_basis_change_drops_the_record(self):
+        """口径变了（订阅 ↔ 中转站、换价格配置）：丢掉记录，从头采样。"""
         st = {}
-        self.u(st, 'a', 0, now=100)
-        self.assertEqual(st['turn']['rise'], 0)
-        for cur, now, want, kw in ((2, 110, 110, {}), (2, 120, 110, {}), (1, 130, 110, {}), (9, 140, 110, dict(fresh=0)),
-                                   (10, 150, 150, dict(fresh=1))):
-            self.u(st, 'a', cur, now=now, **kw)
-            self.assertEqual(st['turn']['rise'], want, (cur, now))
-        del st['turn']['rise']
-        self.assertTrue(self.t.valid_turn(st['turn']))
-        self.assertEqual(self.u(st, 'b', 10, now=160), 0)
-        self.assertEqual(st['turn']['rise'], 0)
-        self.u(st, 'b', 11, now=170)
-        self.assertEqual(st['turn']['rise'], 170)
-        self.assertFalse(self.t.valid_turn(dict(st['turn'], rise=-1)))
+        self.step(st, 100, 'a', 0)
+        self.assertEqual(self.step(st, 110, 'a', 3), (3, 110, 'a'))
+        self.assertEqual(self.step(st, 120, 'a', 50, source='ccswitch'), (None, 0, 'a'), '口径换了，两种金额不能相减')
+        self.assertEqual(self.step(st, 130, 'a', 52, source='ccswitch'), (None, 130, 'a'), '同一次提问内仍不显示')
+        self.assertEqual(self.step(st, 140, 'b', 55, source='ccswitch'), (3, 140, 'b'), '起点是新口径下上次见到的金额')
+        self.assertEqual(self.step(st, 150, 'b', 60, source='local1234'), (None, 0, 'b'), '再换一次')
+        self.assertEqual(self.step(st, 160, 'c', 61, source='local1234'), (1, 160, 'c'))
+        self.assertEqual(self.step(st, 170, 'c', 0), (0, 0, 'c'), '新口径下金额为 0：以 0 为起点')
 
-    def test_amount_fall_shifts_the_baseline(self):
+    def test_rule3_amount_fall_shifts_the_baseline(self):
         """金额回落（重启后重算）：起点随之平移，已算出的本轮花费不变，不出现负数。"""
         st = {}
-        self.u(st, 'a', 0)
-        self.assertEqual(self.u(st, 'a', 5), 5)
-        self.assertEqual(self.u(st, 'a', 3), 5, '回落不能改变已算出的本轮花费')
-        self.assertEqual(self.u(st, 'a', 4), 6)
-        self.assertEqual(self.u(st, 'a', 1), 6)
-        self.assertEqual(Decimal(st['turn']['base']), -5, '起点可以平移到负数，本轮花费仍非负')
-        self.assertEqual(self.u(st, 'b', 0.5), 0, '回落的同一轮出现新提问：起点取回落后的金额')
-        self.assertEqual(self.u(st, 'b', 0.75), Decimal('0.25'))
+        self.step(st, 100, 'a', 0)
+        self.assertEqual(self.step(st, 110, 'a', 5), (5, 110, 'a'))
+        self.assertEqual(self.step(st, 120, 'a', 3), (5, 110, 'a'), '回落不能改变已算出的本轮花费')
+        self.assertEqual(self.step(st, 130, 'a', 4), (6, 130, 'a'))
+        self.assertEqual(self.step(st, 140, 'a', 1), (6, 130, 'a'))       # 起点平移到负数，本轮花费仍非负
+        self.assertEqual(self.step(st, 150, 'b', 0.5), (0, 130, 'b'), '回落的同一轮出现新提问：起点取回落后的金额')
+        self.assertEqual(self.step(st, 160, 'b', 0.75), (Decimal('0.25'), 160, 'b'))
 
-    def test_backfill_and_repricing_do_not_count(self):
-        """历史补记、调价（cur − fresh 高于上次金额的部分）：平移起点，不算进本轮；fresh 的部分照算。"""
+    def test_rule4_backfill_and_repricing_do_not_count(self):
+        """历史补记、调价（总额 − 本区间内新发生的，高于上次金额的部分）：平移起点，不算进本轮。"""
         st = {}
-        self.u(st, 'a', 0)
-        self.assertEqual(self.u(st, 'a', 4, fresh=4), 4)
-        self.assertEqual(self.u(st, 'a', 30, fresh=2), 6, '补记的 24 不算，新发生的 2 算')
-        self.assertEqual(self.u(st, 'a', 130), 106, '没有 fresh 信息（stdin）时全部算本轮')
-        self.assertEqual(self.u(st, 'a', 130.5, fresh=0.5), Decimal('106.5'))
-        self.assertEqual(self.u(st, 'b', 140, fresh=0), 0, '新提问当帧的补记同样不算：起点是上次的 130.5 加上补记的 9.5')
-        self.assertEqual(self.u(st, 'b', 141, fresh=1), 1)
-        st = {}
-        self.u(st, 'a', 0)
-        self.u(st, 'a', 4, fresh=4)
-        self.assertEqual(self.u(st, 'a', 50, fresh=0), 4, '全是补记 / 调价：本轮花费不变')
+        self.step(st, 100, 'a', 0)
+        self.assertEqual(self.step(st, 110, 'a', 4, [('m', 109, 4)]), (4, 110, 'a'))
+        self.assertEqual(self.step(st, 120, 'a', 30, [('n', 119, 2)]), (6, 120, 'a'), '补记的 24 不算，新发生的 2 算')
+        self.assertEqual(self.step(st, 130, 'a', 130), (106, 130, 'a'), '只有总额（stdin）时全部算本轮')
+        self.assertEqual(self.step(st, 140, 'b', 140, []), (0, 130, 'b'), '新提问当帧的补记同样不算，rise 也不动')
+        self.assertEqual(self.step(st, 150, 'b', 190, []), (0, 130, 'b'), '全是补记 / 调价：本轮花费不变')
+        self.assertEqual(self.step(st, 160, 'b', 191, [('o', 159, 1)]), (1, 160, 'b'))
 
-    def test_basis_change_drops_the_record(self):
-        """口径 ep 变了（订阅 ↔ 中转站、换价格配置）：丢掉记录，等下一次提问。"""
+    def test_rule5_interval_reaches_five_seconds_before_the_last_sample(self):
+        """本区间 = 上次采样时刻取整秒再往前 5 秒 → 现在，两端都含。"""
         st = {}
-        self.u(st, 'a', 0)
-        self.assertEqual(self.u(st, 'a', 3), 3)
-        self.assertIsNone(self.u(st, 'a', 50, ep='ledger'), '口径换了，两种金额不能相减')
-        self.assertEqual(st['turn']['ep'], 'ledger')
-        self.assertIsNone(self.u(st, 'a', 52, ep='ledger'), '同一次提问内仍不显示')
-        self.assertEqual(self.u(st, 'b', 55, ep='ledger'), 3, '下一次提问：起点是新口径下上次见到的金额')
-        self.assertIsNone(self.u(st, 'b', 60, ep='local1234'), '再换一次')
-        self.assertEqual(self.u(st, 'c', 61, ep='local1234'), 1)
+        self.step(st, 1000.9, 'a', 0)
+        dated = [('early', 994, 1), ('low', 995, 2), ('high', 1010, 4), ('future', 1011, 8)]
+        self.assertEqual(self.step(st, 1010, 'a', 15, dated), (6, 1010, 'a'))
 
-    def test_unpriced_and_uncertain_messages_new_in_the_turn_hide_it(self):
+    def test_rule6_ledger_rows_counted_last_time_are_subtracted(self):
+        """账本行每轮重新读到：重叠的几秒里上次已计入的合计扣掉、下限 0；第一次采样也要记下。"""
+        for first in (dict(source='ccswitch'), None):
+            with self.subTest('口径刚换' if first is None else '第一次采样'):
+                st = {}
+                if first is None:
+                    self.step(st, 900, 'z', 0)                                 # 旧口径的记录
+                rows = [(None, 994, 16), (None, 995, 1), (None, 1000, 2)]
+                self.step(st, 1000, 'a', 19, rows, source='ccswitch')
+                # 补记了 30；重叠区里的 1 + 2 已计入，新发生的只有 4
+                got = self.step(st, 1001, 'b', 53, rows + [(None, 1001, 4)], source='ccswitch')
+                self.assertEqual(got, (4, 1001, 'b'))
+        st = {}
+        self.step(st, 1000, 'a', 0, [], source='ccswitch')
+        self.step(st, 1001, 'a', 3, [(None, 1001, 3)], source='ccswitch')
+        # 上次计入的行被删掉了：扣到 0 为止，不能倒扣消息变动
+        got = self.step(st, 1002, 'a', 10, [('m', 1002, 2)], source='ccswitch')
+        self.assertEqual(got, (5, 1002, 'a'))
+
+    def test_rule6_message_changes_are_settled_once(self):
+        """消息变动每条只记一次：结算后丢掉时刻不晚于 now 的，晚于 now 的留到下一次。"""
+        st = {}
+        self.step(st, 1000, 'a', 0)
+        turn = self.t.Turn(st)
+        row = self.t.Usage('m', True, 1, 1, 0, 0, 0, 'x', 1000)
+        for stamp in (1000, 1010, 1011):
+            turn.saw(f'm{stamp}', stamp, None, row)
+        self.assertEqual([c[0] for c in turn.changes()], ['m1000', 'm1010', 'm1011'])
+        self.step(st, 1010, 'a', 1, [])
+        self.assertEqual([(mid, stamp) for mid, stamp, _, _ in self.t.Turn(st).changes()], [('m1011', 1011)])
+
+    def test_rule7_changes_of_one_message_are_summed_before_the_floor(self):
+        """中间块比完成块贵时变动是负的：同一条消息先合计再取下限 0，不能抵掉别的消息。"""
+        st = {}
+        self.step(st, 1000, 'a', 0)
+        self.assertEqual(self.step(st, 1010, 'a', 30, [('m', 1001, 10), ('m', 1002, -4)]), (6, 1010, 'a'))
+        st = {}
+        self.step(st, 1000, 'a', 0)
+        self.assertEqual(self.step(st, 1010, 'a', 30, [('m', 1001, -4), ('n', 1002, 10)]), (10, 1010, 'a'))
+
+    def test_rule8_changes_are_priced_one_by_one(self):
+        """改前 / 改后有一个查不到价格的变动跳过；没有记录、没有用量按 0，不查价。"""
+        st = {}
+        self.step(st, 1000, 'a', 0)
+        turn = self.t.Turn(st)
+        usage = lambda out, model: self.t.Usage('m', True, 0, out, 0, 0, 0, model, 1001)
+        turn.saw('m', 1001, usage(0, ''), usage(3, 'priced'))  # 改前没有用量
+        turn.saw('m', 1001, usage(3, 'priced'), usage(5, 'unknown'))
+        turn.saw('m', 1001, usage(5, 'unknown'), usage(7, 'priced'))
+        turn.saw('m', 1001, usage(7, 'priced'), usage(10, 'priced'))
+        turn.saw('other', 1001, None, usage(50, 'priced'))     # 没计进总额的消息不交
+        quote = lambda u: Decimal(u.out) if u.model == 'priced' else None
+        self.assertEqual(sum(d[2] for d in self.t.dated_changes(st, {'m'}, quote)), 6)
+
+    def test_rule9_unpriced_and_uncertain_messages_new_in_the_turn_hide_it(self):
         """本轮内新增的未定价 / 不确定消息：差额偏低，隐藏；会话里以前就有的不影响。"""
         for kw in ('unpriced', 'uncertain'):
             with self.subTest(kw):
                 st = {}
-                self.u(st, 'a', 0, **{kw: 2})
-                self.assertIsNone(self.u(st, 'a', 3, **{kw: 2}), '起点是金额为 0 的那一刻：两条在本轮里')
+                self.step(st, 100, 'a', 0, **{kw: 2})
+                self.assertEqual(self.step(st, 110, 'a', 3, **{kw: 2}), (None, 110, 'a'), '起点是金额为 0 的那一刻')
                 st = {}
-                self.u(st, None, 5, **{kw: 2})                      # 起点 5，已有 2 条
-                self.assertEqual(self.u(st, 'a', 7, **{kw: 2}), 2, '以前就有的不影响')
-                self.assertIsNone(self.u(st, 'a', 8, **{kw: 3}), '本轮新增一条')
-                self.assertIsNone(self.u(st, 'a', 9, **{kw: 3}))
-                self.assertEqual(self.u(st, 'b', 10, **{kw: 3}), 1, '下一次提问：新增的那条已是「以前就有的」')
-                self.assertEqual(self.u(st, 'b', 11, **{kw: 2}), 2, '数量变少（补上了价格）不隐藏')
-                self.assertIsNone(self.u(st, 'b', 12, **{kw: 3}), '起点随数量下降平移：再回到 3 就是新增')
+                self.step(st, 100, None, 5, **{kw: 2})                      # 起点 5，已有 2 条
+                self.assertEqual(self.step(st, 110, 'a', 7, **{kw: 2})[0], 2, '以前就有的不影响')
+                self.assertIsNone(self.step(st, 120, 'a', 8, **{kw: 3})[0], '本轮新增一条')
+                self.assertIsNone(self.step(st, 130, 'a', 9, **{kw: 3})[0])
+                self.assertEqual(self.step(st, 140, 'b', 10, **{kw: 3})[0], 1, '下一次提问：新增的那条已是「以前就有的」')
+                self.assertEqual(self.step(st, 150, 'b', 11, **{kw: 2})[0], 2, '数量变少（补上了价格）不隐藏')
+                self.assertIsNone(self.step(st, 160, 'b', 12, **{kw: 3})[0], '起点随数量下降平移：再回到 3 就是新增')
 
-    def test_unpriced_arriving_with_the_first_frame_of_a_prompt_is_new(self):
+    def test_rule9_arriving_with_the_first_frame_of_a_prompt_is_new(self):
         """新提问当帧已含的未定价 / 不确定消息属于本轮（起点的计数取上次见到的，不是当前的）。"""
         for kw in ('unpriced', 'uncertain'):
             with self.subTest(kw):
                 st = {}
-                self.u(st, None, 5, **{kw: 1})
-                self.assertIsNone(self.u(st, 'a', 7, **{kw: 2}))
+                self.step(st, 100, None, 5, **{kw: 1})
+                self.assertIsNone(self.step(st, 110, 'a', 7, **{kw: 2})[0])
                 st = {}
-                self.u(st, None, 5, **{kw: 1})
-                self.assertEqual(self.u(st, 'a', 7, **{kw: 1}), 2)
+                self.step(st, 100, None, 5, **{kw: 1})
+                self.assertEqual(self.step(st, 110, 'a', 7, **{kw: 1})[0], 2)
 
-    def test_corrupt_records_are_treated_as_absent(self):
-        """断点里的 turn 按不可信磁盘数据处理：认不出就按没有（不报错、不升 STATE_V），并写回合法的记录。"""
-        good = {'id': 'a', 'base': '1.5', 'last': '2.5', 'recent': '0', 't': 1000, 'ep': 'stdin',
-                'last_up': 0, 'last_un': 0, 'base_up': 0, 'base_un': 0}
-        self.assertTrue(self.t.valid_turn(good))
-        bad = {
-            'not a dict': [1, 2], 'extra key': dict(good, x=1), 'missing key': {k: v for k, v in good.items() if k != 'ep'},
-            'id chars': dict(good, id='a b'), 'id newline': dict(good, id='a\n'), 'id long': dict(good, id='a' * 65),
-            'id empty': dict(good, id=''), 'id type': dict(good, id=5), 'base text': dict(good, base='x'),
-            'base huge': dict(good, base='9' * 20), 'base sci': dict(good, base='1e5'), 'last none': dict(good, last=None), 'recent text': dict(good, recent='x'),
-            'last long frac': dict(good, last='1.' + '1' * 41), 'last nan': dict(good, last='nan'),
-            't nan': dict(good, t=float('nan')), 't negative': dict(good, t=-1), 't bool': dict(good, t=True),
-            'ep empty': dict(good, ep=''), 'ep long': dict(good, ep='x' * 129), 'ep type': dict(good, ep=3),
-            'count negative': dict(good, last_up=-1), 'count bool': dict(good, base_un=True),
-            'count float': dict(good, last_un=1.5), 'count huge': dict(good, base_up=2 ** 60),
-        }
-        for name, rec in bad.items():
-            with self.subTest(name):
-                self.assertFalse(self.t.valid_turn(rec))
-                st = {'turn': rec}
-                self.assertIsNone(self.t.turn_since(st))
-                self.assertEqual(self.t.turn_since(st, 77), 77)
-                self.assertIsNone(self.u(st, 'a', 5), '坏记录按没有：中途接手，本轮不显示')
-                self.assertTrue(self.t.valid_turn(st['turn']), '没有写回合法的记录')
-                self.assertEqual(self.u(st, 'b', 6), 1)
+    def test_rule10_absurd_amounts_leave_the_record_alone(self):
+        st = {}
+        self.step(st, 100, None, 5)
+        before = json.dumps(st)
+        for total in ('1e12', '1e300', 'Infinity', 'NaN', '-1'):
+            self.assertIsNone(self.step(st, 110, 'a', total)[0], total)
+            self.assertEqual(json.dumps(st), before, f'{total}：离谱的金额改动了记录')
+        st = {}
+        self.step(st, 100, None, 0)
+        self.assertEqual(self.step(st, 110, 'a', '0.1234567890123456789')[0], Decimal('0.123456789012'), '金额存 12 位小数')
 
-    def test_absurd_amounts_are_ignored(self):
+    def test_rule11_nothing_is_recorded_before_the_first_sample(self):
+        """还没有记录就没有区间起点；之后也只记本区间里、有 ID 和时刻、改了计价内容的变动。"""
         st = {}
-        self.u(st, None, 5)
-        before = dict(st['turn'])
-        for cur in ('1e12', '1e300', 'Infinity', 'NaN'):
-            self.assertIsNone(self.t.turn_update(st, 'a', Decimal(cur), 'stdin', 1000))
-            self.assertEqual(st['turn'], before, '离谱的金额改动了记录')
-        self.assertTrue(self.t.valid_turn(st['turn']))
-        st = {}
-        self.u(st, None, 0)
-        self.assertEqual(self.u(st, 'a', '0.1234567890123456789'), Decimal('0.123456789012'), '金额存 12 位小数')
-
-    def test_sample_start_comes_from_the_record(self):
-        st = {}
-        self.assertIsNone(self.t.turn_since(st))
-        self.assertEqual(self.t.turn_since(st, 5), 5)
-        self.u(st, None, 1, now=1234.9)
-        self.assertEqual(self.t.turn_since(st), 1234 - self.t.TURN_LAG)
+        turn = self.t.Turn(st)
+        row = self.t.Usage('m', False, 1, 1, 0, 0, 0, 'x', 1000)
+        turn.saw('m', 1000, None, row)
+        self.assertEqual((st, list(turn.changes())), ({}, []))
+        self.step(st, 1000.9, 'a', 0)
+        turn.saw('m', 994, None, row)                             # 早于本区间
+        turn.saw(None, 1000, None, row)
+        turn.saw('m', None, None, row)
+        turn.saw('m', 1000, row, row._replace(stop=True))         # 计价内容没变
+        self.assertEqual(list(turn.changes()), [])
+        turn.saw('m', 995, row, row._replace(out=2))
+        self.assertEqual(list(turn.changes()), [('m', 995, row, row._replace(out=2))])
 
     # ── 端到端：助手的命令行 ────────────────────────────────────────────────
 
@@ -824,7 +851,7 @@ class TurnSpend(Base):
             out = self.go(tp, f'cost={cost}', 'pid=a', 'th=50')
             self.assertEqual(out['turn'], '-', cost)
             self.assertNotIn('inf', ' '.join(out.values()).lower())
-        self.assertTrue(self.t.valid_turn(self.state('tn')['turn']))
+        self.assertEqual(self.go(tp, 'cost=5', 'pid=a')['turn'], '2.0000', '离谱的金额改动了记录')
 
 
 class Pace(Base):
@@ -1233,14 +1260,14 @@ class Relay(Base):
         self.assertAlmostEqual(float(out[IDX['rcost']]), 30 + (1000 * 5 + 100 * 25) / 1e6, places=6,
                                msg='早于库内最早记录的消息不应再自算')
         st = self.state('r1')
-        self.assertEqual(st['turn']['ep'], 'ledger')
+        self.assertEqual(st['turn']['ep'], 'ccswitch')
         # 读库失败时不把 stdin 费用喂进本轮花费的记录
         os.rename(db, db + '.bak')
         with open(db, 'w') as f:
             f.write('not a db')
         self.run_tok(tp, 'r1', f'relay={db}', 'cost=999')
         st = self.state('r1')
-        self.assertEqual(st['turn']['ep'], 'ledger')
+        self.assertEqual(st['turn']['ep'], 'ccswitch')
         self.assertLess(Decimal(st['turn']['last']), 100)
 
     def test_session_logged_message_is_not_counted_twice(self):

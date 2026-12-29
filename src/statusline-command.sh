@@ -98,7 +98,7 @@
 #     低信息量时隐藏：5h 的重置倒计时、以及整个 7d，只在已用 ≥ WARN_AT 或节奏告警时出现。
 #     已用 ≥ 100% 判最高级并显示「用尽」。
 #   - 本轮花费（+$1.84）：从用户发出当前提问起累计的花费，由 statusline-tokens.py 按 stdin 的 prompt_id 切换起点
-#     （规则见其 turn_update 与 docs/DECISIONS.md「费用胶囊：本轮花费」）；会话费用隐藏、缓存过期、四舍五入后是 $0.00 时隐藏；
+#     （规则见其 Turn 与 docs/DECISIONS.md「费用胶囊：本轮花费」）；会话费用隐藏、缓存过期、四舍五入后是 $0.00 时隐藏；
 #     缓存里的提问（turnid）与 stdin 的 prompt_id 对不上时隐藏（换提问后、后台刷新前）；中转站没有账本金额时也不显示。
 #   - cache：prompt_cache.expires_at 倒计时（TTL 取 prompt_cache.ttl）。剩余 ≥ TTL/2
 #     时隐藏；TTL/6 ~ TTL/2 在尾段弱化显示；不足 TTL/6 升为黄色胶囊；expires_at 已过才判

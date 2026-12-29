@@ -364,7 +364,7 @@ class StateFiles(fixtures.Base):
         big = json.loads(Path(self.big()).read_text())
         vol = json.loads(Path(self.vol()).read_text())
         self.assertEqual(big['trk'], {}, '大文件里留一个空的 trk：它是必备键，不靠小文件补')
-        for key in ('turn', 'qraw', 'day_verify', 'cost_changes'):
+        for key in ('turn', 'qraw', 'day_verify'):
             self.assertNotIn(key, big)
         self.assertEqual(vol['of'], big['sum'])
         self.assertIn('turn', vol)
@@ -529,7 +529,7 @@ class StateFiles(fixtures.Base):
         self.assertEqual(self.t.STATE_V, 16, why)
         self.assertEqual(set(big), {'v', 'files', 'in', 'out', 'cw', 'cr', 'unknown_reads', 'comp', 'msgs', 'nameless',
                                     'trk', 'ledger_db', 'sum'}, why)
-        self.assertEqual(set(vol), {'of', 'trk', 'turn', 'qraw', 'day_verify', 'cost_changes', 'verify', 'sum'}, why)
+        self.assertEqual(set(vol), {'of', 'trk', 'turn', 'qraw', 'day_verify', 'verify', 'sum'}, why)
         self.assertEqual({frozenset(fs) for fs in big['files'].values()},
                          {frozenset({'off', 'fp', 'file_id', 'blocks', 'end_mtime_ns'})}, why)
         self.assertEqual({mid: kinds(record) for mid, record in big['msgs'].items()}, {
@@ -538,10 +538,11 @@ class StateFiles(fixtures.Base):
             'child': 'bool int int int int - str int bool', 'later': 'bool int int int int - str int bool'}, why)
         self.assertEqual((big['msgs']['done'][-1], big['msgs']['child'][-1]), (True, False), why)
         self.assertEqual(kinds(big['nameless']), 'int', why)
-        stamp, before, after = vol['cost_changes']['later'][0]
+        stamp, before, after = vol['turn']['changes']['later'][0]
         self.assertEqual((type(stamp).__name__, before, kinds(after)), ('int', None, 'bool int int int int - str int'), why)
         self.assertEqual({k: set(v) for k, v in vol['trk'].items()}, {'q5': {'ew', 'lt', 'lv', 't0', 'ep', 'changes'}}, why)
-        self.assertEqual(set(vol['turn']), self.t.TURN_KEYS | {'rise'}, why)
+        self.assertEqual(set(vol['turn']), {'id', 'base', 'last', 'recent', 't', 'ep', 'last_up', 'last_un', 'base_up',
+                                            'base_un', 'rise', 'changes'}, why)
         self.assertEqual({k: kinds(v) for k, v in vol['qraw'].items()}, {'q5': 'str str', 'q7': 'str str'}, why)
 
     def test_save_rewrites_a_file_that_was_deleted_or_replaced_after_loading(self):

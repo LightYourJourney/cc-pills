@@ -21,9 +21,9 @@
      <sid>/subagents/workflows/*/*.jsonl（与 CC Switch 的会话归属一致，subagent 计入）；
      总输入 = input + cache 读 + cache 写。
   2. 本轮花费 turn（12-16，取代 $/h）：从用户发出当前提问起累计的花费 = 当前会话金额 − 本轮起点金额。
-     起点按 pid（stdin 的 prompt_id）切换：见到新的 prompt_id，起点取「上次见到的金额」（见 turn_update 的规则：
-     金额回落、历史补记 / 调价平移起点，口径变了丢记录，本轮新增的未定价 / 不确定消息隐藏）。状态存在断点的可选键
-     st['turn']，读不出按没有，不升 STATE_V。订阅用 stdin 费用（口径 stdin），中转站用账本 / 本地计价的会话金额。
+     起点按 pid（stdin 的 prompt_id）切换；规则、采样区间与记录都在 Turn。记录（含区间里还没结算的消息变动）
+     存在断点的可选键 st['turn']。订阅用 stdin 费用（口径 stdin），中转站用账本（口径 ccswitch）/ 本地计价
+     （口径是计价键）的会话金额。
      缓存里随 turn 写出 turnid：换提问后、下一次刷新前，渲染侧发现它与 stdin 的 prompt_id 不符就不显示。
   3. 主对话 compact 次数（主 transcript 的 system/compact_boundary 且非 sidechain）。
   4. 默认对本会话去重用量按模型逐笔估价，本地自然日合计跨项目按消息 ID 去重。
@@ -44,8 +44,8 @@
      '_session' 是 CC Switch 给会话日志的哨兵（session_usage.rs），无法可靠归属供应商；
      上游的日限额检查同样不把它算进任何供应商。没有 / 多个 is_current 或限额值无效时
      隐藏日限额项与预测——未知不能当 0。供应商切换时 day 追踪器按 provider_id 重置。
-     本轮花费的记录按口径（账本 / stdin / 本地计价键）分 ep；中转站模式下没追平或读库失败时不再改喂
-     stdin 费用——两种口径的金额不能相减，口径一变就丢记录、等下一次提问。
+     本轮花费的记录按口径（ccswitch / stdin / 本地计价键，与 rsource 同一个词）分 ep；中转站模式下没追平或
+     读库失败时不再改喂 stdin 费用——两种口径的金额不能相减，口径一变就丢记录、等下一次提问。
   5. 额度节奏（5h / 7d / 中转站日限额 / 网关花费限额）：速率取「窗口均速 = 已用 ÷ 窗口已过
      时长」与「近期速率 = 已用量的 EWMA 斜率」中的较大者（偏保守），得预计用完倒计时
      eta = 剩余额度 ÷ 速率；eta 超过距重置时长 left（重置前用不完）时视为没有 eta。
@@ -519,7 +519,7 @@ def scan_chunk(path, fs, st, main, priced, day=None):
     raw = raw[:nl + 1] if nl >= 0 else b''
     record_blocks(fs, raw)
 
-    cost_after = turn_since(st) if priced and day is None else None
+    turn = Turn(st) if day is None else None   # 本会话的日志：变动交给本轮花费；日统计的外部日志不交
     for line in raw.split(b'\n'):
         # 只丢坏行。解析完成前不修改状态，否则异常会卡住持久化游标。
         try:
@@ -532,15 +532,9 @@ def scan_chunk(path, fs, st, main, priced, day=None):
             if main:
                 st['comp'] += 1
             continue
-        stamp = event.stamp
         change = st.add(event, main)
-        if change and event.mid and cost_after is not None and stamp is not None and stamp >= cost_after:
-            # Keep the before/after of observed mutations, not whole message totals. A catch-up
-            # scan can mix these with old mutations, even for the same message ID.
-            before, after = change
-            if charged_row(before) != charged_row(after):
-                st.setdefault('cost_changes', {}).setdefault(event.mid, []).append(
-                    [stamp, None if before is None else list(before[1:]), list(after[1:])])
+        if change and turn is not None:
+            turn.saw(event.mid, event.stamp, *change)
     return caught_up
 
 
@@ -550,12 +544,12 @@ def charged_row(u):
 
 
 # 断点分两份落盘：大文件（游标、累计量、逐条消息的记录等，动一次才重写）与小文件 claude-sl-vol-<会话键>.json
-# （每轮都在变的追踪器 trk、本轮花费 turn、额度原始读数 qraw、日校验轮次 day_verify、cost_changes、各日志的 verify 指针）。
+# （每轮都在变的追踪器 trk、本轮花费 turn、额度原始读数 qraw、日校验轮次 day_verify、各日志的 verify 指针）。
 # 两份都带内容摘要（statusline-history.py 的 seal：紧凑 JSON 末尾多一项 "sum"，仍是合法 JSON）。
 # 大文件只认摘要相符（本程序写出后没被动过）、版本与必备键都对的，其余从头重扫；不做逐字段校验。
 # 小文件另带 "of" = 大文件的摘要，对不上（大文件被重建 / 删除 / 别的版本改写过）就整份不用小文件——追踪器
 # 重新预热、本轮花费等下一次提问，宁缺勿假。大文件里仍有空的 trk：它是必备键，不靠小文件补。
-VOLATILE = ('trk', 'turn', 'qraw', 'day_verify', 'cost_changes')
+VOLATILE = ('trk', 'turn', 'qraw', 'day_verify')
 
 
 class State(dict):
@@ -1098,23 +1092,21 @@ def local_today(st, day, prices, scan_budget, category=None):
     return (None if partial and not priced else total), partial, reliable
 
 
-def fresh_amount(st, mid, last, now, quote):
-    """Only the value of mutations in the sample interval, excluding older backfills."""
-    delta = Decimal(0)
-    for stamp, before, after in st.get('cost_changes', {}).get(mid, ()):
-        if last <= stamp <= now:
-            # 没有记录、没有用量都按 0：零用量块多半没有模型名、查不到价，不能因此丢掉这笔
-            old, new = (Decimal(0) if u is None or not u.used else quote(u)
-                        for u in (None if f is None else Usage(mid, *f) for f in (before, after)))
+def dated_changes(st, mids, quote):
+    """本轮记录里 mids（计进了总额的消息）的变动按 quote 计价 → Turn.settle 的 dated。
+    改前、改后有一个查不到价格的变动跳过；没有记录、没有用量按 0：零用量块多半没有模型名、查不到价，不能因此丢掉这笔。"""
+    dated = []
+    for mid, stamp, before, after in Turn(st).changes():
+        if mid in mids:
+            old, new = (Decimal(0) if u is None or not u.used else quote(u) for u in (before, after))
             if old is not None and new is not None:
-                delta += new - old
-    return max(Decimal(0), delta)
+                dated.append((mid, stamp, new - old))
+    return dated
 
 
-def local_ledger(st, now, day, prices, budget, scan_budget, category=None):
-    last = turn_since(st, now)
-    total = fresh = Decimal(0)
-    unpriced, known = len(st['nameless']), 0
+def local_ledger(st, day, prices, budget, scan_budget, category=None):
+    total = Decimal(0)
+    unpriced, counted = len(st['nameless']), set()
     uncertain = 0
 
     def quote(u):
@@ -1130,9 +1122,9 @@ def local_ledger(st, now, day, prices, budget, scan_budget, category=None):
             uncertain += unsure
             continue
         uncertain += unsure or estimated_price
-        known += 1
+        counted.add(u.mid)
         total += amount
-        fresh += fresh_amount(st, u.mid, last, now, quote)
+    dated = dated_changes(st, counted, quote)
     try:
         today, partial, reliable = local_today(st, day, prices, scan_budget, category)
         state = 'pending' if reliable is None else 'incomplete' if today is None else None
@@ -1143,9 +1135,9 @@ def local_ledger(st, now, day, prices, budget, scan_budget, category=None):
         if budget and today is not None and today >= budget:
             alert = 'reached' if reliable >= budget else 'possible'
         budget = None
-    return dict(cost=total, fresh=fresh, uncertain=bool(uncertain), uncertain_n=uncertain, unpriced=unpriced,
+    return dict(cost=total, dated=dated, uncertain=bool(uncertain), uncertain_n=uncertain, unpriced=unpriced,
                 today_global=today, today_cur=today if budget else None, limit=budget,
-                provider_id='local', unknown=bool(unpriced and not known), partial=partial, alert=alert, state=state,
+                provider_id='local', unknown=bool(unpriced and not counted), partial=partial, alert=alert, state=state,
                 category=category)
 
 
@@ -1160,7 +1152,7 @@ def local_accounting(st, now, kv, scan_budget):
         prices = module['History'](root, now, kv.get('zone'), custom_prices(kv.get('prices', '')),
                                    kv.get('dated', ''), {**LOCAL_PRICES, 'claude-haiku-5-5:long': HAIKU_LONG},
                                    LOCAL_PRICES_DATE, EXTRA_CATALOG)
-        result = local_ledger(st, now, prices.day, prices, _limit_usd(kv.get('budget')), scan_budget,
+        result = local_ledger(st, prices.day, prices, _limit_usd(kv.get('budget')), scan_budget,
                               session_category(st))
         if prices.sweep:
             module['purge_checkpoints'](Path(TMP), prices.day)
@@ -1502,30 +1494,25 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
     usages = {u.mid: u for u in st.messages() if u.used and (u.stamp is None or u.stamp >= horizon)}
     tail, uncertain = reconcile(ledger, sid, usages)
     cost, unpriced = Decimal(0), len(st['nameless'])
-    last = turn_since(st, now)
-    fresh = recent = Decimal(0)
+    dated = []
     for amount, used, stamp in ledger.session_amounts(sid):
         cost += amount
-        if type(stamp) in (int, float) and last <= stamp <= now:
-            fresh += amount
-            if stamp >= int(now) - TURN_LAG:
-                recent += amount
+        if type(stamp) in (int, float):
+            dated.append((None, stamp, amount))
         if not amount and used:
             unpriced += 1
-    if valid_turn(st.get('turn')):             # 相邻两次采样的区间重叠 TURN_LAG 秒：上次已计入的不再算新发生
-        fresh = max(Decimal(0), fresh - turn_amount(st['turn']['recent']))
     tail_today = Decimal(0)
-    has_estimate = False
+    counted = set()
     for mid, u in tail.items():
         c = ledger.estimate(u)
         if c is None:
             unpriced += 1
             continue
         cost += c
-        has_estimate = True
-        fresh += fresh_amount(st, mid, last, now, ledger.estimate)
+        counted.add(mid)
         if u.stamp is not None and midnight <= u.stamp < next_midnight:
             tail_today += c
+    dated += dated_changes(st, counted, ledger.estimate)
     day = time.strftime('%Y-%m-%d', time.localtime(now))
     pid, lim = ledger.current_provider()
     today_global, cur = ledger.today_totals(pid if lim is not None else None,
@@ -1535,10 +1522,9 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
     total = _ledger_sum(cost)
     return {
         'cost': total,
-        'estimate': has_estimate,
+        'estimate': bool(counted),
         'estimated_today': bool(tail_today),
-        'fresh': fresh,
-        'recent': recent,
+        'dated': dated,
         'uncertain': bool(uncertain),
         'uncertain_n': uncertain,
         'unpriced': int(unpriced),
@@ -1593,98 +1579,129 @@ def rate(st, key, now):
 
 
 # ── 本轮花费（12-16 用户裁定，取代 $/h；docs/DECISIONS.md「费用胶囊：本轮花费」）──────────────
-# 断点里的可选键 st['turn']（不升 STATE_V：读不出按没有）：从用户发出当前提问起累计的花费。
-#   id 提问 ID（stdin 的 prompt_id，首次提问前没有）  base 本轮起点金额（None = 中途接手、无法归属）
-#   last 上次见到的金额  t 上次采样时刻  ep 金额口径（stdin / ledger / 本地计价键，变了就丢掉记录）
-#   recent 账本里时间戳落在采样前 TURN_LAG 秒内、已计入 last 的金额（下一轮的区间还会扫到，要从 fresh 里扣掉）
-#   rise 本轮花费最近一次上涨的采样时刻（可选键：1.7.0 的记录没有；主栏据此让正在花钱的会话亮起来）
-#   last_up / last_un 上次见到的未定价 / 不确定消息数  base_up / base_un 本轮起点时的计数
 TURN_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
-TURN_AMOUNT = re.compile(r'-?[0-9]{1,13}(\.[0-9]{1,40})?')
 TURN_MAX = Decimal(10) ** 12                 # 金额上界：超过的不是可信的美元数
 TURN_Q = Decimal('0.000000000001')           # 断点里的金额保留 12 位小数
-TURN_LAG = 5                                 # 日志行从生成到能读到的最长延迟（秒），见 turn_since
-TURN_KEYS = {'id', 'base', 'last', 'recent', 't', 'ep', 'last_up', 'last_un', 'base_up', 'base_un'}
+TURN_LAG = 5                                 # 日志行从生成到能读到的最长延迟（秒），见 Turn
 
 
-def turn_amount(text):
-    """断点里的金额文本 → Decimal；形状不对或超界返回 None。"""
-    if not (isinstance(text, str) and TURN_AMOUNT.fullmatch(text)):
-        return None
-    value = Decimal(text)
-    return value if abs(value) < TURN_MAX else None
+class Turn:
+    """本轮花费：从用户发出当前提问起累计的花费 = 当前会话金额 − 本轮起点金额。
 
-
-def valid_turn(r):
-    """st['turn'] 的结构校验：认不出就按没有（磁盘数据不可信，约束 9）。"""
-    return (isinstance(r, dict) and r.keys() | {'rise'} == TURN_KEYS | {'rise'}
-            and num(r.get('rise', 0)) and 0 <= r.get('rise', 0) < TOK_MAX
-            and (r['id'] is None or (isinstance(r['id'], str) and TURN_ID.fullmatch(r['id'])))
-            and (r['base'] is None or turn_amount(r['base']) is not None)
-            and turn_amount(r['last']) is not None and turn_amount(r['recent']) is not None
-            and num(r['t']) and 0 <= r['t'] < TOK_MAX
-            and isinstance(r['ep'], str) and 0 < len(r['ep']) <= 128 and utf8_ok(r['ep'])
-            and all(nn_int(r[k]) and r[k] < TOK_MAX for k in ('last_up', 'last_un', 'base_up', 'base_un')))
-
-
-def turn_since(st, default=None):
-    """本次采样区间的起点（整数秒）= 上次采样时刻再往前 TURN_LAG 秒；没有可用记录返回 default。
-    日志行的时间戳早于它落盘的时刻：正好夹在上次读日志与上次采样之间的响应，不留余量会被当成历史补记、漏出本轮。"""
-    r = st.get('turn')
-    return max(0, int(r['t']) - TURN_LAG) if valid_turn(r) else default
-
-
-def turn_update(st, pid, cur, epoch, now, fresh=None, unpriced=0, uncertain=0, recent=Decimal(0)):
-    """更新 st['turn'] 并返回本轮花费（Decimal）；本轮没有可信的差额时返回 None（隐藏）。
-    cur = 当前会话金额；fresh = 其中本次采样区间内新发生的部分（账本 / 本地计价才有，stdin 费用没有）；
-    unpriced / uncertain = 当前未定价 / 不确定的消息数。规则：
-      - 见到新的 prompt_id：起点 = 上次见到的金额（不是当前金额：没设 refreshInterval 时第一帧已含首个响应的花费）。
-      - 没有旧记录：当前没有 prompt_id 就记下金额；有 prompt_id 时只有当前金额为 0 才能以 0 为起点，
-        否则本轮不显示、等下一次提问（中途接手的会话无法归属）。
+    起点：
+      - 见到新的提问 ID（stdin 的 prompt_id）：起点 = 上次见到的金额，不是当前金额（没设 refreshInterval 时
+        第一帧已含首个响应的花费）。
+      - 没有旧记录（金额口径变了也一样，旧记录作废）：当前没有提问 ID 就记下金额；有提问 ID 时只有当前金额
+        为 0 才能以 0 为起点，否则本轮不显示、等下一次提问（中途接手的会话无法归属）。
       - 金额回落（重启后重算）：起点随之平移，已算出的本轮花费不变。
-      - 历史补记、调价（cur − fresh 高于上次金额的部分）：平移起点，不算进本轮。
-      - 口径 ep 变了：丢掉记录。
-      - 本轮新增的未定价 / 不确定消息：隐藏（差额偏低）；以前就有的不影响。
-    没有 prompt_id 的记录不显示（不知道从哪一问算起）。"""
-    if not (cur.is_finite() and 0 <= cur < TURN_MAX):
-        return None
-    cur = cur.quantize(TURN_Q)
-    if fresh is not None:
-        fresh = fresh.quantize(TURN_Q)
-    rec = st.get('turn')
-    rise = 0
-    if not valid_turn(rec) or rec['ep'] != epoch:
-        if pid is None:
-            base, bu, bc = cur, unpriced, uncertain
-        elif cur == 0:
-            base, bu, bc = Decimal(0), 0, 0
+      - 历史补记、调价（总额 − 本区间内新发生的，高于上次金额的部分）：平移起点，不算进本轮。
+    本区间 = 上次采样时刻（取整秒）再往前 TURN_LAG 秒 → 现在，两端都含；第一次采样是现在往前 TURN_LAG 秒。
+    日志行的时间戳早于落盘：不留余量，夹在上次读日志与上次采样之间的响应会被当成历史补记、漏出本轮。
+    相邻区间因此重叠：账本行每轮会重新读到，上次已计入的合计扣掉（下限 0）；消息变动每条只记一次，结算后
+    丢掉时刻不晚于 now 的。同一条消息在本区间内的变动先合计再取下限 0（中间块比完成块贵时是负的）。
+    隐藏：本轮新增了未定价 / 不确定的消息（差额偏低；以前就有的不影响）；记录没有提问 ID（不知道从哪一问
+    算起）。
+
+    记录在 st['turn']（没有就是还没采过样），直接改 st，随断点落盘：
+      id 提问 ID  base 起点金额（None = 无法归属）  last 上次见到的金额  t 上次采样时刻  ep 金额口径
+      recent 账本行里时刻落在采样前 TURN_LAG 秒内、已计入 last 的合计
+      rise 本轮花费最近一次上涨的采样时刻（0 = 没涨过；主栏据此让正在花钱的会话亮起来）
+      last_up / last_un 上次见到的未定价 / 不确定消息数  base_up / base_un 本轮起点时的计数
+      changes {mid: [[时刻, 改前, 改后], …]}：还没结算的消息变动，改前 / 改后是 Usage 去掉 mid（原先没有记录为 None）
+    """
+
+    def __init__(self, st):
+        self.st = st
+
+    @property
+    def id(self):
+        return self.st.get('turn', {}).get('id')
+
+    @property
+    def rise(self):
+        return self.st.get('turn', {}).get('rise', 0)
+
+    @staticmethod
+    def _since(t):
+        return max(0, int(t) - TURN_LAG)
+
+    def saw(self, mid, stamp, before, after):
+        """扫描本会话日志时，一条消息的一次变动（State.add 给出的改前、改后）。还没采过样（没有区间起点）、
+        没有 ID 或时刻、早于本区间、计价内容没变的不记。"""
+        record = self.st.get('turn')
+        if (record is None or not mid or stamp is None or stamp < self._since(record['t'])
+                or charged_row(before) == charged_row(after)):
+            return
+        # 记每次变动的改前、改后，而不是消息的总额：追平扫描会把旧变动和新变动混在一起，同一条消息也是如此
+        record['changes'].setdefault(mid, []).append(
+            [stamp, None if before is None else list(before[1:]), list(after[1:])])
+
+    def changes(self):
+        """在案的变动，逐条 (mid, 时刻, 改前 Usage | None, 改后 Usage)，交给账本计价。"""
+        for mid, entries in self.st.get('turn', {}).get('changes', {}).items():
+            for stamp, before, after in entries:
+                yield mid, stamp, None if before is None else Usage(mid, *before), Usage(mid, *after)
+
+    def settle(self, pid, source, now, total, dated=None, unpriced=0, uncertain=0):
+        """记下一次采样 → 本轮花费（Decimal）；没有可信的差额返回 None（隐藏）。
+        total 是当前会话金额（不是可信的美元数时不动记录），source 是它的口径，unpriced / uncertain 是当前
+        未定价 / 不确定的消息数。dated 是带时间的花费 [(mid | None, 时刻, 金额)]：mid 为 None 是账本行，
+        否则是一条未入账消息的一次变动（可为负）；整个为 None 表示只有总额（stdin 费用），差额全算本轮。"""
+        if not (total.is_finite() and 0 <= total < TURN_MAX):
+            return None
+        total = total.quantize(TURN_Q)
+        old = self.st.get('turn')
+        rec = old if old and old['ep'] == source else None
+        since = self._since(rec['t'] if rec else now)
+        fresh, recent = None, Decimal(0)
+        if dated is not None:
+            rows, messages = Decimal(0), defaultdict(Decimal)
+            for mid, stamp, amount in dated:
+                if since <= stamp <= now:
+                    if mid is not None:
+                        messages[mid] += amount
+                        continue
+                    rows += amount
+                    if stamp >= int(now) - TURN_LAG:
+                        recent += amount
+            if rec:
+                rows = max(Decimal(0), rows - Decimal(rec['recent']))
+            fresh = (rows + sum(max(Decimal(0), v) for v in messages.values())).quantize(TURN_Q)
+        rise = 0
+        if rec is None:
+            if pid is None:
+                base, bu, bc = total, unpriced, uncertain
+            elif total == 0:
+                base, bu, bc = Decimal(0), 0, 0
+            else:
+                base, bu, bc = None, 0, 0
+            ident = pid
         else:
-            base, bu, bc = None, 0, 0
-        ident = pid
-    else:
-        last = turn_amount(rec['last'])
-        base = None if rec['base'] is None else turn_amount(rec['base'])
-        if cur < last:                           # 重启后重算：起点跟着掉，已算出的本轮花费不变
-            if base is not None:
-                base -= last - cur
-            last = cur
-        if fresh is not None and (cur - fresh) > last:     # 历史补记 / 调价：不算进本轮
-            bump = (cur - fresh) - last
-            last += bump
-            if base is not None:
-                base += bump
-        if pid is not None and pid != rec['id']:           # 新的提问：从上次见到的金额算起
-            base, bu, bc = last, min(rec['last_up'], unpriced), min(rec['last_un'], uncertain)
-        else:
-            bu, bc = min(rec['base_up'], unpriced), min(rec['base_un'], uncertain)
-        ident = pid if pid is not None else rec['id']
-        rise = now if cur > last else rec.get('rise', 0)
-    st['turn'] = {'id': ident, 'base': None if base is None else format(base, 'f'), 'last': format(cur, 'f'),
-                  'recent': format(recent.quantize(TURN_Q), 'f'), 't': now, 'ep': epoch, 'last_up': unpriced, 'last_un': uncertain, 'base_up': bu, 'base_un': bc,
-                  'rise': rise}
-    if ident is None or base is None or unpriced > bu or uncertain > bc or cur < base:
-        return None
-    return cur - base
+            last = Decimal(rec['last'])
+            base = None if rec['base'] is None else Decimal(rec['base'])
+            if total < last:                         # 重启后重算：起点跟着掉
+                if base is not None:
+                    base -= last - total
+                last = total
+            if fresh is not None and (total - fresh) > last:       # 历史补记 / 调价
+                bump = (total - fresh) - last
+                last += bump
+                if base is not None:
+                    base += bump
+            if pid is not None and pid != rec['id']:           # 新的提问：从上次见到的金额算起
+                base, bu, bc = last, min(rec['last_up'], unpriced), min(rec['last_un'], uncertain)
+            else:
+                bu, bc = min(rec['base_up'], unpriced), min(rec['base_un'], uncertain)
+            ident = pid if pid is not None else rec['id']
+            rise = now if total > last else rec['rise']
+        changes = {mid: [e for e in entries if e[0] > now] for mid, entries in (old['changes'] if old else {}).items()}
+        self.st['turn'] = {'id': ident, 'base': None if base is None else format(base, 'f'),
+                           'last': format(total, 'f'), 'recent': format(recent.quantize(TURN_Q), 'f'), 't': now,
+                           'ep': source, 'last_up': unpriced, 'last_un': uncertain, 'base_up': bu, 'base_un': bc,
+                           'rise': rise, 'changes': {mid: e for mid, e in changes.items() if e}}
+        if ident is None or base is None or unpriced > bu or uncertain > bc or total < base:
+            return None
+        return total - base
 
 
 def hit_totals(st):
@@ -2177,19 +2194,12 @@ def main():
             relay = None
     pid = kv.get('pid')
     pid = pid if pid and TURN_ID.fullmatch(pid) else None
-    turn = None                                # 本轮花费；没有可信的差额就不输出
+    turn, spent = Turn(st), None               # 本轮花费；没有可信的差额就不输出
     if relay:
-        # 历史账单补记、价格修正不属于本轮：fresh 只含本次采样区间内新发生的部分
-        epoch = local or 'ledger'
-        turn = turn_update(st, pid, Decimal(str(relay['cost'])), epoch, now, relay['fresh'],
-                           relay['unpriced'], relay['uncertain_n'], relay.get('recent', Decimal(0)))
+        source = local or 'ccswitch'           # 金额口径：本轮花费与 rsource 用同一个词
+        spent = turn.settle(pid, source, now, relay['cost'], relay['dated'], relay['unpriced'], relay['uncertain_n'])
         if local and relay['partial']:
             st['trk'].pop('day', None)
-        # 本轮已追平并计入追踪器：早于本轮的修正时刻不会再落进下一轮的区间
-        if 'cost_changes' in st:
-            changes = {k: [entry for entry in entries if entry[0] > now]
-                       for k, entries in st['cost_changes'].items()}
-            st['cost_changes'] = {k: entries for k, entries in changes.items() if entries}
         if relay['limit'] is not None and relay['today_cur'] is not None:
             # 供应商切换 = 新窗口：epoch 带上 provider_id，避免把两家的速率混在一起
             # 今日按类别汇总时，类别变了就是另一个总体：epoch 带上类别，不把两类的差额当增速
@@ -2197,7 +2207,7 @@ def main():
                   epoch=f"{int(midnight)}:{local or relay['provider_id']}"
                         + (f":{relay['category']}" if relay.get('category') else ''))
     elif cost is not None and not (relay_path or local):          # 中转站模式下不改喂 stdin 费用（口径不同）
-        turn = turn_update(st, pid, Decimal(str(cost)), 'stdin', now)
+        spent = turn.settle(pid, 'stdin', now, Decimal(str(cost)))
     spv = kv.get('sp', '').split(',')
     sp = None
     if len(spv) == 3 and spv[2] in SP_WINDOW:
@@ -2216,9 +2226,9 @@ def main():
     if not caught_up:
         return                                 # 未追平不出数（约束 2）
     d = {'in': fmt(st['in'] + st['cw'] + st['cr']), 'out': fmt(st['out']),
-         'turn': ledger_amount(turn) if turn is not None else '-',
-         'turnat': str(int(st['turn']['rise'])) if turn else '-',
-         'turnid': st['turn']['id'] if turn is not None else '-', 'comp': str(st['comp'])}
+         'turn': ledger_amount(spent) if spent is not None else '-',
+         'turnat': str(int(turn.rise)) if spent else '-',
+         'turnid': turn.id if spent is not None else '-', 'comp': str(st['comp'])}
     for k in ('q5', 'q7'):
         if k not in quota or quota[k][1] <= now:
             d[k + 'lv'] = d[k + 'out'] = d[k + 'reset'] = '-'
@@ -2240,7 +2250,7 @@ def main():
     d['rglobal'] = ledger_amount(relay['today_global']) if relay and relay['today_global'] is not None else '-'
     d['runcertain'] = '1' if relay and relay['uncertain'] else '-'
     if relay:
-        d['rsource'] = local or 'ccswitch'
+        d['rsource'] = source
         d['rest'] = 'estimate' if local else ('mixed' if relay['estimate'] else 'ledger')
         d['rgest'] = 'estimate' if local or relay['estimated_today'] else 'ledger'
         if local:

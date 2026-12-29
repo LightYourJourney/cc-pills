@@ -273,6 +273,13 @@ class Accounting(fixtures.Base):
         self.proxy('late', age=7200, amount='2')
         self.assertEqual((first['turn'], self.read_turn('b')['turn']), ('1.0000', '1.0000'))
 
+    def test_rows_in_the_margin_of_the_first_sample_are_not_new_spend(self):
+        """第一次采样就记下前 5 秒内已计入的账本行：下一轮区间还会扫到它，不扣掉的话同额的历史补记会漏进本轮。"""
+        self.proxy('r1', age=self.now - int(time.time()) + 1, amount='1')
+        self.read_turn('a')
+        self.proxy('late', age=7200, amount='2')
+        self.assertEqual(self.read_turn('b')['turn'], '0.0000')
+
     def test_rotating_history_and_duplicate_across_files(self):
         self.write('a.jsonl', [self.row('one'), ' '*300000, self.row('two')])
         self.assertEqual(self.read()['msgs'], '2')
@@ -1153,6 +1160,24 @@ class LocalAccounting(fixtures.Base):
         self.append_row('m2', stamp=int(time.time()) - 2)              # 时间戳早于上次采样，上次却没读到
         self.assertEqual(self.local('pid=b')['turn'], '4.0000')
 
+    def test_changes_survive_a_scan_spread_over_several_refreshes(self):
+        """一轮扫不完时中途落盘：已扫到的变动（主日志与子任务日志的）要留到追平那一轮结算，丢了会被当成历史补记。"""
+        self.local('pid=a')
+        for mid in ('m2', 'm3'):
+            self.append_row(mid)
+        self.write('cfg/projects/a/main/subagents/agent-x.jsonl', [self.row('m4', stamp=int(time.time()))])
+        argv = [fixtures.PATH, self.tp, 'test', 'local=local', 'budget=15', 'pid=b']
+        runs = 0
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(self.t, 'MAX_CHUNK', 500), mock.patch.object(self.t, 'TIME_BUDGET', 1e-9), \
+                mock.patch.object(self.t, 'emit') as emit:
+            while not emit.called and runs < 20:
+                self.t.main()
+                runs += 1
+        self.assertGreater(runs, 2, '夹具前提：分好几轮才追平')
+        result = dict(item.split('=', 1) for item in emit.call_args.args[0])
+        self.assertEqual(result['turn'], '12.0000')
+
     def append_row(self, mid, unstamped=False, **kw):
         """追加一条「刚刚」的消息：时间戳取当前时刻（self.now 是 setUp 的时刻，跨秒后会落在上次采样之前，
         被当成补记而不是本轮的新花费）；unstamped = 时间戳写成 unknown（不确定的消息）。"""
@@ -1631,7 +1656,7 @@ class LocalAccounting(fixtures.Base):
         self.local()
         result = self.run_tok(self.tp, 'test', 'relay=' + db)
         self.assertIn('rsource=ccswitch', result.stdout)
-        self.assertEqual(self.state('test')['turn']['ep'], 'ledger')
+        self.assertEqual(self.state('test')['turn']['ep'], 'ccswitch')
         self.assertEqual(self.local()['rcost'], '4.0000')
         self.assertEqual(self.state('test')['turn']['ep'], 'local')
 
