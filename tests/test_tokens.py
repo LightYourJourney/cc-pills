@@ -1,5 +1,4 @@
 """statusline-tokens.py 单元测试：计数去重、追踪器、节奏分级、花费限额、中转站对账。"""
-from collections import OrderedDict
 import contextlib
 from decimal import Decimal
 import fcntl
@@ -63,7 +62,11 @@ class Base(unittest.TestCase):
 
     def state(self, sid):
         """会话断点：大文件与每轮都变的小文件（claude-sl-vol-*）合并后的内容。"""
-        return dict(self.t.read_checkpoint(os.path.join(self.d, f'claude-statusline-{sid}.json')))
+        return dict(self.t.load_checkpoint(os.path.join(self.d, f'claude-statusline-{sid}.json')))
+
+    def put_state(self, sid, st):
+        """把改过的断点按本程序的写法存回去（带摘要，下一轮会认）。"""
+        self.t.save(os.path.join(self.d, f'claude-statusline-{sid}.json'), st)
 
     def write(self, name, lines):
         p = os.path.join(self.d, name)
@@ -164,21 +167,6 @@ class Counting(Base):
             self.assertTrue(out, '超大整数让整个会话不出数')
             self.assertEqual([out[IDX['in']], out[IDX['out']]], ['20', '40'], '超大整数应按 0 计')
 
-    def test_poisoned_state_with_huge_totals_triggers_rescan(self):
-        """磁盘上已落盘的毒状态（累计量 10^400）必须被 valid_state 判无效、整体重扫；
-        认了它则每轮都在 fmt 里抛 OverflowError，追加正常行也不会再出数。"""
-        tp = self.write('poison.jsonl', [line('a', 10, 5, 'end_turn'), line('b', 20, 7, 'end_turn')])
-        self.assertEqual(self.fields(self.run_tok(tp, 'pz').stdout)[IDX['in']], '30')
-        p = os.path.join(self.d, 'claude-statusline-pz.json')
-        with open(p) as f:
-            st = json.load(f)
-        st['in'] = 10 ** 400
-        with open(p, 'w') as f:
-            json.dump(st, f)
-        out = self.fields(self.run_tok(tp, 'pz').stdout)
-        self.assertTrue(out, '毒状态让会话永久不出数')
-        self.assertEqual([out[IDX['in']], out[IDX['out']]], ['30', '12'], '毒状态没有被判无效重扫')
-
     def test_unforeseen_extraction_error_drops_only_that_line(self):
         """字段守卫之外的意外（将来新加字段漏了守卫）只丢那一行：不能让异常逃出 scan_chunk，
         也不能留下改了一半的状态。用会抛异常的 nonneg / parse_ts 模拟漏掉的守卫。"""
@@ -198,27 +186,36 @@ class Counting(Base):
             return orig_ts(s)
         self.t.nonneg, self.t.parse_ts = nn, pts
         try:
-            for track_unl in (False, True):
-                st = json.loads(json.dumps(self.t.EMPTY))
+            for priced in (False, True):
+                st = self.t.new_state()
                 fs = {'off': 0, 'fp': 0}
-                self.t.scan_chunk(tp, fs, st, OrderedDict(), True, track_unl)
+                self.t.scan_chunk(tp, fs, st, True, priced)
                 self.assertEqual(fs['off'], os.path.getsize(tp), '被丢的行也要推进游标')
                 # 中转站模式下 m3 的时间戳也要取，所以只有它被丢；普通模式只丢 m1
-                self.assertEqual((fs['last_id'], fs['msgs']), ('m2', 1) if track_unl else ('m3', 2),
+                self.assertEqual([u.mid for u in st.messages()], ['m2'] if priced else ['m2', 'm3'],
                                  '被丢的行不能留在状态里')
-                self.assertEqual((st['in'], st['out']), (20, 40) if track_unl else (25, 45), track_unl)
-                self.assertEqual(sorted(st['unl']), ['m2'] if track_unl else [])
+                self.assertEqual((st['in'], st['out']), (20, 40) if priced else (25, 45), priced)
         finally:
             self.t.nonneg, self.t.parse_ts = orig_nn, orig_ts
 
-    def test_zero_usage_message_is_not_queued_for_ledger(self):
-        """零用量的合成消息（usage 全 0）不进未入账集合：它没有任何花费可算，进去也只是占位。"""
-        ts = '2026-10-28T06:00:00Z'
-        tp = self.write('z0.jsonl', [line('m0', 0, 0, 'end_turn', ts=ts), line('m1', 10, 1, 'end_turn', ts=ts)])
-        st = json.loads(json.dumps(self.t.EMPTY))
-        self.t.scan_chunk(tp, {'off': 0, 'fp': 0}, st, OrderedDict(), True, True)
-        self.assertEqual(sorted(st['unl']), ['m1'])
-        self.assertEqual((st['in'], st['out']), (10, 1), '零用量的行仍要计入消息数等统计')
+    def test_zero_usage_message_is_not_priced(self):
+        """零用量的合成消息（usage 全 0）没有任何花费可算：查不到价也不记未计价，消息数照记。"""
+        zero = json.loads(line('m0', 0, 0, 'end_turn', ts=iso_utc(int(time.time()))))
+        zero['message']['model'] = 'mystery-9'
+        tp = self.write('z0.jsonl', [json.dumps(zero), line('m1', 10, 1, 'end_turn', ts=zero['timestamp'])])
+        out = self.run_tok(tp, 'z0', 'local=local', 'data=' + os.path.join(self.d, 'usage'))
+        kv = dict(l.split('=', 1) for l in out.stdout.splitlines())
+        self.assertEqual((kv['runpriced'], kv['msgs'], kv['in']), ('0', '2', '10'))
+        db = Relay.make_db(self, int(time.time()))             # 中转站模式同样不拿它对账、估价
+        only = self.write('z1.jsonl', [json.dumps(zero)])
+        out = self.fields(self.run_tok(only, 'r1', f'relay={db}').stdout)
+        self.assertEqual((out[IDX['runpriced']], out[IDX['rest']]), ('0', 'ledger'))
+
+    def test_completed_block_beats_a_larger_interim_one(self):
+        tp = self.write('done.jsonl', [line('m', 10, 300, None), line('m', 20, 100, 'end_turn'),
+                                       line('m', 30, 900, None)])
+        out = self.fields(self.run_tok(tp, 'done').stdout)
+        self.assertEqual((out[IDX['in']], out[IDX['out']]), ('20', '100'))
 
     def test_compact_counts_main_conversation_only(self):
         """compact 次数只算主对话、非 sidechain：主文件里 isSidechain=true 的行与 subagent 文件
@@ -241,9 +238,9 @@ class Counting(Base):
         tp = self.write('big.jsonl', ['x' * 1000 + line('bogus', 777, 888, 'end_turn'), good])
         self.assertLess(len(good), 500, '夹具前提：普通行短于一片，才能被正常读到')
         self.t.MAX_CHUNK = 500
-        st, fs = json.loads(json.dumps(self.t.EMPTY)), {'off': 0, 'fp': 0}
+        st, fs = self.t.new_state(), {'off': 0, 'fp': 0}
         for _ in range(10):
-            if self.t.scan_chunk(tp, fs, st, OrderedDict(), True, False):
+            if self.t.scan_chunk(tp, fs, st, True, False):
                 break
         self.assertGreater(fs['off'], 0, '超长行所在的那一片被反复重读，游标没有前进')
         self.assertEqual(fs['off'], os.path.getsize(tp))
@@ -346,135 +343,6 @@ class Counting(Base):
         out = self.fields(self.run_tok(tp, 'c7').stdout)
         self.assertEqual(out[IDX['msgs']], '4', '主对话 3 条（a 的三行只算一次）+ subagent 1 条')
 
-    def test_partial_file_checkpoint_restores_message_count(self):
-        tp = self.write('msgs.jsonl', [line('a', 10, 1, 'end_turn')])
-        for missing in ('msgs', 'last_id'):
-            with self.subTest(missing=missing):
-                sid = missing.replace('_', '-')
-                self.run_tok(tp, sid)
-                state = self.state(sid)
-                del state['files'][tp][missing]
-                with open(os.path.join(self.d, f'claude-statusline-{sid}.json'), 'w') as f:
-                    json.dump(state, f)
-                with open(tp, 'a') as f:
-                    f.write(line('a', 10, 2, 'end_turn') + '\n')
-                out = self.fields(self.run_tok(tp, sid).stdout)
-                self.assertEqual(out[IDX['msgs']], '1')
-
-    def test_old_state_version_rescans_message_count(self):
-        """状态版本升级后必须整体重扫，否则消息数只从升级那一刻起算（线上曾显示 1）。"""
-        tp = self.write('v.jsonl', [line('a', 1, 1, 'end_turn'), line('b', 1, 1, 'end_turn')])
-        self.run_tok(tp, 'v1')
-        state = self.state('v1')
-        state['v'] -= 1
-        state['files'][tp]['msgs'] = 1  # 保留正确的游标、文件身份和指纹，只有版本会触发重扫
-        with open(os.path.join(self.d, 'claude-statusline-v1.json'), 'w') as f:
-            json.dump(state, f)
-        self.assertEqual(self.fields(self.run_tok(tp, 'v1').stdout)[IDX['msgs']], '2')
-
-    def test_broken_state_shape_rescans_instead_of_stalling(self):
-        """状态结构坏掉时整份丢弃重扫。此前只查版本号，坏形状会让助手每轮抛异常：
-        同步路径只看到「助手没有输出」，该会话永久不出数，且没有任何提示。"""
-        tp = self.write('b.jsonl', [line('a', 10, 5, 'end_turn'), line('b', 20, 7, 'end_turn')])
-        self.assertEqual(self.fields(self.run_tok(tp, 'b0').stdout)[IDX['in']], '30')
-        cases = [('files', []), ('pend', [['x', [1, 2]]]), ('trk', [1]),
-                 ('trk', {'q5': {'ew': 0.0, 'lt': 0, 't0': 0}}),   # 缺 lv
-                 ('trk', {'q5': {'ew': 0.0, 'lt': 10, 'lv': 1.0, 't0': 100}}),   # lt < t0
-                 ('in', 'abc'), ('in', float('nan')),
-                 ('files', {tp: {'off': -1, 'fp': 0}}),
-                 ('files', {tp: {'off': 0, 'fp': 0, 'msgs': 'bad'}}),
-                 ('unl', {'m': [1, 2]}), ('unl', {'m': [None, 1, 1, 0, 0, 0, 0, 0]}),
-                 ('ledger_db', 123)]
-        for i, (k, v) in enumerate(cases):
-            sid = f'b{i + 1}'
-            self.fields(self.run_tok(tp, sid).stdout)             # 先写出合法状态
-            p = os.path.join(self.d, f'claude-statusline-{sid}.json')
-            with open(p) as f:
-                st = json.load(f)
-            st[k] = v
-            with open(p, 'w') as f:
-                json.dump(st, f)
-            out = self.fields(self.run_tok(tp, sid).stdout)
-            self.assertEqual(out[IDX['in']], '30', f'{k}={v!r} 应触发整份重扫')
-
-    def test_valid_state_rejects_unbounded_token_values(self):
-        """累计量与 pend / unl 里的 token 列都要有上界：只拦累计量时，磁盘上一份带 10^400
-        的状态仍会被认下，下一轮在 fmt 或 sqlite 绑定处抛异常，同样永久不出数。"""
-        base = json.loads(json.dumps(self.t.EMPTY))
-        self.assertTrue(self.t.valid_state(base), '前提：空白状态是合法的')
-        huge = 10 ** 400
-        patches = [('累计量', {'in': huge}),
-                   ('pend', {'pend': [['m', [[huge, 0, 0, 0, 0], True]]]}),
-                   ('unl', {'unl': {'m': ['claude-opus-5-5', huge, 0, 0, 0, 0, 0.0, 0]}})]
-        for why, patch in patches:
-            st = json.loads(json.dumps(base))
-            st.update(patch)
-            self.assertFalse(self.t.valid_state(st), f'{why} 的超大 token 值没有被判无效')
-
-    def test_inconsistent_pending_checkpoint_rescans_before_final_chunk(self):
-        for damage in ('stop', 'sum', 'duplicate'):
-            with self.subTest(damage=damage):
-                tp = self.write(damage + '.jsonl', [line('a', 10, 3, None)])
-                self.run_tok(tp, damage)
-                st = self.state(damage)
-                entry = st['pend'][0]
-                if damage == 'stop':
-                    entry[1][1] = 'false'
-                elif damage == 'sum':
-                    entry[1][0][0] = 99
-                else:
-                    st['pend'].append(['a', [[3, 2, 0, 0, 0], False]])
-                with open(os.path.join(self.d, f'claude-statusline-{damage}.json'), 'w') as f:
-                    json.dump(st, f)
-                with open(tp, 'a') as f:
-                    f.write(line('a', 10, 5, 'end_turn') + '\n')
-                out = self.fields(self.run_tok(tp, damage).stdout)
-                self.assertEqual([out[IDX[k]] for k in ('in', 'out', 'msgs')], ['10', '5', '1'])
-
-    def test_valid_state_rejects_surrogate_unl_keys_and_models(self):
-        """旧版可能把孤立代理项写进 unl。状态里遇到它要整份丢弃重扫：认下来后查账时绑定
-        sqlite 会抛 UnicodeEncodeError，每轮都从同一个毒状态失败。"""
-        good = ['claude-opus-5-5', 0, 0, 0, 0, 0, 0.0, 0]
-        base = json.loads(json.dumps(self.t.EMPTY))
-        for why, unl in (('message id', {'m\ud800': good}),
-                         ('model', {'m': ['model\ud800'] + good[1:]})):
-            st = json.loads(json.dumps(base))
-            st['unl'] = unl
-            self.assertFalse(self.t.valid_state(st), f'unl 的{why}含孤立代理项，却没被判无效')
-
-    def test_valid_state_requires_message_count_and_last_id_to_agree(self):
-        """每个文件的新身份计数与 last_id 成对，所有文件合计应等于身份索引大小。"""
-        def with_file(msgs, last_id):
-            st = json.loads(json.dumps(self.t.EMPTY))
-            st['files'] = {'/t.jsonl': {'off': 0, 'fp': 0, 'msgs': msgs, 'last_id': last_id}}
-            st['pend'] = [[mid, [[0, 0, 0, 0, 0], False]] for mid in ('b', 'a')[:msgs]]
-            return st
-        for msgs, last_id in ((0, None), (2, 'a')):
-            self.assertTrue(self.t.valid_state(with_file(msgs, last_id)), '前提：成对的写法是合法的')
-        damaged = with_file(2, 'a')
-        damaged['pend'].pop()
-        self.assertFalse(self.t.valid_state(damaged))
-        for msgs, last_id in ((0, 'a'), (1, None), (1, ''), (1, 7)):
-            self.assertFalse(self.t.valid_state(with_file(msgs, last_id)), (msgs, last_id))
-
-    def test_valid_state_rejects_duplicate_pending_ids_even_when_all_zero(self):
-        """去重表里同一个 id 出现两次不是本程序写出的形状。用全零的重复项：用量非零时会先被
-        「队列合计 ≤ 累计量」挡住，看不出重复 id 这一条有没有在查。"""
-        zero = [[0, 0, 0, 0, 0], False]
-        st = json.loads(json.dumps(self.t.EMPTY))
-        st['pend'] = [['a', zero]]
-        self.assertTrue(self.t.valid_state(st), '前提：单个全零项是合法的')
-        st['pend'] = [['a', zero], ['a', zero]]
-        self.assertFalse(self.t.valid_state(st), '重复的 message.id 没有被判无效')
-
-    def test_valid_state_rejects_pending_queue_longer_than_the_cap(self):
-        zero = [[0, 0, 0, 0, 0], False]
-        st = json.loads(json.dumps(self.t.EMPTY))
-        st['pend'] = [[f'm{i}', zero] for i in range(self.t.PEND_KEEP)]
-        self.assertTrue(self.t.valid_state(st), '前提：正好 PEND_KEEP 项是合法的')
-        st['pend'].append(['extra', zero])
-        self.assertFalse(self.t.valid_state(st), '去重表超过 FIFO 上限却没有被判无效')
-
     def test_time_budget_shared_across_files(self):
         tp = self.write('e.jsonl', [line('m1', 1, 1, 'end_turn')])
         for i in range(6):
@@ -503,13 +371,13 @@ class Counting(Base):
         合法」的状态时绝不能读——否则紧跟链接就会把别人写好的累计数（这里是 777777）
         当成自己的会话统计显示出来。"""
         tp = self.write('sl.jsonl', [line('m1', 10, 5, 'end_turn')])
-        off = os.path.getsize(tp)
-        decoy = dict(self.t.EMPTY, files={tp: {'off': off, 'fp': self.t.tail_fp(tp, off),
-                                               'last_id': 'm1', 'msgs': 1}})
+        self.run_tok(tp, 'src')
+        decoy = self.state('src')
         decoy.update({'in': 777777, 'out': 888888})
         real = os.path.join(self.d, 'decoy.json')
-        with open(real, 'w') as f:
-            json.dump(decoy, f)                       # 状态版本与指纹都对：只靠 O_NOFOLLOW 才拦得住
+        self.t.save(real, decoy)                      # 摘要、版本与指纹都对：只靠 O_NOFOLLOW 才拦得住
+        shutil.copy(real, os.path.join(self.d, 'claude-statusline-copy.json'))
+        self.assertEqual(self.fields(self.run_tok(tp, 'copy').stdout)[IDX['in']], '778k', '前提：不经链接时会认下')
         os.symlink(real, os.path.join(self.d, 'claude-statusline-sym.json'))
         out = self.fields(self.run_tok(tp, 'sym').stdout)
         self.assertEqual((out[IDX['in']], out[IDX['out']]), ('10', '5'), '跟随了符号链接的状态文件')
@@ -538,8 +406,7 @@ class Counting(Base):
         st = self.state(key)
         st['sid'] = 'c' * 200
         st['in'] = 999999                     # 认下这份断点时不重扫，就会输出这个值
-        with open(os.path.join(self.d, f'claude-statusline-{key}.json'), 'w') as f:
-            json.dump(st, f)
+        self.put_state(key, st)
         kv = dict(l.split('=', 1) for l in self.run_tok(tp, sid).stdout.splitlines())
         self.assertEqual((kv.get('in'), kv.get('sid')), ('10', sid))
 
@@ -564,7 +431,7 @@ class Counting(Base):
 
 
 class Incremental(Base):
-    """跨调用的增量扫描：游标续读、半行保留、去重表持久化、原地改写重扫、被杀只丢一片。"""
+    """跨调用的增量扫描：游标续读、半行保留、去重记录持久化、原地改写重扫、被杀只丢一片。"""
 
     def io(self, tp, sid):
         o = self.fields(self.run_tok(tp, sid).stdout)
@@ -590,53 +457,12 @@ class Incremental(Base):
         self.assertEqual(self.io(tp, 'i2'), ['30', '12', '2'])
 
     def test_dedup_survives_across_invocations(self):
-        """同一 message.id 的修正行出现在下一次调用里：靠持久化的去重表按差值修正，不重复累计。"""
+        """同一 message.id 的修正行出现在下一次调用里：靠持久化的逐条记录按差值修正，不重复累计。"""
         tp = self.write('i3.jsonl', [line('a', 10, 5, None)])
         self.assertEqual(self.io(tp, 'i3'), ['10', '5', '1'])
         with open(tp, 'a') as f:
             f.write(line('a', 10, 300, 'end_turn') + '\n')
         self.assertEqual(self.io(tp, 'i3'), ['10', '300', '1'])
-
-    def test_pend_eviction_keeps_newest_ids(self):
-        """去重表满后淘汰最旧（FIFO）：改成 LIFO 会淘汰刚插入的最新 id，新消息的重复行
-        找不到旧贡献，整份再计一次（这里输出会从 108 变成 110）。"""
-        old_keep, old_argv = self.t.PEND_KEEP, sys.argv
-        self.t.PEND_KEEP = 8
-        try:
-            # 8 条不同 id 之后第 9 条把表撑过上限，再补一条同 id、output 更大的修正行
-            rows = [line(f'm{i}', 10, 1, 'end_turn') for i in range(8)]
-            rows += [line('m8', 10, 2, 'end_turn'), line('m8', 10, 100, 'end_turn')]
-            tp = self.write('pend.jsonl', rows)
-            sys.argv = ['x', tp, 'pend']
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                self.t.main()
-            out = self.fields(buf.getvalue())
-            self.assertEqual(out[IDX['out']], '108', '最近的 id 被提前淘汰，重复行被重复计入')
-            self.assertEqual(out[IDX['msgs']], '9')
-        finally:
-            self.t.PEND_KEEP, sys.argv = old_keep, old_argv
-
-    def test_invalid_unl_rows_trigger_rescan(self):
-        """状态里 unl 行（按位置存的 8 列）形状不对要整份重扫：model 是数字、token 列是
-        字符串、时间戳是字符串都算坏形状。认下来后中转站尾部会拿它们算钱（或直接抛异常）。"""
-        tp = self.write('unlbad.jsonl', [line('a', 10, 5, 'end_turn'), line('b', 20, 7, 'end_turn')])
-        self.assertEqual(self.fields(self.run_tok(tp, 'u0').stdout)[IDX['in']], '30')
-        p = os.path.join(self.d, 'claude-statusline-u0.json')
-        good = ['claude-opus-5-5', 1, 1, 0, 0, 0, 0, 0]
-        cases = [('model 是数字', [123] + good[1:]),
-                 ('token 列是字符串', good[:1] + ['1'] + good[2:]),
-                 ('时间戳是字符串', good[:6] + ['2026-10-28T06:00:00Z'] + good[7:])]
-        for why, row in cases:
-            with open(p) as f:
-                st = json.load(f)
-            st['unl'] = {'m': row}
-            st['in'] = 999999                 # 接受坏状态时不重扫，就会输出这个值
-            with open(p, 'w') as f:
-                json.dump(st, f)
-            out = self.fields(self.run_tok(tp, 'u0').stdout)
-            self.assertTrue(out, f'{why}：坏状态让会话不出数')
-            self.assertEqual([out[IDX['in']], out[IDX['out']]], ['30', '12'], f'{why}：unl 行没有被判无效')
 
     def test_in_place_rewrite_triggers_rescan(self):
         """文件没变短但内容被原地改写（尾部指纹不符）：整体重扫，而不是从旧游标接着读。"""
@@ -672,7 +498,7 @@ class Incremental(Base):
 
     def test_idle_call_with_many_files_still_outputs(self):
         """已追平的文件不落盘。否则每个文件写一遍整份状态，文件一多就把 1 s 预算耗光：
-        排在后面的文件永远轮不到、永远不出数（实测去重表满时约 75 个文件即触发）。"""
+        排在后面的文件永远轮不到、永远不出数（实测约 75 个文件即触发）。"""
         tp = self.write('many.jsonl', [line('m', 10, 1, 'end_turn')])
         for i in range(30):
             self.write(f'many/subagents/agent-{i:02d}.jsonl', [line(f's{i}', 1, 1, 'end_turn')])
@@ -775,7 +601,7 @@ class Trackers(Base):
         st = dict(self.t.EMPTY, trk={})
         self.t.track(st, 'day', 0.0, 1000)
         self.t.track(st, 'day', 1e308, 1000.25)
-        self.assertTrue(self.t.valid_state(st))
+        self.assertTrue(math.isfinite(st['trk']['day']['ew']))
         self.assertGreater(st['trk']['day']['ew'], 0)
 
     def test_clock_rollback_after_window_start_resets_baseline(self):
@@ -1000,16 +826,6 @@ class TurnSpend(Base):
             self.assertNotIn('inf', ' '.join(out.values()).lower())
         self.assertTrue(self.t.valid_turn(self.state('tn')['turn']))
 
-    def test_old_cost_tracker_in_a_checkpoint_is_dropped(self):
-        tp = self.write('t.jsonl', [line('a', 1, 1, 'end_turn')])
-        self.go(tp, 'cost=3')
-        st = self.state('tn')
-        st['trk']['cost'] = {'ew': 0.1, 'lt': 5.0, 'lv': 3.0, 't0': 1.0, 'ep': 'stdin'}
-        with open(os.path.join(self.d, 'claude-statusline-tn.json'), 'w') as f:
-            json.dump(st, f)
-        self.go(tp, 'cost=4')
-        self.assertNotIn('cost', self.state('tn')['trk'])
-
 
 class Pace(Base):
     def seeded(self, key, now, rate):
@@ -1039,11 +855,9 @@ class Pace(Base):
             resets = now + 2 * win
             sid = 'clamp' + key
             self.run_tok(tp, sid)
-            p = os.path.join(self.d, f'claude-statusline-{sid}.json')
             st = self.state(sid)
             st['trk'][key] = dict(self.seeded(key, now, rate), ep=float(resets), lv=10.0)
-            with open(p, 'w') as f:
-                json.dump(st, f)
+            self.put_state(sid, st)
             arg = f'{key}=10,{resets}' + (',daily' if key == 'sp' else '')
             out = self.fields(self.run_tok(tp, sid, arg).stdout)
             self.assertEqual([out[IDX[key + 'lv']], out[IDX[key + 'out']]], ['ok', '-'],
@@ -1257,20 +1071,6 @@ class Format(Base):
             f.write(json.dumps(missing) + '\n')
         self.assertEqual(read_hit(), ('75.0', '75'))  # 900 / (100 + 100 + 100 + 900)
 
-    def test_incomplete_checkpoint_rebuilds_unknown_cache_reads(self):
-        row = json.loads(line('a', 100, 1, 'end_turn'))
-        del row['message']['usage']['cache_read_input_tokens']
-        tp = self.write('missing-read.jsonl', [json.dumps(row)])
-        sid = 'incomplete'
-        self.assertEqual(self.fields(self.run_tok(tp, sid).stdout)[IDX['hit']], '-')
-        state = self.state(sid)
-        del state['unknown_reads']
-        with open(os.path.join(self.d, f'claude-statusline-{sid}.json'), 'w') as f:
-            json.dump(state, f)
-        out = self.fields(self.run_tok(tp, sid).stdout)
-        self.assertEqual((out[IDX['in']], out[IDX['hit']]), ('100', '-'))
-        self.assertEqual(self.state(sid)['unknown_reads'], 1)
-
     def test_zero_read_counter_and_empty_denominator(self):
         tp = self.write('empty.jsonl', [line('m', 0, 8, 'end_turn')])
         self.assertEqual(self.fields(self.run_tok(tp, 'h').stdout)[IDX['hit']], '-')
@@ -1314,6 +1114,15 @@ class Format(Base):
         rows = [self.usage_row('a', 'end_turn', 100, 1, 0, 900), self.usage_row('b', 'end_turn', 0, 5, 0)]
         self.assertEqual(self.totals('noin', rows), ('1k', '6', '90.0', '90'))
 
+    def test_missing_input_or_write_counter_is_unknown(self):
+        """输入与缓存写入任一没上报，这条消息的分母就缺数；缓存写入没上报、其余为 0 也一样。"""
+        usage = {'input_tokens': 100, 'output_tokens': 1, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 900}
+        for key in ('input_tokens', 'cache_creation_input_tokens'):
+            with self.subTest(key):
+                row = {'type': 'assistant', 'message': {'id': 'a', 'stop_reason': 'end_turn',
+                                                        'usage': {k: v for k, v in usage.items() if k != key}}}
+                self.assertEqual(self.totals(key, [json.dumps(row)])[2:], ('-', '-'))
+
     def test_invalid_read_counter_is_unknown(self):
         """字段在但值非法（负数）与缺失同样是未知，不能按 0 读取量算出 0%。"""
         self.assertEqual(self.totals('neg', [self.usage_row('a', 'end_turn', 100, 1, 0, -5)])[2:], ('-', '-'))
@@ -1344,6 +1153,11 @@ class Format(Base):
         rows.append(self.usage_row(None, 'end_turn', 100, 1, 0))
         out = self.fields(self.run_tok(self.write('anon.jsonl', rows), 'anon').stdout)
         self.assertEqual((out[IDX['hit']], out[IDX['hitpart']]), ('-', '-'))
+
+    def test_equal_blocks_with_conflicting_counts_do_not_fill_gaps(self):
+        """同优先级的两块读数互相冲突时整块不认：连缺的读取量也不从后一块补。"""
+        rows = [self.usage_row('a', 'end_turn', 100, 5, 0), self.usage_row('a', 'end_turn', 200, 5, 0, 900)]
+        self.assertEqual(self.totals('clash', rows), ('100', '5', '-', '-'))
 
     def test_read_fill_requires_identical_usage(self):
         """补全读取量只接受其余用量相同的块：output 更小的块不是同一份用量的补全，不能顶替。"""
@@ -1442,7 +1256,6 @@ class Relay(Base):
         tp = self.write('dd.jsonl', [line('m1', 1000, 100, 'end_turn', ts=iso_utc(now - 120))])
         out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
         self.assertAlmostEqual(float(out[IDX['rcost']]), 30.0075, places=6, msg='已入账的消息又按自算尾部计了一次')
-        self.assertNotIn('m1', self.state('r1')['unl'])
 
     def test_malformed_relay_fields_do_not_stall_counting(self):
         """中转站模式多读 model 与 cache_creation 两个字段，形状不对同样只当没有：
@@ -1507,37 +1320,19 @@ class Relay(Base):
         self.assertNotEqual(out[IDX['rtoday']], '-')
         self.assertEqual(out[IDX['runpriced']], '1', '查不到价格的模型应计 1 条未计价')
 
-    def test_poisoned_unl_timestamp_is_rejected_and_ledger_survives(self):
-        """unl 行的时间戳没有上界时，10^20 能过 valid_state，随后绑定到 sqlite（去重窗口的
-        created_at BETWEEN ? AND ?）抛 OverflowError，账本每轮都在这一步失败。"""
-        now = int(time.time())
-        db = self.make_db(now)
-        tp = self.write('pts.jsonl', [line('m1', 1000, 100, 'end_turn', ts=iso_utc(now - 60))])
-        self.fields(self.run_tok(tp, 'pts', f'relay={db}').stdout)      # 先写出合法状态
-        p = os.path.join(self.d, 'claude-statusline-pts.json')
-        st = self.state('pts')
-        st['unl'] = {'m1': ['claude-opus-5-5', 1000, 100, 0, 0, 0, 10 ** 20, 0]}
-        with open(p, 'w') as f:
-            json.dump(st, f)
-        out = self.fields(self.run_tok(tp, 'pts', f'relay={db}').stdout)
-        self.assertTrue(out, '毒时间戳让会话永久不出数')
-        self.assertNotEqual(out[IDX['rcost']], '-', '毒时间戳在 sqlite 绑定处吞掉了账本')
-
     def test_delayed_proxy_replaces_estimate(self):
         """超过旧的 15 分钟阈值后仍然核对同会话的延迟账单。"""
         now = int(time.time())
         db = self.make_db(now)
         ts = now - 960
         tp = self.write('dr.jsonl', [line('m1', 1000, 100, 'end_turn', ts=iso_utc(ts))])
-        self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
-        self.assertIn('m1', self.state('r1')['unl'])
+        self.assertEqual(self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)[IDX['rcost']], '30.0075')
         c = sqlite3.connect(db)                    # 直连消息之后才补记的代理行
         c.execute("insert into proxy_request_logs values('p1', 'r1', 'B', 'claude', 'proxy', 200, ?, "
                   "1000, 100, 0, 0, '0.5')", (ts,))
         c.commit()
         c.close()
         out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
-        self.assertNotIn('m1', self.state('r1')['unl'])
         self.assertEqual(out[IDX['rcost']], '30.5000')
 
     def test_lone_surrogate_message_id_does_not_break_ledger(self):
@@ -1580,7 +1375,6 @@ class Relay(Base):
         out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
         self.assertAlmostEqual(float(out[IDX['rcost']]), 30 + (1000 * 5 + 100 * 25) / 1e6, places=6,
                                msg='非 2xx 的代理行把消息顶替成了已入账')
-        self.assertIn('m1', self.state('r1')['unl'])
 
     def test_find_pricing_rejects_nonfinite_and_negative_prices(self):
         """价格表里的 inf / 负价不能当成报价：inf 会把会话费用变成 inf，负价会凭空减少。"""
@@ -1598,7 +1392,7 @@ class Relay(Base):
         finally:
             conn.close()
 
-    def test_failed_reconciliation_does_not_advance_ledger_state(self):
+    def test_failed_reconciliation_is_not_remembered(self):
         now = int(time.time())
         db = self.make_db(now)
         with contextlib.closing(sqlite3.connect(db)) as conn, conn:
@@ -1610,8 +1404,6 @@ class Relay(Base):
             line('direct', 2, 3, 'end_turn', ts=iso_utc(now - 1800))])
         out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
         self.assertEqual(out[IDX['rcost']], '-')
-        unl = self.state('r1')['unl']
-        self.assertEqual(set(unl), {'settled', 'direct'})
 
         with contextlib.closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("delete from proxy_request_logs where request_id = 'session:settled'")
@@ -1626,7 +1418,10 @@ class Relay(Base):
             conn.execute("update proxy_request_logs set total_cost_usd = '1e999'")
         tp = self.write('direct.jsonl', [line('d', 4, 8, 'end_turn', ts=iso_utc(now - 1800))])
         self.run_tok(tp, 'r1', f'relay={db}')
-        self.assertIn('d', self.state('r1')['unl'])
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("update proxy_request_logs set total_cost_usd = '30'")
+        out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
+        self.assertEqual(out[IDX['rcost']], '30.00022', '读库失败那一轮没能对账的消息仍要自算')
 
     def test_ledger_adds_decimal_amounts_before_rounding_to_cents(self):
         now = int(time.time())
@@ -1650,7 +1445,8 @@ class Relay(Base):
             self.assertEqual(out[IDX[key]], '1.23496')
 
     def test_large_per_million_price_has_finite_message_cost(self):
-        self.assertAlmostEqual(self.t.msg_cost([1e300, 0, 0, 0], ['m', 10**9, 0, 0, 0, 0, 0, 0]) / Decimal('1e303'), 1)
+        row = self.t.Row('m', 10**9, 0, 0, 0, 0, 0, 0)
+        self.assertAlmostEqual(self.t.msg_cost([1e300, 0, 0, 0], row) / Decimal('1e303'), 1)
 
     def test_nonfinite_tail_cost_hides_ledger_fields(self):
         """账本费用超出可表示范围时隐藏相关字段。"""
@@ -1695,16 +1491,6 @@ class Relay(Base):
         tp = self.write('offset.jsonl', [line('m', 1000, 100, 'end_turn', ts=stamp)])
         out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
         self.assertEqual(float(out[IDX['rcost']]), 31)
-        state = self.state('r1')
-        self.assertEqual(state['unl'], {})
-        # 升级前已落盘的游标不会再读这一行，错误时区的尾部必须重建。
-        del state['ledger_v']
-        state['unl']['m'] = ['claude-opus-5-5', 1000, 100, 0, 0, 0, now + 8 * 3600, 1]
-        with open(os.path.join(self.d, 'claude-statusline-r1.json'), 'w') as f:
-            json.dump(state, f)
-        out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
-        self.assertEqual(float(out[IDX['rcost']]), 31)
-        self.assertEqual(self.state('r1')['unl'], {})
 
     def test_overflowing_session_sum_is_not_treated_as_zero(self):
         """账本 SUM 溢出（两条 1.5e308 相加）时 SQLite 返回 (inf,)：不能当成 0（_ledger_sum
@@ -1775,8 +1561,7 @@ class Relay(Base):
         st = self.state('fz')
         self.assertEqual((type(st['turn']['last_un']), st['turn']['last_un']), (int, 0), '没有候选消息时不确定数是整数 0')
         st['turn']['t'] -= 30                                         # 新账单的时间要落在上次采样之后
-        with open(os.path.join(self.d, 'claude-statusline-fz.json'), 'w') as f:
-            json.dump(st, f)
+        self.put_state('fz', st)
         with contextlib.closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("insert into proxy_request_logs values('r2', 'fz', 'p', 'claude', 'proxy', "
                          "200, ?, 1, 1, 0, 0, '4')", (now,))
@@ -1843,7 +1628,8 @@ class Relay(Base):
                 c.set_trace_callback(seen.append)
                 return c
         self.t.sqlite3 = Shim()
-        st = dict(self.t.EMPTY, unl={'m1': ['claude-opus-5-5', 1, 1, 0, 0, 0, now - 60, False]})
+        st = self.t.new_state()
+        st.add(self.t.Usage('m1', True, 1, 1, 0, 0, 0, 'claude-opus-5-5', now - 60), True)
         self.t.relay_ledger(db, 'r1', st, now, *self.t.day_bounds(now))
         selects = [i for i, q in enumerate(seen) if q.lstrip().upper().startswith('SELECT')]
         self.assertTrue(selects)
@@ -1931,7 +1717,7 @@ class Relay(Base):
         算成负花费，会话花费凭空变少。"""
         p = [5.0, 25.0, 0.5, 6.25]
         priced = lambda inp, out, cr, cw, cw1: self.t.msg_cost(
-            p, ['claude-opus-5-5', inp, out, cr, cw, cw1, 0, 0])
+            p, self.t.Row('claude-opus-5-5', inp, out, cr, cw, cw1, 0, 0))
         self.assertAlmostEqual(priced(0, 0, 0, 1000000, 1000000), 10.0, places=6,
                                msg='1h 缓存写入应按 6.25 × 1.6 = $10/M')
         self.assertAlmostEqual(priced(0, 0, 0, 0, 0), 0.0, places=9)
@@ -1981,8 +1767,8 @@ class Relay(Base):
                                msg='前提：旧消息仍在未入账尾部里')
         self.assertEqual(out[IDX['rtoday']], '0.0000', '昨天的尾部被算进了今日')
 
-    def test_find_pricing_escapes_like_wildcards_and_zero_replacement_clears_unl(self):
-        """LIKE 前缀匹配必须转义 _ / %；重复 mid 被全零行替换时从 st['unl'] 移除；布尔日限额被拒。"""
+    def test_find_pricing_escapes_like_wildcards_and_zero_replacement_is_not_charged(self):
+        """LIKE 前缀匹配必须转义 _ / %；重复 mid 被全零行替换后不再计费；布尔日限额被拒。"""
         now = int(time.time())
         db = self.make_db(now)
         c = sqlite3.connect(db)
@@ -1999,9 +1785,8 @@ class Relay(Base):
         ts = iso_utc(now - 60)
         tp = self.write('zrep.jsonl', [line('m1', 100, 10, None, ts=ts),
                                        line('m1', 0, 0, 'end_turn', ts=ts)])
-        st = json.loads(json.dumps(self.t.EMPTY))
-        self.t.scan_chunk(tp, {'off': 0, 'fp': 0}, st, OrderedDict(), True, True)
-        self.assertNotIn('m1', st['unl'], '被全零行替换后 st[unl] 仍残留旧非零行')
+        out = self.fields(self.run_tok(tp, 'r1', f'relay={db}').stdout)
+        self.assertEqual((out[IDX['rcost']], out[IDX['msgs']]), ('30.0000', '1'), '被全零行替换后仍按旧用量计费')
 
     def test_parse_ts_tolerates_zone_suffixes(self):
         """%z 认不出的写法：纯小时偏移补成 ±HH00，小写 z 同 Z，其余后缀按 UTC 读前 19 位
@@ -2028,7 +1813,6 @@ class Relay(Base):
                 tp = self.write(sid + '.jsonl', [line('m60', 1000, 100, 'end_turn', ts=wall + zone)])
                 out = self.fields(self.run_tok(tp, sid, f'relay={db}').stdout)
                 self.assertEqual((out[IDX['rcost']], out[IDX['rtoday']]), ('0.0000', '0.0000'))
-                self.assertEqual(self.state(sid)['unl'], {})
 
     def test_overflowing_tail_from_yesterday_hides_session_cost(self):
         """尾部自算溢出、且那条消息在昨天：今日合计不含它，只有会话合计非有限，同样要隐藏。"""
@@ -2116,7 +1900,7 @@ class DailyLimit(Base):
             return c
 
         with mock.patch.object(self.t.sqlite3, 'connect', trace):
-            result = self.t.relay_ledger(db, 'sess', {'unl': {}}, now, *self.t.day_bounds(now))
+            result = self.t.relay_ledger(db, 'sess', self.t.new_state(), now, *self.t.day_bounds(now))
         self.assertEqual((result['today_cur'], result['today_global']), (Decimal('5.005'), Decimal('42.005')))
         self.assertEqual(sum('created_at >=' in q for q in queries), 1, queries)
         self.assertEqual(sum('FROM usage_daily_rollups' in q for q in queries), 1, queries)
@@ -2272,7 +2056,8 @@ class DailyLimit(Base):
         with contextlib.closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("insert into proxy_request_logs values('next','sess','B','claude','proxy',"
                          "200,?,0,0,0,0,'19')", (tomorrow,))
-        st = {'unl': {'pending': ['claude-opus-5-5', 1000, 100, 0, 0, 0, tomorrow, False]}}
+        st = self.t.new_state()
+        st.add(self.t.Usage('pending', True, 1000, 100, 0, 0, 0, 'claude-opus-5-5', tomorrow), True)
         result = self.t.relay_ledger(db, 'sess', st, now, midnight, tomorrow)
         self.assertEqual(result['cost'], Decimal('24.0075'))
         self.assertEqual(result['today_cur'], 5)
@@ -2282,7 +2067,7 @@ class DailyLimit(Base):
         """返回值必须同时保留三个口径，供展示层选择；unattr 不能悄悄并进 cur。"""
         now = int(time.time())
         db = self.provider_db(now)
-        r = self.t.relay_ledger(db, 'nobody', {'unl': {}}, now, *self.t.day_bounds(now))
+        r = self.t.relay_ledger(db, 'nobody', self.t.new_state(), now, *self.t.day_bounds(now))
         self.assertAlmostEqual(r['today_global'], 42.0, places=6)
         self.assertAlmostEqual(r['today_cur'], 5.0, places=6)
         self.assertAlmostEqual(r['today_global'] - r['today_cur'], 37.0, places=6,

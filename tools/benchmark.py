@@ -116,7 +116,7 @@ def ledger(size, count):
 
                 key = f"ledger_{size}_" + ('limit' if limited else 'global')
                 scenarios[key] = measure(
-                    lambda: TOKENS.relay_ledger(db, 's', {'unl': {}}, now, *bounds), check, count)
+                    lambda: TOKENS.relay_ledger(db, 's', TOKENS.new_state(), now, *bounds), check, count)
             return scenarios
         finally:
             conn.close()
@@ -150,12 +150,14 @@ def backlog(count):
             conn.execute("INSERT INTO usage_daily_rollups VALUES (?,'claude','A','1.25')",
                          (time.strftime('%Y-%m-%d', time.localtime(now)),))
             conn.commit()
-            st = {'unl': {str(i): ['demo', 1000, 200, 0, 0, 0, now, 0] for i in range(5000)}}
+            st = TOKENS.new_state()
+            for i in range(5000):
+                st.add(TOKENS.Usage(str(i), True, 1000, 200, 0, 0, 0, 'demo', now), True)
 
             def check(result):
+                # 金额说明一半入账、一半自算：账本 2500 × 0.02 + 尾部 2500 × 0.01
                 return (result['cost'] == 75 and result['today_global'] == Decimal('226.25')
-                        and result['today_cur'] == Decimal('51.25') and result['uncertain']
-                        and len(st['unl']) == len(st['matched']) == 2500)
+                        and result['today_cur'] == Decimal('51.25') and result['uncertain'])
 
             return measure(lambda: TOKENS.relay_ledger(db, 'local', st, now, *bounds), check, count)
         finally:

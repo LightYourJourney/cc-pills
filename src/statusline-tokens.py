@@ -108,8 +108,8 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
   4. 同一 API 响应会以多行重复出现（每内容块一行），后写的行会修正 usage（首行可为全 0
      占位）。去重按 message.id（CC Switch session_usage.rs:831 同规则）：新行有 stop_reason
      而旧行没有 → 替换；两者同有或同无 → 取 output 更大者；同优先级、其余用量相同时
-     允许补全缺失用量和计价信息。按差值修正总量，热队列之外的消息保留在 history 中，
-     两层索引共享身份，支持跨文件、跨刷新和延迟修正。
+     允许补全缺失用量和计价信息。每条消息在断点里只有一条记录（全部保留），按差值修正总量，
+     支持跨文件、跨刷新和延迟修正；合并只在 Usage.merged、去重只在 State.add。
   5. 状态版本只认文件自身的 v：EMPTY 自带 v，先 update 再判版本恒为真。
   6. 每个文件记录设备号、inode、分块及游标前 FP_BYTES 字节的 CRC32；文件被替换、变短或指纹改变时，
      整体重扫。已记账的文件消失（subagent 目录被清理）同样整体重扫，总量只算还在的文件。
@@ -118,11 +118,12 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
      否则照常累计 usage（tool_use 的 input 里出现这个词很常见）。
   9. 状态文件按不可信磁盘数据对待：用 O_NOFOLLOW 打开并校验 st_uid 属于本人，不符就当
      没有旧状态从头算——对应 bash 侧 cache_ok 的 ! -L / -O 两项；只读取普通文件，非阻塞打开以免 FIFO 卡住刷新进程。
+     内容只认摘要相符、版本与必备键都对的（见 load_checkpoint），其余同样从头算。
  10. 输出固定 UTF-8、全部行拼好后一次写出（emit），不随 locale / PYTHONIOENCODING 变：逐行 print 时
      「用尽」或非 ASCII 的 sid / 路径在 Latin-1 的 stdout 上中途抛 UnicodeEncodeError（被约束 3 吞掉），
      已缓冲的前几行照常刷出，bash 侧就拿半截输出覆盖了完整的旧缓存（12-10）。
 """
-from collections import OrderedDict, defaultdict, deque, namedtuple
+from collections import defaultdict, deque, namedtuple
 from functools import lru_cache
 from itertools import chain
 from contextlib import contextmanager
@@ -152,15 +153,13 @@ except ImportError:  # 精简 Python 仍可按本地 Transcript 计价
 
 MAX_CHUNK = 32 * 1024 * 1024  # 每片解析字节数（每片之后落盘一次）
 TIME_BUDGET = 1.0             # 单次调用推进各日志分片的时间预算（秒）
-PEND_KEEP = 4096              # 去重 pending 映射的 FIFO 上限（见约束 4；全部文件共用一个映射）
-# token 数上界：单个值 < 2**53（真实用量远低于此，也在 sqlite 64 位整数与浮点精确整数范围内）；
-# 累计量 < 2**100（单值上界 × 远超任何 transcript 的行数）。没有上界时一个 10^400 的合法 JSON 整数
-# 会让 fmt 的除法抛 OverflowError，而游标与状态已落盘、valid_state 又认它：该会话永久不出数
+# token 数上界：单个值 < 2**53（真实用量远低于此，也在 sqlite 64 位整数与浮点精确整数范围内）。
+# 没有上界时一个 10^400 的合法 JSON 整数会让 fmt 的除法抛 OverflowError，而游标与状态已带着摘要落盘：
+# 该会话永久不出数
 TOK_MAX = 2 ** 53
-SUM_MAX = 2 ** 100
 MODEL_MAX = 1024              # 限制查价候选展开和 SQLite LIKE 模式的长度，超长模型记为未计价。
 FP_BYTES = 64                 # 尾部指纹字节数（约束 6）
-STATE_V = 15                  # 记录来源摘要，按首个有效事件归属日期
+STATE_V = 16                  # 断点的形状版本。读入不逐字段校验：改任何键或记录的形状都必须升它
 PROXY_DEDUP_WINDOW = 600      # 与 CC Switch SESSION_PROXY_DEDUP_WINDOW_SECONDS 一致
 TAIL_AGE = 30 * 86400         # 仅约束自算尾部。已入账的明细照常计入。
 
@@ -189,17 +188,12 @@ TMP = os.environ.get('CLAUDE_SL_TMP') or os.path.join(
 HIT_GAP = 20                  # 缺输入侧计数的消息不超过 1/20（5%）时，命中率照常给出并标为部分
 RESET_DROP = 0.5              # 追踪值回落超过一半才视为重置；小幅回落（重启后费用重算）只更新基准
 
-EMPTY = {'v': STATE_V, 'files': {}, 'in': 0, 'out': 0, 'cw': 0, 'cr': 0,
-         'unknown_reads': 0, 'comp': 0, 'pend': [], 'trk': {}, 'unl': {}, 'matched': {}, 'anonymous': 0,
-         'anonymous_ts': [], 'history': {}, 'missing': {}, 'zero_meta': {}, 'origins': {}}
-KEYS = ('in', 'out', 'cw', 'cr', 'unknown_reads')
-NO_READ, NO_INPUT, NO_WRITE, NO_OUTPUT, NO_HOUR = (1 << i for i in range(5))
-COUNTER_BITS = (NO_INPUT, NO_OUTPUT, NO_WRITE, NO_READ)  # 与 KEYS 前四项同序
-INPUT_BITS = NO_INPUT | NO_WRITE | NO_READ
-USAGE_BITS = INPUT_BITS | NO_OUTPUT
-ALL_BITS = USAGE_BITS | NO_HOUR
-# st['unl'][message.id] 的列（状态文件里按位置存，改顺序要升 STATE_V）
-U_MODEL, U_IN, U_OUT, U_CR, U_CW, U_CW1, U_TS, U_INCOMPLETE = range(8)
+# st['msgs'][message.id] = [stop, inp, out, write, read, hour, model, stamp, main]：Usage 去掉 mid，末尾加
+#   「首见于主日志」；次序见 State.add
+# st['nameless'] = 没有 ID 的有用量消息的时刻（可为 None），个数就是条数
+EMPTY = {'v': STATE_V, 'files': {}, 'in': 0, 'out': 0, 'cw': 0, 'cr': 0, 'unknown_reads': 0, 'comp': 0,
+         'msgs': {}, 'nameless': [], 'trk': {}}
+KEYS = ('in', 'out', 'cw', 'cr', 'unknown_reads')     # 与 Usage.vals 同序
 # 状态文件的临时名：落在 .claude-sl-* 下，被杀进程的遗留由主栏每日清理收走
 TMP_PREFIX = '.claude-sl-state.'
 # 输出的键（各自一行「键=值」）；bash 侧的 TOK_MAP 要认全这些键，由 tests/test_tokens.py 的契约测试守护
@@ -403,11 +397,74 @@ def parse_ts(s):
 
 # Claude Code Transcript 适配层。字段缺失与明确为 0 必须保留到完整性判断。
 COMPACT = object()
-TranscriptUsage = namedtuple('TranscriptUsage', 'mid stop inp out write read hour model stamp')
+# today.json 里一条消息的 8 列，次序就是这个；从磁盘读回的行用 Row(*row) 取名字
+Row = namedtuple('Row', 'model inp out read write hour stamp incomplete')
 
 
-def transcript_event(line, track_unl):
-    """单行 → 用量事件、主链压缩标记或 None。订阅模式不解析计费元数据。"""
+class Usage(namedtuple('Usage', 'mid stop inp out write read hour model stamp')):
+    """一条消息的用量。没上报的计数是 None，明确上报的 0 是 0：完整性判断全靠这个区别。
+    stamp 是 UTC 秒，未知为 None；model 未知为空串。"""
+    __slots__ = ()
+
+    @property
+    def counts(self):
+        """(inp, out, write, read)，与 KEYS 前四项同序。"""
+        return self.inp, self.out, self.write, self.read
+
+    @property
+    def vals(self):
+        """记进累计量的值：缺失按 0 的四列 + int(gap)，与 KEYS 同序。"""
+        return self.inp or 0, self.out or 0, self.write or 0, self.read or 0, int(self.gap)
+
+    @property
+    def used(self):
+        return bool(self.inp or self.out or self.write or self.read)
+
+    @property
+    def gap(self):
+        """命中率分母缺数。没有输入也没有缓存写入的消息不进分母，缺读取量不算。"""
+        return self.inp is None or self.write is None or (self.read is None and bool(self.inp or self.write))
+
+    @property
+    def incomplete(self):
+        return None in self[2:6] and (self.out is None or self.gap)    # 四列齐全的常见情形不必往下看
+
+    def merged(self, new, prefer_copy=False):
+        """完成块优先，其次看输出量。只用已上报的字段修正，保留显式零；时刻取先记下的那个。"""
+        old_rank = self.stop, self.out or 0
+        new_rank = new.stop, new.out if new.out is not None else (self.out or 0)
+        if new_rank < old_rank:
+            return self
+        if new_rank == old_rank and not prefer_copy:
+            # 同一日志中的平级块只能补缺，不能用冲突读数修改累计量。
+            if self.conflicts(new):
+                return self
+            primary, fallback = self, new
+        else:
+            primary, fallback = new, self
+        inp, out, write, read = (a if a is not None else b for a, b in zip(primary.counts, fallback.counts))
+        hour = primary.hour
+        if hour is None and write == fallback.write:
+            hour = fallback.hour
+        return Usage(primary.mid, primary.stop, inp, out, write, read, hour, primary.model or fallback.model,
+                     self.stamp if self.stamp is not None else new.stamp)
+
+    def conflicts(self, other):
+        return any(x is not None and y is not None and x != y for x, y in zip(self.counts, other.counts))
+
+    def quality(self):
+        """决定副本优先级的字段：[完成块, 输出量, 用量完整, 有模型名, 不缺 1h 明细]。随今日汇总落盘，
+        删掉日志以后也能与剩余副本比较。"""
+        return [int(self.stop), self.out or 0, int(not self.incomplete), int(bool(self.model)),
+                int(not (self.write and self.hour is None))]
+
+    def row(self):
+        return Row(self.model, self.inp or 0, self.out or 0, self.read or 0, self.write or 0, self.hour or 0,
+                   -1 if self.stamp is None else self.stamp, int(self.incomplete))
+
+
+def transcript_event(line, priced):
+    """单行 → Usage、主链压缩标记或 None。订阅模式不解析计费元数据。"""
     if b'"usage"' not in line and b'"compact_boundary"' not in line:
         return None
     obj = json.loads(line)
@@ -420,13 +477,13 @@ def transcript_event(line, track_unl):
         return None
     usage = msg['usage']
     mid = msg.get('id')
-    mid = mid if isinstance(mid, str) and utf8_ok(mid) else None
+    mid = mid if isinstance(mid, str) and mid and utf8_ok(mid) else None
     inp = nonneg(usage.get('input_tokens'), None)
     out = nonneg(usage.get('output_tokens'), None)
     write = nonneg(usage.get('cache_creation_input_tokens'), None)
     read = nonneg(usage.get('cache_read_input_tokens'), None)
     hour, model, stamp = None, '', None
-    if track_unl:
+    if priced:
         cc = usage.get('cache_creation')
         if isinstance(cc, dict):
             hour = nonneg(cc.get('ephemeral_1h_input_tokens'), None)
@@ -434,69 +491,12 @@ def transcript_event(line, track_unl):
         if not isinstance(model, str) or len(model) > MODEL_MAX or not utf8_ok(model):
             model = ''
         stamp = parse_ts(obj.get('timestamp'))
-    return TranscriptUsage(mid, msg.get('stop_reason') is not None, inp, out, write, read, hour, model, stamp)
+        if stamp is not None and stamp < 0:
+            stamp = None
+    return Usage(mid, msg.get('stop_reason') is not None, inp, out, write, read, hour, model, stamp)
 
 
-def stored_event(mid, record, mask, row):
-    """把断点里的零占位还原为缺失值，供历史修正和跨会话去重使用。"""
-    values, stop = record
-    counts = [None if mask & bit else n for n, bit in zip(values, COUNTER_BITS)]
-    hour = row[U_CW1] if row and not mask & NO_HOUR else None
-    stamp = row[U_TS] if row and row[U_TS] >= 0 else None
-    return TranscriptUsage(mid, stop, *counts, hour, row[U_MODEL] if row else '', stamp)
-
-
-def usage_counts(event):
-    return event.inp, event.out, event.write, event.read
-
-
-def conflicting_counts(a, b):
-    return any(x is not None and y is not None and x != y
-               for x, y in zip(usage_counts(a), usage_counts(b)))
-
-
-def merge_usage(old, new, *, prefer_copy=False):
-    """完成块优先，其次看输出量。只用已上报的字段修正，保留显式零。"""
-    old_rank = old.stop, old.out or 0
-    new_rank = new.stop, new.out if new.out is not None else (old.out or 0)
-    if new_rank < old_rank:
-        return old
-    if new_rank == old_rank and not prefer_copy:
-        # 同一日志中的平级块只能补缺，不能用冲突读数修改累计量。
-        if conflicting_counts(old, new):
-            return old
-        primary, fallback = old, new
-    else:
-        primary, fallback = new, old
-    inp, out, write, read = (a if a is not None else b
-                             for a, b in zip(usage_counts(primary), usage_counts(fallback)))
-    hour = primary.hour
-    if hour is None and write == fallback.write:
-        hour = fallback.hour
-    return TranscriptUsage(primary.mid, primary.stop, inp, out, write, read, hour, primary.model or fallback.model,
-                           old.stamp if old.stamp is not None else new.stamp)
-
-
-def usage_fields(event, track_unl, *, include_zero=False):
-    """累计量、缺失掩码和计价行均从同一个合并结果派生。"""
-    counters = usage_counts(event)
-    missing = sum(bit for value, bit in zip(counters, COUNTER_BITS) if value is None)
-    if event.write and event.hour is None:
-        missing |= NO_HOUR
-    inp, out, cw, cr = (v or 0 for v in counters)
-    # 没有输入也没有缓存写入的消息不影响命中率分母。
-    required = missing & USAGE_BITS
-    if not (inp or cw):
-        required &= ~NO_READ
-    vals = (inp, out, cw, cr, int(bool(required & INPUT_BITS)))
-    row = None
-    if track_unl and event.mid and (include_zero or any(vals[:4])):
-        row = [event.model, inp, out, cr, cw, event.hour or 0,
-               -1 if event.stamp is None else event.stamp, int(bool(required))]
-    return vals, missing, row
-
-
-def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
+def scan_chunk(path, fs, st, main, priced, day=None):
     """从 fs['off'] 读一片并累加进 st；返回是否已追平该文件尾。"""
     with transcript_stream(path, day is not None) as f:
         # 旧断点也可能落在超长行中间。前一字节决定当前游标是否在行首。
@@ -519,12 +519,11 @@ def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
     raw = raw[:nl + 1] if nl >= 0 else b''
     record_blocks(fs, raw)
 
-    origin = hashlib.sha256(os.fsencode(path)).hexdigest() if track_unl else None
-    cost_after = turn_since(st) if track_unl and day is None else None
+    cost_after = turn_since(st) if priced and day is None else None
     for line in raw.split(b'\n'):
         # 只丢坏行。解析完成前不修改状态，否则异常会卡住持久化游标。
         try:
-            event = transcript_event(line, track_unl)
+            event = transcript_event(line, priced)
         except Exception:
             continue
         if event is None:
@@ -533,75 +532,66 @@ def scan_chunk(path, fs, st, pend, main, track_unl, day=None):
             if main:
                 st['comp'] += 1
             continue
-        mid, stamp = event.mid, event.stamp
-        history = st['history']
-        prior = (pend.get(mid) or history.get(mid)) if mid else None
-        previous = None
-        if prior:
-            previous = st['unl'].get(mid) or st['matched'].get(mid)
-            old_event = stored_event(mid, prior, st['missing'].get(mid, 0), previous)
-            if mid in st['zero_meta']:
-                model, ts = st['zero_meta'][mid]
-                old_event = old_event._replace(model=model, stamp=ts)
-            event = merge_usage(old_event, event)
-            if event == old_event:
-                continue
-        vals, missing, row = usage_fields(event, track_unl)
-        if (mid and cost_after is not None and stamp is not None and stamp >= cost_after
-                and previous != row):
+        stamp = event.stamp
+        change = st.add(event, main)
+        if change and event.mid and cost_after is not None and stamp is not None and stamp >= cost_after:
             # Keep the before/after of observed mutations, not whole message totals. A catch-up
             # scan can mix these with old mutations, even for the same message ID.
-            st.setdefault('cost_changes', {}).setdefault(mid, []).append([stamp, previous, row])
-        if prior:
-            old = prior[0]
-            for k, nv, ov in zip(KEYS, vals, old):
-                st[k] += nv - ov
-        else:
-            for k, v in zip(KEYS, vals):
-                st[k] += v
-            if mid:
-                fs['last_id'] = mid
-                fs['msgs'] = fs.get('msgs', 0) + 1
-            elif track_unl and any(vals[:4]):
-                st['anonymous'] += 1
-                st['anonymous_ts'].append(stamp)
-        if mid:
-            if missing:
-                st['missing'][mid] = missing
-            else:
-                st['missing'].pop(mid, None)
-            history.pop(mid, None)
-            pend[mid] = (vals, event.stop)
-            if len(pend) > PEND_KEEP:
-                key, record = pend.popitem(last=False)
-                history[key] = record
-            if track_unl:
-                st['origins'].setdefault(mid, origin)
-                st['matched'].pop(mid, None)
-                if row:
-                    st['zero_meta'].pop(mid, None)
-                    st['unl'][mid] = row
-                else:
-                    st['unl'].pop(mid, None)
-                    # 零用量首块不入账，后续增量可能省略模型与时间。
-                    if event.model or event.stamp is not None:
-                        st['zero_meta'][mid] = [event.model, event.stamp]
+            before, after = change
+            if charged_row(before) != charged_row(after):
+                st.setdefault('cost_changes', {}).setdefault(event.mid, []).append(
+                    [stamp, None if before is None else list(before[1:]), list(after[1:])])
     return caught_up
 
 
-# 断点分两份落盘：大文件（游标、累计量、去重队列、unl 等，动一次才重写）与小文件 claude-sl-vol-<会话键>.json
+def charged_row(u):
+    """要计价的内容；没有记录或没有用量返回 None。"""
+    return u.row() if u is not None and u.used else None
+
+
+# 断点分两份落盘：大文件（游标、累计量、逐条消息的记录等，动一次才重写）与小文件 claude-sl-vol-<会话键>.json
 # （每轮都在变的追踪器 trk、本轮花费 turn、额度原始读数 qraw、日校验轮次 day_verify、cost_changes、各日志的 verify 指针）。
-# 两份都带内容摘要（statusline-history.py 的 seal：紧凑 JSON 末尾多一项 "sum"，仍是合法 JSON，旧版照常解析）。
-# 摘要相符 = 本程序写出后没被动过，读入时免去 valid_state；小文件另带 "of" = 大文件的摘要，对不上（大文件被重建 / 删除 /
-# 别的版本改写过）就整份不用小文件——追踪器重新预热、本轮花费等下一次提问，宁缺勿假。
-# 大文件里仍有空的 trk，旧版（1.7.0）读到它照常通过校验，只是没有追踪器。
+# 两份都带内容摘要（statusline-history.py 的 seal：紧凑 JSON 末尾多一项 "sum"，仍是合法 JSON）。
+# 大文件只认摘要相符（本程序写出后没被动过）、版本与必备键都对的，其余从头重扫；不做逐字段校验。
+# 小文件另带 "of" = 大文件的摘要，对不上（大文件被重建 / 删除 / 别的版本改写过）就整份不用小文件——追踪器
+# 重新预热、本轮花费等下一次提问，宁缺勿假。大文件里仍有空的 trk：它是必备键，不靠小文件补。
 VOLATILE = ('trk', 'turn', 'qraw', 'day_verify', 'cost_changes')
 
 
 class State(dict):
-    """断点内容。trusted：大文件摘要相符，免校验；disk：{'big' / 'vol': (摘要, 文件身份)}，save 据此跳过没变的文件。"""
-    trusted = False
+    """断点内容。msgs 与累计量只经 messages / add 读写。
+    disk：{'big' / 'vol': (摘要, 文件身份)}，save 据此跳过没变的文件。"""
     disk = None
+
+    def messages(self, main=False):
+        """按 msgs 的次序逐条给出 Usage；main=True 只给首见于主日志的。"""
+        new = tuple.__new__                    # 每轮要造上万条：绕过 namedtuple 的 Python 层 __new__
+        for mid, (stop, inp, out, write, read, hour, model, stamp, first_main) in self['msgs'].items():
+            if first_main or not main:
+                yield new(Usage, (mid, stop, inp, out, write, read, hour, model, stamp))
+
+    def add(self, usage, main):
+        """并入一条：按 ID 去重、按差值修正累计量 → (改前 Usage | None, 改后 Usage)；没有变化返回 None。
+        没有 ID 的消息无从去重，每条都计，有用量的另记时刻。
+        msgs 的次序是首次出现的先后，消息变成有用量时挪到末尾：会话类别同一时刻取后面那条。"""
+        mid = usage.mid
+        record = self['msgs'].get(mid) if mid else None
+        before = None
+        if record is not None:
+            before = Usage(mid, *record[:-1])
+            usage = before.merged(usage)
+            if usage == before:
+                return None
+            main = record[-1]
+        for key, new, old in zip(KEYS, usage.vals, before.vals if before else (0,) * len(KEYS)):
+            self[key] += new - old
+        if mid:
+            if before is not None and usage.used and not before.used:
+                del self['msgs'][mid]
+            self['msgs'][mid] = [*usage[1:], main]
+        elif usage.used:
+            self['nameless'].append(usage.stamp)
+        return before, usage
 
 
 def seal(data):
@@ -631,36 +621,33 @@ def slurp(path):
         return f.read(), (info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def read_checkpoint(path):
-    raw, ident = slurp(path)
-    data = json.loads(raw.decode('utf-8'))
-    if not isinstance(data, dict):
-        return data
-    digest = data.pop('sum', None)
-    st = State(data)
-    if sealed(raw):
-        st.trusted, st.disk = True, {'big': (digest, ident)}
-        vol = vol_path(path)
-        if vol:
-            try:
-                raw, ident = slurp(vol)
-                small = json.loads(raw.decode('utf-8'))
-                if sealed(raw) and small.pop('of', None) == digest:
-                    for p, index in small.pop('verify', {}).items():
-                        if p in st['files']:
-                            st['files'][p]['verify'] = index
-                    st.update({k: v for k, v in small.items() if k in VOLATILE})
-                    st.disk['vol'] = (small.pop('sum'), ident)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-                pass
+def load_checkpoint(path):
+    """→ State；读不了、不是本人的普通文件、摘要不符、版本不符、缺必备键返回 None（调用方从头重扫）。"""
+    try:
+        raw, ident = slurp(path)
+        if not sealed(raw):
+            return None
+        st = State(json.loads(raw.decode('utf-8')))
+    except (OSError, ValueError, RecursionError):
+        return None
+    digest = st.pop('sum', None)
+    if st.get('v') != STATE_V or not EMPTY.keys() <= st.keys():
+        return None
+    st.disk = {'big': (digest, ident)}
+    vol = vol_path(path)
+    if vol:
+        try:
+            raw, ident = slurp(vol)
+            small = json.loads(raw.decode('utf-8'))
+            if sealed(raw) and small.pop('of', None) == digest:
+                for p, index in small.pop('verify', {}).items():
+                    if p in st['files']:
+                        st['files'][p]['verify'] = index
+                st.update({k: v for k, v in small.items() if k in VOLATILE})
+                st.disk['vol'] = (small.pop('sum'), ident)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            pass
     return st
-
-
-def state_ok(d):
-    """摘要相符的只核对版本与必备键（以后升 STATE_V，或加了键却忘升时，旧版本写的带摘要断点不能因此免检）；其余走 valid_state。"""
-    if getattr(d, 'trusted', False):
-        return d.get('v') == STATE_V and EMPTY.keys() <= d.keys()
-    return valid_state(d)
 
 
 def split_state(st):
@@ -814,18 +801,20 @@ def custom_prices(spec):
     return prices
 
 
-def local_quote(row, prices):
-    model = row[U_MODEL].lower().removesuffix('[1m]')
+def local_quote(u, prices):
+    """u 是 Usage 或 Row → (金额 | None, 是否存疑)。"""
+    model = u.model.lower().removesuffix('[1m]')
     # 只处理正式日期后缀，不推断代理前缀、相似名称或未知版本。
     base = re.sub(r'-20[0-9]{6}$', '', model)
-    inp, out, read, write, hour = row[U_IN:U_CW1+1]
+    inp, out, read, write, hour = u.inp or 0, u.out or 0, u.read or 0, u.write or 0, u.hour or 0
+    stamp = -1 if u.stamp is None else u.stamp
     long_context = base == 'claude-haiku-5-5' and inp + read + write > 100000
     table = deepseek_table(model)
     if table and model not in DEEPSEEK_NAMES:     # 带 -MMDD：配给无后缀名的自定义价同样适用（与 Claude 日期后缀一致）
         base = model[:-5]
-    if table and deepseek_peak(row[U_TS]):
+    if table and deepseek_peak(stamp):
         table += ':peak'
-    rates, uncertain = prices.rates(model, base, row[U_TS], long_context, table)
+    rates, uncertain = prices.rates(model, base, stamp, long_context, table)
     if rates is None:
         return None, True
     pi, po, pr, pw, ph = rates
@@ -913,23 +902,21 @@ class ScanBudget:
             self.remaining -= time.monotonic() - start
 
 
-def scan_file(path, info, state, pend, checkpoint, scan_budget, main, track_unl, day=None):
+def scan_file(path, info, state, checkpoint, scan_budget, main, priced, day=None):
     """每片先保存游标和用量，再决定是否继续。同一次刷新共用扫描预算。"""
-    fs = state['files'].setdefault(path, dict(off=0, fp=0, file_id=[info.st_dev, info.st_ino],
-                                               msgs=0, last_id=None))
+    fs = state['files'].setdefault(path, dict(off=0, fp=0, file_id=[info.st_dev, info.st_ino]))
     while fs['off'] < info.st_size:
         if scan_budget.remaining <= 0:
             return False
         with scan_budget.charge():
             off = fs['off']
-            done = scan_chunk(path, fs, state, pend, main, track_unl, day)
+            done = scan_chunk(path, fs, state, main, priced, day)
             if fs['off'] != off:
                 fs['fp'] = tail_fp(path, fs['off'], day is not None)
                 if fs['off'] == info.st_size:
                     fs['end_mtime_ns'] = info.st_mtime_ns
                 else:
                     fs.pop('end_mtime_ns', None)
-                state['pend'] = list(pend.items())
                 save(checkpoint, state)
         if done:
             break
@@ -944,55 +931,46 @@ def daily_checkpoint(path):
 
 def daily_file(path, info, day, scan_budget, rotation):
     checkpoint = daily_checkpoint(path)
+    state = load_checkpoint(checkpoint)
     try:
-        state = read_checkpoint(checkpoint)
-        if (not state_ok(state) or state.get('day') != list(day)
-                or state['files'].keys() != {path}
-                or not checkpoint_matches(path, info, state['files'][path], rotation)):
+        if state is not None and (state.get('day') != list(day) or state['files'].keys() != {path}
+                                  or not checkpoint_matches(path, info, state['files'][path], rotation)):
             state = None
-        elif not state.trusted:
-            save(checkpoint, state)                # 旧版写的断点：校验过一遍就补上摘要，以后免校验
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         state = None
     if state is None:
         state = new_state()
         state['day'] = list(day)
-    pend = OrderedDict(state['pend'])
-    done = scan_file(path, info, state, pend, checkpoint, scan_budget, False, True, day)
+    done = scan_file(path, info, state, checkpoint, scan_budget, False, True, day)
     return state if done else None
 
 
-def daily_quality(stop, mask, row):
-    """保留能决定副本优先级的字段，删除日志以后也能与剩余副本比较。"""
-    return [int(stop), row[U_OUT], int(not row[U_INCOMPLETE]), int(bool(row[U_MODEL])),
-            int(not (mask & NO_HOUR))]
-
-
-def fork_usage(mid, copies):
-    """按稳定顺序合并各分叉的同一消息，平级优先选计费细节完整的副本。"""
+def fork_usage(copies):
+    """按稳定顺序合并各分叉的同一消息，平级优先选计费细节完整的副本。copies 是 [(Usage, 来源摘要), …]
+    → (合并后的 Usage, 是否冲突, 提供读数的来源)。"""
     def priority(copy):
-        record, mask, row, source = copy
-        return daily_quality(record[1], mask, row), row, mask, source
+        u, source = copy
+        # 缺了哪些字段也参与排序：前两项相同的副本仍有确定的先后
+        lacks = bool(u.write and u.hour is None), u.out is None, u.write is None, u.inp is None, u.read is None
+        return u.quality(), list(u.row()), lacks, source
 
-    copies.sort(key=priority)
+    copies = sorted(copies, key=priority)
     event = peer = level = None
     conflict = False
-    for record, mask, row, _ in copies:
-        candidate = stored_event(mid, record, mask, row)
-        current = candidate.stop, row[U_OUT]
+    for candidate, _ in copies:
+        current = candidate.stop, candidate.out or 0
         if current != level:
             peer, level = candidate, current
         else:
             # Compare explicit fields within this stage only. A value inherited from a less
             # complete copy isn't evidence of a conflict between these two copies.
-            if (conflicting_counts(peer, candidate)
+            if (peer.conflicts(candidate)
                     or (peer.model and candidate.model and peer.model != candidate.model)
                     or (peer.hour is not None and candidate.hour is not None and peer.hour != candidate.hour)):
                 conflict = True
-            peer = merge_usage(peer, candidate, prefer_copy=True)
-        event = candidate if event is None else merge_usage(event, candidate, prefer_copy=True)
-    _, mask, row = usage_fields(event, True, include_zero=True)
-    return row, conflict, daily_quality(event.stop, mask, row)
+            peer = peer.merged(candidate, prefer_copy=True)
+        event = candidate if event is None else event.merged(candidate, prefer_copy=True)
+    return event, conflict, copies[-1][1]
 
 
 @lru_cache(maxsize=None)
@@ -1005,14 +983,16 @@ def model_category(model):
     return 'claude' if 'claude' in name else 'other'
 
 
-def session_category(st, origin):
-    """当前会话的类别 = 它自己主日志里最近一条有真实模型名的消息（按首个有效事件时间，同时间取后写入的）；
-    取不到返回 None，今日保持全部合计。origin 是主日志路径的摘要，子任务日志的模型不参与。"""
+def session_category(st):
+    """当前会话的类别 = 它自己主日志里最近一条有用量、有真实模型名的消息（按首个有效事件时间，同时间取后写入的）；
+    取不到返回 None，今日保持全部合计。子任务日志的模型不参与。"""
     best = None
-    for mid, row in st['unl'].items():
-        category = model_category(row[U_MODEL])
-        if category and st['origins'].get(mid) == origin and (best is None or row[U_TS] >= best[0]):
-            best = row[U_TS], category
+    for u in st.messages(main=True):
+        category = model_category(u.model)
+        if category and u.used:
+            stamp = -1 if u.stamp is None else u.stamp
+            if best is None or stamp >= best[0]:
+                best = stamp, category
     return best and best[1]
 
 
@@ -1021,10 +1001,10 @@ def local_today(st, day, prices, scan_budget, category=None):
     今日文件仍保存全部消息，不同会话类别不同，过滤只在汇总时做。未追平时隐藏合计。"""
     undecided = set()                          # 各副本的模型类别互相矛盾的消息，可能属于任何一类，不排除
 
-    def foreign(key, row):
+    def foreign(key, model):
         # 没有模型名的用量可能属于本类，不排除（沿用不完整口径）
         return (category is not None and key not in undecided
-                and model_category(row[U_MODEL]) not in (None, category))
+                and model_category(model) not in (None, category))
 
     root = os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'), 'projects')
     rotation = st.get('day_verify', 0)
@@ -1048,20 +1028,11 @@ def local_today(st, day, prices, scan_budget, category=None):
 
     def collect(state, source):
         nonlocal partial
-        partial |= any(t is None or day[0] <= t < day[1] for t in state['anonymous_ts'])
+        partial |= any(t is None or day[0] <= t < day[1] for t in state['nameless'])
         sources.add(source)
-        for mid, record in chain(state['history'].items(), state['pend']):
-            mask = state['missing'].get(mid, 0)
-            row = state['unl'].get(mid)
-            if row is None:
-                # A zero start may anchor another file's first usage time. A terminal zero can
-                # replace another file's interim charge. Only skip zero charges AFTER merging.
-                event = stored_event(mid, record, mask, None)
-                if mid in state['zero_meta']:
-                    model, stamp = state['zero_meta'][mid]
-                    event = event._replace(model=model, stamp=stamp)
-                row = usage_fields(event, True, include_zero=True)[2]
-            rows.setdefault(mid, []).append((record, mask, row, source))
+        # 全零消息也收：它可能给出更早的首见时刻，或用完成的零块替换别处的中间计费，合并之后才跳过
+        for u in state.messages():
+            rows.setdefault(u.mid, []).append((u, source))
 
     # projects 本身是链接时不枚举（可能是别的配置目录的日志），今日合计因此可能偏低：标不完整，不静默少算
     partial |= os.path.islink(root)
@@ -1090,34 +1061,34 @@ def local_today(st, day, prices, scan_budget, category=None):
     retained, quality = {}, {}
     for mid, copies in rows.items():
         if len(copies) == 1:
-            record, mask, row, _ = copies[0]
-            conflict, rank = False, daily_quality(record[1], mask, row)
+            (usage, winner), conflict = copies[0], False
         else:
-            row, conflict, rank = fork_usage(mid, copies)
-        winner = copies[-1][3]                     # fork_usage 已按优先级排序，最后一个提供读数
+            usage, conflict, winner = fork_usage(copies)
         key = hashlib.sha256(mid.encode()).hexdigest()
-        if len(copies) > 1 and len({model_category(copy[2][U_MODEL]) for copy in copies} - {None}) > 1:
+        if len(copies) > 1 and len({model_category(u.model) for u, _ in copies} - {None}) > 1:
             undecided.add(key)
-        stamps = [copy[2][U_TS] for copy in copies if copy[2][U_TS] >= 0]
+        stamps = [u.stamp for u, _ in copies if u.stamp is not None]
         if not stamps:
-            partial |= not foreign(key, row) and (conflict or any(row[U_IN:U_CW+1]))
+            partial |= not foreign(key, usage.model) and (conflict or usage.used)
             continue
         first = min(stamps)
         if day[0] <= first < day[1]:
-            row = list(row)
-            row[U_TS] = first
-            retained[key], quality[key] = [winner, row, conflict], rank
+            if usage.stamp != first:
+                usage = usage._replace(stamp=first)
+            # 行必须是 list：与 today.json 读回的内容比较，元组会让每轮都重写
+            retained[key], quality[key] = [winner, list(usage.row()), conflict], usage.quality()
     total = reliable = Decimal(0)
     priced = False
     prices.retain(retained, sources, quality)
-    for key, (_, row, conflict) in retained.items():     # retain 就地补回已删日志的留存，今日文件存全部消息
-        if foreign(key, row):
+    for key, (_, values, conflict) in retained.items():  # retain 就地补回已删日志的留存，今日文件存全部消息
+        row = Row._make(values)
+        if foreign(key, row.model):
             continue
-        if not any(row[U_IN:U_CW+1]):
+        if not (row.inp or row.out or row.read or row.write):
             partial |= conflict
             continue
         amount, estimated_price = local_quote(row, prices)
-        unsure = estimated_price or conflict or bool(row[U_INCOMPLETE])
+        unsure = estimated_price or conflict or bool(row.incomplete)
         partial |= unsure
         if amount is not None:
             total += amount
@@ -1132,8 +1103,9 @@ def fresh_amount(st, mid, last, now, quote):
     delta = Decimal(0)
     for stamp, before, after in st.get('cost_changes', {}).get(mid, ()):
         if last <= stamp <= now:
-            old = Decimal(0) if before is None else quote(before)
-            new = Decimal(0) if after is None else quote(after)
+            # 没有记录、没有用量都按 0：零用量块多半没有模型名、查不到价，不能因此丢掉这笔
+            old, new = (Decimal(0) if u is None or not u.used else quote(u)
+                        for u in (None if f is None else Usage(mid, *f) for f in (before, after)))
             if old is not None and new is not None:
                 delta += new - old
     return max(Decimal(0), delta)
@@ -1142,15 +1114,17 @@ def fresh_amount(st, mid, last, now, quote):
 def local_ledger(st, now, day, prices, budget, scan_budget, category=None):
     last = turn_since(st, now)
     total = fresh = Decimal(0)
-    unpriced, known = st['anonymous'], 0
+    unpriced, known = len(st['nameless']), 0
     uncertain = 0
 
-    def quote(row):
-        return local_quote(row, prices)[0]
+    def quote(u):
+        return local_quote(u, prices)[0]
 
-    for mid, row in st['unl'].items():
-        amount, estimated_price = local_quote(row, prices)
-        unsure = bool(row[U_INCOMPLETE]) or row[U_TS] < 0
+    for u in st.messages():
+        if not u.used:
+            continue
+        amount, estimated_price = local_quote(u, prices)
+        unsure = u.incomplete or u.stamp is None
         if amount is None:
             unpriced += 1
             uncertain += unsure
@@ -1158,7 +1132,7 @@ def local_ledger(st, now, day, prices, budget, scan_budget, category=None):
         uncertain += unsure or estimated_price
         known += 1
         total += amount
-        fresh += fresh_amount(st, mid, last, now, quote)
+        fresh += fresh_amount(st, u.mid, last, now, quote)
     try:
         today, partial, reliable = local_today(st, day, prices, scan_budget, category)
         state = 'pending' if reliable is None else 'incomplete' if today is None else None
@@ -1179,7 +1153,7 @@ def history_module():
     return runpy.run_path(os.path.join(os.path.dirname(__file__), 'statusline-history.py'))
 
 
-def local_accounting(st, now, kv, scan_budget, origin=None):
+def local_accounting(st, now, kv, scan_budget):
     module = history_module()
     root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
     with module['exclusive'](root):
@@ -1187,7 +1161,7 @@ def local_accounting(st, now, kv, scan_budget, origin=None):
                                    kv.get('dated', ''), {**LOCAL_PRICES, 'claude-haiku-5-5:long': HAIKU_LONG},
                                    LOCAL_PRICES_DATE, EXTRA_CATALOG)
         result = local_ledger(st, now, prices.day, prices, _limit_usd(kv.get('budget')), scan_budget,
-                              session_category(st, origin))
+                              session_category(st))
         if prices.sweep:
             module['purge_checkpoints'](Path(TMP), prices.day)
         return result, prices.day
@@ -1203,7 +1177,7 @@ PREFIX_FAMILIES = ('gpt-', 'gemini-', 'deepseek-', 'qwen-', 'glm-', 'kimi-', 'mi
 
 
 def pricing_candidates(model):
-    if len(model) > MODEL_MAX:  # 旧断点里的未入账消息也要检查
+    if len(model) > MODEL_MAX:
         return []
     m = model.rsplit('/', 1)[-1].split(':', 1)[0].strip().replace('@', '-').lower()
     m = m.removesuffix('[1m]').strip()
@@ -1252,9 +1226,9 @@ def prefix_ok(c):
     return c.startswith(PREFIX_FAMILIES) and d >= 2
 
 
-def msg_cost(p, e):
-    """calculator.rs 的 Claude 语义：input 不含缓存；1h 缓存写入按 5m 单价 ×1.6；倍率 1。"""
-    inp, out, cr, cw, cw1 = e[U_IN:U_CW1 + 1]
+def msg_cost(p, u):
+    """calculator.rs 的 Claude 语义：input 不含缓存；1h 缓存写入按 5m 单价 ×1.6；倍率 1。u 是 Usage 或 Row。"""
+    inp, out, cr, cw, cw1 = u.inp or 0, u.out or 0, u.read or 0, u.write or 0, u.hour or 0
     cw1 = min(cw1, cw)
     pi, po, pr, pw = (x if isinstance(x, Decimal) else Decimal(str(x)) for x in p)
     return (inp*pi + out*po + cr*pr + (cw - cw1 + cw1*Decimal('1.6'))*pw) / 1_000_000
@@ -1412,9 +1386,9 @@ class CCSwitchLedger:
         cache[model] = prices
         return cache[model]
 
-    def estimate(self, entry):
-        prices = self.find_pricing(entry[U_MODEL])
-        return msg_cost(prices, entry) if prices is not None else None
+    def estimate(self, u):
+        prices = self.find_pricing(u.model)
+        return msg_cost(prices, u) if prices is not None else None
 
     def daily_amounts(self, query, params, pid, columns, initial=Decimal(0)):
         """同一次扫描累加全局和限额分子。旧库缺 provider_id 时仍可给出全局值。"""
@@ -1467,13 +1441,19 @@ class CCSwitchLedger:
 
 
 # ── 与具体账本无关的匹配和汇总 ─────────────────────────────────────────
-def reconcile(ledger, sid, rows):
-    """先按明确身份匹配，再按四种用量分组，时间有序的两端一对一消耗。
-    每轮从同一快照重放，账单延迟写入、删除或换库都不依赖上轮判定。
+def reconcile(ledger, sid, usages):
+    """先按明确身份匹配，再按四种用量分组，时间有序的两端一对一消耗。usages = {mid: Usage}
+    → (尚未入账的 {mid: Usage}, 不确定的消息数)。每轮从同一快照重放，账单延迟写入、删除或换库都不依赖上轮判定。
     """
-    if not rows:
+    if not usages:
         return {}, 0
-    signatures = {tuple(e[U_IN:U_CW+1]) for e in rows.values()}
+    groups = defaultdict(list)                 # 用量签名 → 能按签名匹配的消息
+    vague = []                                 # 时刻未知或用量不完整：只认明确身份
+    for mid, u in usages.items():
+        if u.stamp is None or u.incomplete:
+            vague.append(mid)
+        else:                                  # 签名（输入, 输出, 缓存读, 缓存写）与账本 candidates() 的次序一致
+            groups[u.inp or 0, u.out or 0, u.read or 0, u.write or 0].append((u.stamp, mid))
     proxies = defaultdict(list)
     exact = set()
     unidentified = set()
@@ -1481,29 +1461,22 @@ def reconcile(ledger, sid, rows):
     # 不为每条消息单独查库。空 session 的候选只作风险提示。
     for owned, mid, signature, ts in ledger.candidates(sid):
         if mid is not None:
-            if mid in rows:
+            if mid in usages:
                 (exact if owned else unidentified).add(mid)
-        elif signature in signatures:
+        elif signature in groups:
             dest = proxies if owned else unknown
             dest[signature].append(ts)
 
-    groups = defaultdict(list)
-    tail = {}
-    uncertain = 0                              # 不确定的消息数（本轮花费只看新增的）
-    for mid, e in rows.items():
-        if mid in exact:
-            continue
-        if e[U_TS] < 0 or e[U_INCOMPLETE]:
-            uncertain += 1
-            tail[mid] = e
-        else:
-            groups[tuple(e[U_IN:U_CW+1])].append((e[U_TS], mid))
+    tail = {mid: usages[mid] for mid in vague if mid not in exact}
+    uncertain = len(tail)                      # 不确定的消息数（本轮花费只看新增的）
     for key, messages in groups.items():
         # 所有候选的容差相同，先用最早可选账单，给后面的消息留足匹配空间。
         known = deque(sorted(proxies[key]))
         loose = deque(sorted(unknown[key]))
         previous = None
         for ts, mid in sorted(messages):
+            if mid in exact:
+                continue
             low, high = ts - PROXY_DEDUP_WINDOW, ts + PROXY_DEDUP_WINDOW
             for queue in (known, loose):
                 while queue and queue[0] < low:
@@ -1511,24 +1484,24 @@ def reconcile(ledger, sid, rows):
             if known and known[0] <= high:
                 previous = known.popleft()
             else:
-                tail[mid] = rows[mid]
+                tail[mid] = usages[mid]
                 if mid in unidentified or (loose and loose[0] <= high) or (previous is not None and previous >= low):
                     uncertain += 1
     return tail, uncertain
 
 
 def relay_ledger(db, sid, st, now, midnight, next_midnight):
-    """只读快照内计算会话和本地今日金额，全部成功后提交对账状态。"""
+    """只读快照内计算会话和本地今日金额。"""
     with CCSwitchLedger.open(db) as ledger:
         return aggregate_ledger(ledger, sid, st, now, midnight, next_midnight)
 
 
 def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
-    """账本提供候选、会话明细、估价、当前限额和当日合计。读完后才更新断点。"""
-    rows = {**st.get('matched', {}), **st['unl']}
-    rows = {mid: e for mid, e in rows.items() if e[U_TS] < 0 or e[U_TS] >= now - TAIL_AGE}
-    unl, uncertain = reconcile(ledger, sid, rows)
-    cost, unpriced = Decimal(0), st.get('anonymous', 0)
+    """账本提供候选、会话明细、估价、当前限额和当日合计。对账结果不存盘，每轮重放。"""
+    horizon = now - TAIL_AGE
+    usages = {u.mid: u for u in st.messages() if u.used and (u.stamp is None or u.stamp >= horizon)}
+    tail, uncertain = reconcile(ledger, sid, usages)
+    cost, unpriced = Decimal(0), len(st['nameless'])
     last = turn_since(st, now)
     fresh = recent = Decimal(0)
     for amount, used, stamp in ledger.session_amounts(sid):
@@ -1543,15 +1516,15 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
         fresh = max(Decimal(0), fresh - turn_amount(st['turn']['recent']))
     tail_today = Decimal(0)
     has_estimate = False
-    for mid, e in unl.items():
-        c = ledger.estimate(e)
+    for mid, u in tail.items():
+        c = ledger.estimate(u)
         if c is None:
             unpriced += 1
             continue
         cost += c
         has_estimate = True
         fresh += fresh_amount(st, mid, last, now, ledger.estimate)
-        if midnight <= e[U_TS] < next_midnight:
+        if u.stamp is not None and midnight <= u.stamp < next_midnight:
             tail_today += c
     day = time.strftime('%Y-%m-%d', time.localtime(now))
     pid, lim = ledger.current_provider()
@@ -1560,7 +1533,7 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
     if lim is not None and cur is None:
         pid, lim = None, None
     total = _ledger_sum(cost)
-    result = {
+    return {
         'cost': total,
         'estimate': has_estimate,
         'estimated_today': bool(tail_today),
@@ -1574,9 +1547,6 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
         'limit': lim,
         'provider_id': pid,
     }
-    st['matched'] = {k: v for k, v in rows.items() if k not in unl}
-    st['unl'] = unl
-    return result
 
 
 def track(st, key, value, now, epoch=None):
@@ -1717,20 +1687,18 @@ def turn_update(st, pid, cur, epoch, now, fresh=None, unpriced=0, uncertain=0, r
     return cur - base
 
 
-def hit_totals(st, pend, total):
+def hit_totals(st):
     """会话命中率的 (缓存读, 总输入, 是否剔除过消息)；算不出时总输入为 0。"""
     read, tin = st['cr'], st['in'] + st['cw'] + st['cr']
     unknown = st['unknown_reads']
     if not unknown:
         return read, tin, False
-    if unknown * HIT_GAP > total:
+    if unknown * HIT_GAP > len(st['msgs']):
         return 0, 0, False
     # 缺口消息的已知计数也在累计量里，整条扣掉：只扣读取量会让比例偏低。
-    for mid, mask in st['missing'].items():
-        if not mask & INPUT_BITS:
-            continue
-        inp, _, cw, cr, flag = (pend.get(mid) or st['history'][mid])[0]
-        if flag:
+    for u in st.messages():
+        if u.gap:
+            inp, _, cw, cr, _ = u.vals
             unknown -= 1
             read -= cr
             tin -= inp + cw + cr
@@ -2128,114 +2096,6 @@ def nn_int(v):
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
-def valid_usage_row(row):
-    return (isinstance(row, list) and len(row) == 8
-            and isinstance(row[U_MODEL], str) and utf8_ok(row[U_MODEL])
-            and all(nn_int(row[i]) and row[i] < TOK_MAX for i in range(U_IN, U_CW1 + 1))
-            # SQLite's timestamp binding must stay representable.
-            and type(row[U_TS]) is int and abs(row[U_TS]) < TOK_MAX
-            and type(row[U_INCOMPLETE]) is int and row[U_INCOMPLETE] in (0, 1))
-
-
-def valid_state(d):
-    """状态文件的结构校验：认不出本程序写出的形状就整份丢弃、从头重扫。
-
-    写回是原子替换，正常路径产不出坏形状；这里挡的是手工编辑、磁盘异常，以及将来
-    改了结构却忘升 STATE_V——那时的坏形状会让下面每一轮都抛异常：同步路径只看到
-    「助手没有输出」，于是该会话永久不出数，且没有任何提示。重扫最多多花几秒。
-    摘要相符的断点不走这里（见 state_ok）：只改字段形状、不加键时没有兜底，必须升 STATE_V。"""
-    if not isinstance(d, dict) or d.get('v') != STATE_V or not EMPTY.keys() <= d.keys():
-        return False
-    if not nn_int(d.get('day_verify', 0)):
-        return False
-    if d.get('ledger_db') is not None and not isinstance(d.get('ledger_db'), str):
-        return False
-    if not all(nn_int(d[k]) and d[k] < SUM_MAX for k in KEYS) or not nn_int(d['comp']):
-        return False
-    files = d['files']
-    if not isinstance(files, dict):
-        return False
-    for p, fs in files.items():
-        if not (isinstance(p, str) and isinstance(fs, dict)
-                and nn_int(fs.get('off')) and nn_int(fs.get('fp'))
-                and nn_int(fs.get('msgs')) and 'last_id' in fs
-                and ((fs['msgs'] == 0 and fs['last_id'] is None)
-                     or (fs['msgs'] > 0 and isinstance(fs['last_id'], str) and fs['last_id']))):
-            return False
-    pend = d['pend']
-    if not isinstance(pend, list) or len(pend) > PEND_KEEP:
-        return False
-    pending_ids = set()
-    pending_totals = [0] * len(KEYS)
-    if not isinstance(d['history'], dict) or not isinstance(d['missing'], dict):
-        return False
-    if any(not nn_int(mask) or mask & ~ALL_BITS for mask in d['missing'].values()):
-        return False
-    for e in chain(pend, d['history'].items()):                             # [message.id, [四列用量和读取量缺失标记, stop_reason]]
-        if not (isinstance(e, (list, tuple)) and len(e) == 2 and isinstance(e[0], str) and e[0]
-                and isinstance(e[1], list) and len(e[1]) == 2
-                and isinstance(e[1][1], bool)
-                and isinstance(e[1][0], list) and len(e[1][0]) == len(KEYS)
-                and all(nn_int(x) and x < TOK_MAX for x in e[1][0]) and e[1][0][4] <= 1):
-            return False
-        if e[0] in pending_ids:
-            return False
-        pending_ids.add(e[0])
-        for i, value in enumerate(e[1][0]):
-            pending_totals[i] += value
-    # 去重替换会从累计量扣回旧块。仍在队列里的用量必须已经包含在累计量中。
-    if files and sum(fs['msgs'] for fs in files.values()) != len(pending_ids):
-        return False
-    if not isinstance(d['origins'], dict) or not d['origins'].keys() <= pending_ids:
-        return False
-    if any(not isinstance(v, str) or not re.fullmatch('[a-f0-9]{64}', v) for v in d['origins'].values()):
-        return False
-    if not d['missing'].keys() <= pending_ids:
-        return False
-    if any(value > d[key] for key, value in zip(KEYS, pending_totals)):
-        return False
-    trk = d['trk']
-    if not isinstance(trk, dict):
-        return False
-    for t in trk.values():                     # track() / rate() 直接取这四个键
-        if not (isinstance(t, dict) and all(num(t.get(x)) for x in ('ew', 'lt', 'lv', 't0'))
-                and t['lt'] >= t['t0'] and t['lv'] >= 0):
-            return False
-        changes = t.get('changes', [])
-        if not isinstance(changes, list) or len(changes) > 8 or not all(
-                isinstance(pair, list) and len(pair) == 2 and all(num(x) for x in pair)
-                and pair[1] > 0 for pair in changes):
-            return False
-    timestamps = d['anonymous_ts']
-    if (not isinstance(timestamps, list) or len(timestamps) != d['anonymous']
-            or any(t is not None and (type(t) is not int or abs(t) >= TOK_MAX) for t in timestamps)):
-        return False
-    unl = d['unl']
-    if (not isinstance(unl, dict) or not isinstance(d['matched'], dict) or not nn_int(d['anonymous'])
-            or unl.keys() & d['matched'].keys() or not isinstance(d['zero_meta'], dict)):
-        return False
-    for mid, meta in d['zero_meta'].items():
-        if (mid not in pending_ids or mid in unl or mid in d['matched']
-                or not isinstance(meta, list) or len(meta) != 2
-                or not isinstance(meta[0], str) or len(meta[0]) > MODEL_MAX or not utf8_ok(meta[0])
-                or (meta[1] is not None and (type(meta[1]) is not int or abs(meta[1]) >= TOK_MAX))):
-            return False
-    for mid, row in chain(unl.items(), d['matched'].items()):               # 按位置存 8 列，见 U_*
-        if not (mid in pending_ids and mid in d['origins'] and utf8_ok(mid) and valid_usage_row(row)):
-            return False
-    changes = d.get('cost_changes', {})
-    if not isinstance(changes, dict) or not changes.keys() <= pending_ids:
-        return False
-    for entries in changes.values():
-        if not isinstance(entries, list) or any(
-                not (isinstance(entry, list) and len(entry) == 3
-                     and nn_int(entry[0]) and entry[0] < TOK_MAX
-                     and all(row is None or valid_usage_row(row) for row in entry[1:]))
-                for entry in entries):
-            return False
-    return True
-
-
 def main():
     if len(sys.argv) < 3:
         return
@@ -2268,17 +2128,13 @@ def main():
     hashed = skey.startswith('_h')
     state_path = os.path.join(TMP, f'claude-statusline-{skey}.json')
     st = new_state()
-    try:
-        # 与 bash 侧同一条：只读本人的普通文件，不跟随符号链接（O_NOFOLLOW）。
-        loaded = read_checkpoint(state_path)
-        if state_ok(loaded) and (not hashed or loaded.get('sid') == sid):
-            st = loaded
-    except Exception:
-        pass
+    loaded = load_checkpoint(state_path)       # 与 bash 侧同一条：只读本人的普通文件，不跟随符号链接
+    if loaded is not None and (not hashed or loaded.get('sid') == sid):
+        st = loaded
     file_stats = {p: os.stat(p) for p in transcript_files(path)}
     # 路径移走但旧文件仍在，或首次接入账本时，旧游标不再代表这次要统计的文件与尾部。
     ledger_key = local or db
-    rebuild_ledger = ledger_key and (ledger_key != st.get('ledger_db') or st.get('ledger_v') != 2)
+    rebuild_ledger = ledger_key and ledger_key != st.get('ledger_db')
     if not st['files'].keys() <= file_stats.keys() or rebuild_ledger:
         st = new_state()
     for p, info in file_stats.items():         # 约束 6：替换、变短或游标处的内容变化 → 整体重扫
@@ -2286,18 +2142,14 @@ def main():
         if fs and not checkpoint_matches(p, info, fs):
             st = new_state()
             break
-    st.pop('touched', None)                    # 旧断点残留的键（PR #1 后只写不读），读入后丢掉
     if hashed:
         st['sid'] = sid
     st['ledger_db'] = ledger_key
-    if ledger_key:
-        st['ledger_v'] = 2
-    pend = OrderedDict(st['pend'])
 
     scan_budget = ScanBudget()
     caught_up = True
     for p, info in file_stats.items():
-        if not scan_file(p, info, st, pend, state_path, scan_budget, p == path, bool(ledger_key)):
+        if not scan_file(p, info, st, state_path, scan_budget, p == path, bool(ledger_key)):
             caught_up = False
             break
 
@@ -2314,8 +2166,7 @@ def main():
             pass
     if local and caught_up:
         try:
-            relay, (midnight, next_midnight) = local_accounting(
-                st, now, kv, scan_budget, hashlib.sha256(os.fsencode(path)).hexdigest())
+            relay, (midnight, next_midnight) = local_accounting(st, now, kv, scan_budget)
         except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError,
                 ImportError, AttributeError, RecursionError):
             relay = None
@@ -2327,7 +2178,6 @@ def main():
     pid = kv.get('pid')
     pid = pid if pid and TURN_ID.fullmatch(pid) else None
     turn = None                                # 本轮花费；没有可信的差额就不输出
-    st['trk'].pop('cost', None)                # 旧断点里 $/h 的追踪器（已删），读入后丢掉
     if relay:
         # 历史账单补记、价格修正不属于本轮：fresh 只含本次采样区间内新发生的部分
         epoch = local or 'ledger'
@@ -2414,7 +2264,7 @@ def main():
             d['rstate'] = 'error'
             d['rsource'] = local
     tin = st['in'] + st['cw'] + st['cr']
-    read, known, partial = hit_totals(st, pend, len(pend) + len(st['history']))
+    read, known, partial = hit_totals(st)
     if known:
         # 完整与紧凑写法各自从 token 整数比计算，避免先到一位小数再到整数的二次进位。
         tenths = (read * 1000 + known // 2) // known
@@ -2428,7 +2278,7 @@ def main():
         d['splv'], d['spout'] = forecast(st, sp[2], sp[0], sp[1], now, th, d)
     else:
         d['splv'] = d['spout'] = d['spwindow'] = '-'
-    d['msgs'] = str(len(pend) + len(st['history']))
+    d['msgs'] = str(len(st['msgs']))
     lines = [f"TOK={kv.get('fmt', '0')}"]
     if hashed:
         lines.append(f'sid={sid}')  # 摘要只用于定位，读数仍按完整 ID 核对归属。

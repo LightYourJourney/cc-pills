@@ -71,11 +71,10 @@ class SwitchSchema(test_tokens.Base):
                                         VALUES ('other','_session','claude','s',100,0,0,0,?,'0.05',200,'session_log')""",
                                      (now,))
                 before = Path(db).read_bytes()
-                state = {'unl': {'direct': ['model', 5, 6, 7, 8, 0, now, False],
-                                 'tail': ['model', 100, 0, 0, 0, 0, now, False]}}
+                state = self.t.new_state()
+                state.add(self.t.Usage('direct', True, 5, 6, 8, 7, 0, 'model', now), True)
+                state.add(self.t.Usage('tail', True, 100, 0, 0, 0, 0, 'model', now), True)
                 result = self.t.relay_ledger(db, 's', state, now, *self.t.day_bounds(now))
-                self.assertEqual(set(state['matched']), {'direct'})
-                self.assertEqual(set(state['unl']), {'tail'})
                 amount = Decimal('0.3001' if case['schema'] >= 23 else '0.2501')
                 rollup = Decimal('0.50' if case['schema'] >= 6 else '0')
                 self.assertEqual(result['cost'], amount)
@@ -113,8 +112,9 @@ class AlternativeLedger(unittest.TestCase):
             def today_totals(self, pid, start, end, day, tail):
                 return Decimal('4') + tail, None
 
-        state = {'unl': {k: ['m', 1, 2, 0, 0, 0, 100, False] for k in ('a', 'b')}}
+        state = t.new_state()
+        for mid in ('a', 'b'):
+            state.add(t.Usage(mid, True, 1, 2, 0, 0, 0, 'm', 100), True)
         result = t.aggregate_ledger(Ledger(), 's', state, 100, 0, 86400)
-        self.assertEqual(set(state['matched']), {'a'})
         self.assertEqual(result['cost'], Decimal('2.25'))
         self.assertEqual(result['today_global'], Decimal('4.25'))
