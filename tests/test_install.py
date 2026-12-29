@@ -446,7 +446,7 @@ class Install(unittest.TestCase):
     def test_help_includes_full_header(self):
         r = self.run_sh('--help')
         self.assertEqual(r.returncode, 0)
-        for s in ('--with-subagent', '--with-conf', '--check', '--uninstall', '覆盖前把旧副本'):
+        for s in ('--with-subagent', '--with-conf', '--check', '--uninstall', '<文件名>.bak.<时间戳>'):
             self.assertIn(s, r.stdout)
         self.assertNotIn('set -u', r.stdout)
 
