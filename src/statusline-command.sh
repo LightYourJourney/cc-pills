@@ -29,7 +29,8 @@
 #                                           会话键见 session_key：常规 ID 用原名，特殊 ID 为 _x… / _h…，
 #                                           摘要键（_h…）的缓存第二行另有 sid=<完整 ID>；
 #                                           旁的 .cache.ts 是写入时刻，超过 TOK_STALE 秒
-#                                           同步路径丢弃派生项，只保留 stdin 的额度百分比）
+#                                           同步路径丢弃派生项，只保留 stdin 的额度百分比；
+#                                           窗口、日期、计价来源或提问换了的读数同样丢弃，归属见 TOK_MAP）
 #     $SLT/claude-statusline-<会话键>.json （statusline-tokens.py 的续读断点）与 claude-sl-vol-<会话键>.json
 #                                           （断点里每轮都变的部分，按摘要与前者配对）
 #     $SLT/claude-sl-status.cache          （拉取时刻 epoch \t indicator，全会话共享）
@@ -97,7 +98,8 @@
 #     低信息量时隐藏：5h 的重置倒计时、以及整个 7d，只在已用 ≥ WARN_AT 或节奏告警时出现。
 #     已用 ≥ 100% 判最高级并显示「用尽」。
 #   - 本轮花费（+$1.84）：从用户发出当前提问起累计的花费，由 statusline-tokens.py 按 stdin 的 prompt_id 切换起点
-#     （规则见其 turn_update 与 docs/DECISIONS.md「费用胶囊：本轮花费」）；会话费用隐藏、缓存过期、四舍五入后是 $0.00 时隐藏。
+#     （规则见其 turn_update 与 docs/DECISIONS.md「费用胶囊：本轮花费」）；会话费用隐藏、缓存过期、四舍五入后是 $0.00 时隐藏；
+#     缓存里的提问（turnid）与 stdin 的 prompt_id 对不上时隐藏（换提问后、后台刷新前）；中转站没有账本金额时也不显示。
 #   - cache：prompt_cache.expires_at 倒计时（TTL 取 prompt_cache.ttl）。剩余 ≥ TTL/2
 #     时隐藏；TTL/6 ~ TTL/2 在尾段弱化显示；不足 TTL/6 升为黄色胶囊；expires_at 已过才判
 #     cold（红），并附「+<recache_tokens_if_cold>」= 过期后下一轮要按 cache write 重写的
@@ -245,8 +247,15 @@ PALETTE_V=8              # 色板缓存格式版本：theme.py 新增 / 改名�
 JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
-# token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
-TOK_MAP=" in:t_in out:t_out turn:p_turn comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest rstate:r_state hitpart:t_hitpart q5raw:q5raw q7raw:q7raw turnat:p_turnat "
+# token 缓存「键:变量:归属」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
+# 变量为空 = 只用于核对、不落变量。归属 = 这个读数只在什么还对得上时有效，字母可组合，空 = 只随整份缓存过期：
+#   5 / 7 / g  采样时的 5h / 7d / 网关窗口仍是本帧的窗口，且预测时刻没过
+#   b          日预算的预测时刻没过
+#   d          采样那天没过完
+#   s          计价来源没变（订阅 ↔ 中转站、换计价配置）
+#   p          还是同一问
+# 以后加读数只要在这里写明它属于谁：哪些归属失效、怎么判，读缓存处统一处理，不用另列清空名单。
+TOK_MAP=" in:t_in: out:t_out: turn:p_turn:sp comp:comp: q5lv:q5lv:5 q5out:q5out:5 q7lv:q7lv:7 q7out:q7out:7 dlv:dlv:sdb dout:dout:sdb rcost:r_cost:s runpriced:r_unpriced:s rtoday:r_today:sd rlimit:r_limit:sd hit:t_hit: splv:splv:g spout:spout:g msgs:msgs: hit0:t_hit0: q5reset:: q7reset:: spwindow:: rdate:: rglobal:r_global:sd runcertain:r_uncertain:s q5eta:: q7eta:: deta:: speta:: rsource:r_source:s rpartial:r_partial:s rend:: ralert:r_alert:sd rest:r_est:s rgest:r_gest:s rstate:r_state:sd hitpart:t_hitpart: q5raw:: q7raw:: turnat:p_turnat:sp turnid:: "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -754,7 +763,7 @@ cost_key() {
 # 没有 5h 时前两项写 -；百分比截断到三位小数），这里只读：只用内建（约束 17），任何一段不合法整行不用。
 # 依赖 q7arg（"已用,重置时刻"）；成功置 SQ_OK=1 与 sq5r / sq5p / sq7p。
 QPCT_RE='^(100(\.0{1,3})?|[0-9]{1,2}(\.[0-9]{1,3})?)$'
-SQ_OK=0; sq5r=""; sq5p=""; sq7p=""; QD=""; QL=""
+SQ_OK=0; sq5r=""; sq5p=""; sq7p=""; QD=""
 quota_shared() {
   local qr f line r5 p5 p7 extra
   SQ_OK=0; sq5r=""; sq5p=""; sq7p=""
@@ -781,14 +790,17 @@ qdisp() {
   [ "$i" -gt 99 ] && i=99
   QD=$i
 }
-# qleft <绝对时刻> → QL：距重置的倒计时，写法同 jq 的 dfmt（已过 / 超过一年不显示）
-qleft() {
-  local s=$(( $1 - now ))
-  if [ "$s" -le 0 ] || [ "$s" -gt 31536000 ]; then QL=""
-  elif [ "$s" -lt 60 ]; then QL=${s}s
-  elif [ "$s" -lt 3600 ]; then QL=$((s / 60))m
-  elif [ "$s" -lt 86400 ]; then printf -v QL '%dh%02dm' "$((s / 3600))" "$((s % 3600 / 60))"
-  else QL="$((s / 86400))d$((s % 86400 / 3600))h"; fi
+# countdown <绝对时刻> → CD：从现在起的倒计时，写法同 jq 的 dfmt；已过、超过一年、不是 1–12 位数字时为空
+countdown() {
+  local s
+  CD=""
+  [[ $1 =~ ^[0-9]{1,12}$ ]] || return 0
+  s=$(( 10#$1 - now ))
+  if (( s <= 0 || s > 31536000 )); then :
+  elif (( s < 60 )); then CD=${s}s
+  elif (( s < 3600 )); then CD=$((s / 60))m
+  elif (( s < 86400 )); then printf -v CD '%dh%02dm' "$((s / 3600))" "$((s % 3600 / 60))"
+  else CD="$((s / 86400))d$((s % 86400 / 3600))h"; fi
 }
 
 # ── 后台刷新模式（--refresh <dir> <tp> <sid> <mode> <cost> <q5> <q7> <sp> <prompt_id>）──────
@@ -1141,7 +1153,7 @@ daypct=""; WCALC=0        # 日预算 / 日限额的已用百分比、各组宽�
 [ -z "$q5" ] && [ -z "$q7" ] && relay_env && mode=relay
 # 过期窗口仍能识别订阅模式，旧窗口的百分比与用尽提醒均已失效。
 # q5=expired 交给助手：本会话的 5h 窗口已过、别的会话已进入新窗口时，预测也要跟到新窗口（见 quota_effective）
-q5exp=0; q5raw=""; q7raw=""        # 先清空，不继承环境变量；缓存里读到才有值
+q5exp=0
 [ "$q5" = expired ] && { q5=""; q5exp=1; q5arg=expired; }
 [ "$q7" = expired ] && q7=""
 
@@ -1206,7 +1218,7 @@ clean_display branch; clean_display gstatus
 
 # ── token / 节奏 / 中转站缓存（键=值，见 statusline-tokens.py）───────────
 session_key "$sid"
-declare -A TK=()                                  # 缓存里读到的「键 → 值」，最后按 TOK_MAP 落到变量
+declare -A TK=()                                  # 缓存里读到的「键 → 值」，核对归属后按 TOK_MAP 落到变量
 tokf="${SLT}/claude-sl-tok-${skey}.cache"
 tok_ok=1
 tok_loaded=0                                     # 读到本版格式的 token 缓存（区分「尚未刷新」与「刷新失败」）
@@ -1228,8 +1240,8 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
   # 首行是格式版本：不符（升级后磁盘上的旧文件、别的版本写的）整份不读，等下一轮刷新重写。
   # 其后每行「键=值」，按 TOK_MAP 落到变量；不认识的键忽略。缓存内容同样不可信（约束 16）：
   # 键只收小写字母与数字（它要当数组下标；目标变量名只取自 TOK_MAP）；值只收生产者会写的
-  # 形状——字母数字加 . $ / 或「用尽」，不符的那一项按没有处理（宁缺勿假）。等级不在这里认：
-  # pl / al / risky 只认四个已知值，其余等同于没有。值另有长度上限 64（12-10 用户裁定）：生产者
+  # 形状——字母数字加 . $ / 或「用尽」（窗口标识与提问 ID 各有自己的字符集），不符的那一项按没有处理
+  # （宁缺勿假）。等级不在这里认：pl / al / risky 只认四个已知值，其余等同于没有。值另有长度上限 64（12-10 用户裁定）：生产者
   # 写得出的最长值约 31 个字符（窗口标识「1.7976931348623157e+308,monthly」），留一倍余量；
   # 字符集合法的超长值会原样上屏。
   {
@@ -1245,20 +1257,13 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
       [ "${#v}" -le 64 ] || continue
       case "$k" in
         q5reset|q7reset|spwindow|q5raw|q7raw) case "$v" in *[!A-Za-z0-9.,+-]*) continue ;; esac ;; # 指数写法可含正负号，仅作字符串比对
+        turnid) case "$v" in *[!A-Za-z0-9_-]*) continue ;; esac ;;         # 字符集同 jq 里的提问 ID
         *) case "$v" in 用尽) ;; *[!A-Za-z0-9.\$/]*) continue ;; esac ;;
       esac
       TK[$k]=$v
     done
   } < "$tokf"
 fi
-for m in $TOK_MAP; do printf -v "${m#*:}" '%s' "${TK[${m%%:*}]-}"; done   # 没读到的项清空
-# 预测只属于采样时的窗口。旧缓存没有窗口标识，仍用「当前未满但缓存已用尽」排除矛盾值。
-check_window() {  # 当前百分比、当前标识、缓存标识、等级变量、倒计时变量
-  if { [ -n "$3" ] && [ "$2" != "$3" ]; } ||
-     { [ -n "$1" ] && [ "$1" -lt 100 ] && [ "${!5}" = 用尽 ]; }; then
-    printf -v "$4" '%s' ''; printf -v "$5" '%s' ''
-  fi
-}
 # 账号级额度共享（12-16）：逐项决定显示 stdin 还是共享值。stdin 的 raw（"已用,重置时刻"）与缓存里助手
 # 上次见到的 q5raw / q7raw 不同（刚收到响应、后台还没发布），或缓存没有 raw → 用 stdin；否则用共享值。
 # 5h 另有窗口之分：共享的重置时刻更晚（别的会话已进入新窗口，含本会话的窗口已过期）→ 共享的整窗口；
@@ -1266,61 +1271,62 @@ check_window() {  # 当前百分比、当前标识、缓存标识、等级变量
 q5win=${q5arg#*,}                                         # 5h 窗口标识：用共享值时换成共享的重置时刻
 quota_shared
 if [ "$SQ_OK" = 1 ]; then
-  [ -n "$q7" ] && [ "$q7arg" = "$q7raw" ] && { qdisp "$sq7p"; q7=$QD; }
+  [ -n "$q7" ] && [ "$q7arg" = "${TK[q7raw]-}" ] && { qdisp "$sq7p"; q7=$QD; }
   if [ -n "$sq5r" ] && [ "$sq5r" -gt "$now" ] && [ "$sq5r" -le $((now + 18600)) ]; then   # 上限同助手的 QUOTA_R5_MAX
     use=0; own=$q5win
     if [ "$q5exp" = 1 ]; then use=1
     elif [ -n "$q5" ] && [[ $own =~ ^[1-9][0-9]{0,11}$ ]]; then
       if [ "$sq5r" -gt "$own" ]; then use=1
-      elif [ "$sq5r" -eq "$own" ] && [ "$q5arg" = "$q5raw" ]; then use=1; fi
+      elif [ "$sq5r" -eq "$own" ] && [ "$q5arg" = "${TK[q5raw]-}" ]; then use=1; fi
     fi
     if [ "$use" = 1 ]; then
       qdisp "$sq5p"; q5=$QD
-      [ "$sq5r" = "$own" ] || { qleft "$sq5r"; q5r=$QL; }
+      [ "$sq5r" = "$own" ] || { countdown "$sq5r"; q5r=$CD; }
       q5win=$sq5r
     fi
   fi
 fi
-check_window "$q5" "$q5win" "$q5reset" q5lv q5out
-check_window "$q7" "${q7arg#*,}" "$q7reset" q7lv q7out
-check_window "$sp" "${sparg#*,}" "$spwindow" splv spout
-# 预测用绝对时间。过期预测不代表已用尽，同时清除旧告警，百分比仍由当前帧决定。
-refresh_eta() {
-  local deadline=$1 level=$2 output=$3 secs label
-  [ -n "$deadline" ] && [ -n "${!output}" ] || return 0
-  if [[ ! $deadline =~ ^[0-9]{1,12}$ ]] || (( 10#$deadline <= now || 10#$deadline > now + 31536000 )); then
-    printf -v "$output" '%s' ''
-    printf -v "$level" '%s' ''
-    return 0
+# 缓存里的读数各有归属（见 TOK_MAP），归属对不上本帧的不落到变量。STALE 收集失效的字母，初值 -
+# 让 [$STALE] 永远是合法的字符类。额度窗口要用上面合并后的百分比与窗口标识，所以核对排在合并之后。
+STALE=-
+# tok_window <归属> <键前缀> <当前已用%> <当前窗口标识> <缓存里的标识>：标识不符（采样时是别的窗口）或
+# 预测时刻不可用 → 归属失效，否则把缓存里写好的倒计时换成从现在算起的。没有标识的旧缓存，用「当前未满
+# 但缓存写着用尽」排除矛盾值。过期预测不代表已用尽，旧告警一起清掉，百分比仍由当前帧决定。
+tok_window() {
+  if { [ -n "$5" ] && [ "$4" != "$5" ]; } ||
+     { [ -n "$3" ] && [ "$3" -lt 100 ] && [ "${TK[${2}out]-}" = 用尽 ]; }; then
+    STALE+=$1
+  elif [ -n "${TK[${2}eta]-}" ] && [ -n "${TK[${2}out]-}" ]; then
+    countdown "${TK[${2}eta]}"
+    if [ -n "$CD" ]; then TK[${2}out]=$CD; else STALE+=$1; fi
   fi
-  secs=$((10#$deadline - now))
-  if (( secs < 60 )); then label=${secs}s
-  elif (( secs < 3600 )); then label=$((secs/60))m
-  elif (( secs < 86400 )); then printf -v label '%dh%02dm' "$((secs/3600))" "$((secs%3600/60))"
-  else label="$((secs/86400))d$((secs%86400/3600))h"; fi
-  printf -v "$output" '%s' "$label"
 }
-refresh_eta "$q5eta" q5lv q5out
-refresh_eta "$q7eta" q7lv q7out
-refresh_eta "$speta" splv spout
-refresh_eta "$deta" dlv dout
-if [[ $r_end =~ ^[0-9]{1,12}$ ]]; then
-  (( now < 10#$r_end )) || { r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; r_state=""; }
-elif [ -n "$rdate" ]; then
+tok_window 5 q5 "$q5" "$q5win" "${TK[q5reset]-}"
+tok_window 7 q7 "$q7" "${q7arg#*,}" "${TK[q7reset]-}"
+tok_window g sp "$sp" "${sparg#*,}" "${TK[spwindow]-}"
+tok_window b d "" "" ""                          # 日预算没有窗口标识，只看预测时刻
+# 日合计只属于采样那天：本地计价写 rend（当日结束时刻），CC Switch 只写 rdate；两个都没有按没过期
+if [[ ${TK[rend]-} =~ ^[0-9]{1,12}$ ]]; then
+  (( now < 10#${TK[rend]} )) || STALE+=d
+elif [ -n "${TK[rdate]-}" ]; then
   printf -v today '%(%Y%m%d)T' "$now"
-  [ "$rdate" = "$today" ] || { r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; r_state=""; }
+  [ "${TK[rdate]}" = "$today" ] || STALE+=d
 fi
-# turn 与同一份缓存里的 rcost 同源。模式刚切换时隐藏另一种口径的本轮花费。
+# 计价来源：订阅写的缓存没有 rcost / rsource；中转站的要与本帧的计价键一致（只有中转站才算摘要）
 if [ "$mode" = sub ]; then
-  [ -n "$r_cost" ] && p_turn=""
-  r_cost=""; r_today=""; r_limit=""
+  [ -z "${TK[rsource]-}${TK[rcost]-}" ] || STALE+=s
 else
   cost_key
-  if [ "$r_source" != "$COST_KEY" ]; then
-    r_cost=""; r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; r_state=""
-  fi
-  [ -n "$r_cost" ] || p_turn=""
+  [ "${TK[rsource]-}" = "$COST_KEY" ] || STALE+=s
 fi
+# 本轮花费属于某一问：换了提问而后台还没刷新时，缓存里是上一问的。stdin 没有 prompt_id 时无从核对
+[ -z "$promptid" ] || [ "${TK[turnid]-}" = "$promptid" ] || STALE+=p
+for m in $TOK_MAP; do                            # 失效的与没读到的一律清空
+  [[ $m == *:: ]] && continue                    # 只用于核对的键不落变量
+  v=${m#*:}
+  [[ $m == *:*:*[$STALE]* ]] && m=-              # 归属失效：改取 TK 里不会有的键，得到空
+  printf -v "${v%:*}" '%s' "${TK[${m%%:*}]-}"
+done
 # comp 要进 [ -gt ]：非数字、超过 9 位（19 位会让 [ ] 报「需要整数」写 stderr）按没有处理，
 # 其余按十进制规范化（007 → 7，约束 18）
 case "$comp" in ''|*[!0-9]*|??????????*) comp="" ;; *) comp=$((10#$comp)) ;; esac
@@ -1945,9 +1951,12 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   fi
 elif [ -n "$costraw" ]; then
   money "$costraw"
-  if [ "$mode" = sub ]; then item cost usd ACC "$MONEY"
-  else                       item cost usd ACC "${MONEY:+${MONEY}*}"; fi
-  item turn usd "$turnrole" "${MONEY:+$p_turn}"
+  if [ "$mode" = sub ]; then
+    item cost usd ACC "$MONEY"
+    item turn usd "$turnrole" "${MONEY:+$p_turn}"
+  else
+    item cost usd ACC "${MONEY:+${MONEY}*}"      # 本轮花费与 rcost 同源：账本金额没有时不挂在标价估算后面
+  fi
 fi
 if [ "$mode" = relay ] && [ -z "$r_cost" ]; then
   if [ "$tok_ok" = 0 ]; then item today usd SEC "已过期"

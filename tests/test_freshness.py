@@ -6,11 +6,13 @@
 """
 import json
 import os
+import re
 import subprocess
 import time
 import unittest
 
-from _util import RENDERER_FACTS, SCRIPT, Sandbox, color_of, iso_utc, strip
+from _util import FIELDS, RENDERER_FACTS, SCRIPT, Sandbox, color_of, iso_utc, strip
+from test_render import frozen_at
 
 
 def write_ts(sb, sid, age=0):
@@ -102,6 +104,132 @@ class Freshness(unittest.TestCase):
                                                                  'period': 'daily'})))
             self.assertEqual(o.count('用尽'), 2)
             self.assertIn('5h 100%', o)
+
+    def test_first_frame_of_a_new_prompt_hides_the_previous_spend(self):
+        """换提问后后台还没刷新：缓存里的本轮花费属于上一问，第一帧就要隐藏。stdin 没有 prompt_id
+        （旧版 Claude Code、首次提问前）时无从核对，照旧显示。"""
+        with Sandbox() as sb:
+            sb.write_tok('np', turn='1.8400', turnid='a-1_B')
+            for pid, shown in (('a-1_B', True), ('b', False), (None, True)):
+                extra = {} if pid is None else {'prompt_id': pid}
+                o = strip(sb.render(sb.stdin('np', **extra)))
+                self.assertEqual('+$1.84' in o, shown, (pid, o))
+            sb.write_tok('np', turn='1.8400')            # 缓存不知道自己属于哪一问
+            self.assertNotIn('+$1.84', strip(sb.render(sb.stdin('np', prompt_id='a-1_B'))))
+
+    def test_every_reading_disappears_when_its_owner_changes(self):
+        """缓存里每个读数都写明属于谁（窗口 / 日期 / 计价来源 / 提问）：身份相符时它在画面上，只改那一个身份时
+        它不在。下表的键就是 FIELDS、归属就是脚本里 TOK_MAP 的归属——新增读数不写归属过不了这里。"""
+        with open(SCRIPT, encoding='utf-8') as f:
+            tok_map = [m.split(':') for m in re.search(r'^TOK_MAP="(.*)"$', f.read(), re.M).group(1).split()]
+        relay_env = {'ANTHROPIC_BASE_URL': 'https://relay.example'}
+        with Sandbox(conf_extra='gauge = off') as sb, Sandbox(conf_extra='gauge = off\nmotion = on') as moving:
+            n = sb.now
+            r5, r7, rsp = n + 2 * 3600 + 13 * 60 + 30, n + 47 * 3600 + 30 * 60 + 30, n + 8 * 3600 + 30
+            identity = {'q5reset': r5, 'q7reset': r7, 'spwindow': f'{rsp},daily', 'turnid': 'p1'}
+            # 归属字母 → 只改这一个身份
+            changed = {'5': {'q5reset': r5 + 60}, '7': {'q7reset': r7 + 60}, 'g': {'spwindow': f'{rsp + 60},daily'},
+                       'b': {'deta': n - 10}, 'd': {'rend': n - 10}, 's': {'rsource': 'local0123456789abcdef'},
+                       'p': {'turnid': 'p0'}}
+
+            def quota(q5=10, q7=10):
+                return dict(q5=q5, q7=q7, spend={'used_percentage': 61, 'period': 'daily'}, prompt_id='p1')
+
+            def sub(stdin=None, box=sb, cols=220, **cache):
+                return dict(box=box, stdin=quota() if stdin is None else stdin, env=None, cols=cols, cache=cache)
+
+            def relay(spend=False, cost=True, **cache):
+                stdin = {'prompt_id': 'p1'}
+                if spend:
+                    stdin['spend'] = {'used_percentage': 61, 'period': 'daily'}
+                base = {'rsource': 'local', 'rend': n + 3600}
+                if cost:
+                    base['rcost'] = '3.2100'
+                return dict(box=sb, stdin=stdin, env=relay_env, cols=220, cache=dict(base, **cache))
+
+            def text(want):
+                return lambda out, th: want in strip(out)
+
+            def crit(part):
+                return lambda out, th: color_of(out, part) == th['T_CRIT']
+
+            today = {'rtoday': '21', 'rlimit': '50'}
+            day = dict(today, dlv='bad', dout='44m', deta=n + 3690)
+            io = {'in': '172M', 'out': '1M'}
+            # 读数 → (归属, 场景, 画面上认得出它的判据)；场景为 None = 只用于核对、不上屏
+            table = {
+                'in': ('', sub(**io), text('↑172M')),
+                'out': ('', sub(**io), text('↓1M')),
+                'comp': ('', sub(comp='2'), text('↻2')),
+                'hit': ('', sub(hit='98.4'), text('hit 98.4%')),
+                'hit0': ('', sub({}, cols=40, hit='97.5', hit0='97'), text('97%')),
+                'hitpart': ('', sub(hit='98.4', hitpart='1'), text('~98.4%')),
+                'msgs': ('', sub(msgs='517'), text('m517')),
+                'q5lv': ('5', sub(q5lv='warn'), text('↺2h13m')),
+                'q5out': ('5', sub(q5out='1h11m'), text('out 1h11m')),
+                'q7lv': ('7', sub(q7lv='warn'), text('7d 10%')),
+                'q7out': ('7', sub(quota(q7=60), q7out='1d2h'), text('out 1d2h')),
+                'splv': ('g', sub(splv='bad'), crit('61%')),
+                'spout': ('g', sub(spout='3h33m'), text('out 3h33m')),
+                'turn': ('sp', sub(turn='1.8400'), text('+$1.84')),
+                'turnat': ('sp', sub(box=moving, turn='1.8400', turnat=int(time.time())),
+                           lambda out, th: color_of(out, '+$1.84') == th['L_USD']),
+                'dlv': ('sdb', relay(**day), crit('$21.00/$50.00')),
+                'dout': ('sdb', relay(**day), text('out ')),          # 过期后旧的倒计时也不能留下
+                'rsource': ('s', relay(rtoday='21', rgest='estimate'), text('~$21.00')),
+                'rcost': ('s', relay(), text('$3.21')),
+                'runpriced': ('s', relay(runpriced='2'), text('$3.21+')),
+                'runcertain': ('s', relay(runcertain='1'), text('$3.21?')),
+                'rpartial': ('s', relay(rpartial='unknown'), text('未定价')),
+                'rest': ('s', relay(rest='estimate'), text('~$3.21')),
+                'rgest': ('s', relay(rtoday='21', rgest='estimate'), text('~$21.00')),
+                'rtoday': ('sd', relay(rtoday='21'), text('$21.00')),
+                'rglobal': ('sd', relay(spend=True, rtoday='21', rglobal='33'), text('$33.00')),
+                'rlimit': ('sd', relay(**today), text('/$50.00')),
+                'ralert': ('sd', relay(rtoday='21', ralert='possible'), text('可能超支')),
+                'rstate': ('sd', relay(cost=False, rstate='error'), text('计价异常')),
+            }
+            for key in ('q5reset', 'q7reset', 'spwindow', 'rdate', 'rend', 'q5eta', 'q7eta', 'deta', 'speta',
+                        'q5raw', 'q7raw', 'turnid'):
+                table[key] = ('', None, None)
+            self.assertEqual(set(table), set(FIELDS))
+            self.assertEqual({k: v[0] for k, v in table.items()}, {k: own for k, _, own in tok_map})
+            self.assertEqual({k for k, v in table.items() if v[1] is None}, {k for k, var, _ in tok_map if not var},
+                             '落到变量的读数都要有上屏判据')
+
+            everything = {k: v for change in changed.values() for k, v in change.items()}
+            for key, (owners, scene, shown) in table.items():
+                if scene is None:
+                    continue
+                box = scene['box']
+
+                def frame(change):
+                    box.write_tok('own', **dict(identity, **dict(scene['cache'], **change)))
+                    out = box.render(box.stdin('own', **scene['stdin']), scene['cols'], env=scene['env'])
+                    return out, shown(out, box.theme())
+
+                for owner in owners or ['']:
+                    with self.subTest(reading=key, owner=owner):
+                        out, seen = frame({})
+                        self.assertTrue(seen, f'身份相符却认不出读数：{strip(out)}')
+                        out, seen = frame(changed[owner] if owner else everything)
+                        self.assertEqual(seen, not owner, strip(out))
+
+    def test_prediction_countdown_bounds(self):
+        """缓存里的预测时刻：从现在算倒计时；已过、超过一年、不是 1–12 位数字的不可用，旧的倒计时不留在画面上。"""
+        with Sandbox() as sb:
+            d = sb.stdin('cd', q5=60)
+            env, n = frozen_at(sb, sb.now), sb.now
+            for eta, want in ((n, None), (n + 1, '1s'), (n + 59, '59s'), (n + 60, '1m'), (n + 3599, '59m'),
+                              (n + 3600, '1h00m'), (n + 86399, '23h59m'), (n + 86400, '1d0h'),
+                              (n + 31536000, '365d0h'), (n + 31536001, None), (f'{n + 60:012d}', '1m'),
+                              (f'{n + 60:013d}', None), ((1 << 64) + n + 60, None), ('soon', None)):
+                with self.subTest(eta=eta):
+                    sb.write_tok('cd', q5out='stored', q5eta=eta)
+                    r = sb.render(d, 220, env=env, raw=True)
+                    self.assertEqual(r.stderr, '')
+                    found = re.search(r'out (\w+)', strip(r.stdout))
+                    self.assertEqual(found and found.group(1), want)
 
     def test_refresh_writes_timestamp(self):
         """生产者必须在缓存旁写 .ts；否则新鲜度检查只能永远按「旧缓存」处理。"""

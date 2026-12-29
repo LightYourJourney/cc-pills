@@ -1718,6 +1718,9 @@ class Semantics(unittest.TestCase):
             turn_cache('2.0000', '新提问')
             o = strip(sb.render(frame(7.0, prompt_id='abc-123_X')))   # 同步路径只读缓存
             self.assertIn('$7.00 +$2.00', o)
+            o = strip(sb.render(frame(7.0, prompt_id='next')))        # 刷新写出的 turnid 是上一问的：第一帧就不显示
+            self.assertIn('$7.00', o)
+            self.assertNotIn('+$', o)
             sb.render(frame(7.0, prompt_id='next'), env=live)         # 金额没变、只换了提问：立即重算
             turn_cache('0.0000', '换提问', wait=6)                     # 远短于 TOK_MIN_GAP：靠签名里的提问 ID，不是靠间隔
             self.assertNotIn('+$', strip(sb.render(frame(7.0, prompt_id='next'))), '$0.00 不显示')

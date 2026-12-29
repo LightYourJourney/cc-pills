@@ -519,6 +519,10 @@ class ContentSafety(CacheBase):
             sb.write_tok('rt', rcost='3.2100', rsource='local-stale', turn='1.8400')    # 口径（计价配置）对不上
             o = strip(sb.render(sb.stdin('rt'), env=relay))
             self.assertNotIn('+$1.84', o)
+            sb.write_tok('rt', rsource='local', turn='1.8400')            # 口径对得上，只是没有账本金额
+            o = strip(sb.render(sb.stdin('rt'), env=relay))
+            self.assertIn('$17.54*', o)
+            self.assertNotIn('+$1.84', o)
 
     def test_leading_zero_hit_ratio_is_decimal(self):
         """hit=08.5 要按十进制读成 8.5（短写法 9%），不能让它进算术展开时报非法八进制。"""

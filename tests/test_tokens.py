@@ -975,6 +975,7 @@ class TurnSpend(Base):
         self.assertEqual(out['turn'], '3.5000')                                   # 起点 10：上次见到的金额
         out = self.go(tp, 'cost=13.5', 'pid=p2')
         self.assertEqual(out['turn'], '0.0000', '新提问当帧：起点 = 上次见到的 13.5')
+        self.assertEqual(out['turnid'], 'p2', '本轮花费带着它属于哪一问（花费为 0 时也带）')
         self.assertEqual(self.go(tp, 'cost=20', 'pid=p2')['turn'], '6.5000')
 
     def test_invalid_prompt_ids_are_treated_as_absent(self):

@@ -24,6 +24,7 @@
      起点按 pid（stdin 的 prompt_id）切换：见到新的 prompt_id，起点取「上次见到的金额」（见 turn_update 的规则：
      金额回落、历史补记 / 调价平移起点，口径变了丢记录，本轮新增的未定价 / 不确定消息隐藏）。状态存在断点的可选键
      st['turn']，读不出按没有，不升 STATE_V。订阅用 stdin 费用（口径 stdin），中转站用账本 / 本地计价的会话金额。
+     缓存里随 turn 写出 turnid：换提问后、下一次刷新前，渲染侧发现它与 stdin 的 prompt_id 不符就不显示。
   3. 主对话 compact 次数（主 transcript 的 system/compact_boundary 且非 sidechain）。
   4. 默认对本会话去重用量按模型逐笔估价，本地自然日合计跨项目按消息 ID 去重。
      内置价：Claude（2026-12-14 核对）与 DeepSeek 官方价（2026-12-16 核对，UTC 工作日高峰 / 平时分价，
@@ -78,7 +79,8 @@
 输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个 FIELDS 指标；拿不到的指标整行不写（不用占位符）。
 bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一行；首行与它的 TOK_V 不符（别的
 版本写的缓存）则整份不读。各键：
-  in / out 总输入、输出    turn 本轮花费（十进制，写法同 rcost）    turnat 它最近一次上涨的时刻    comp compact 次数    hit 命中率%（一位小数）    msgs 消息数
+  in / out 总输入、输出    turn 本轮花费（十进制，写法同 rcost）    turnat 它最近一次上涨的时刻    turnid 它属于哪一问（prompt_id）
+  comp compact 次数    hit 命中率%（一位小数）    msgs 消息数
   hit0 命中率%（整数，紧凑写法用）    hitpart=1 命中率只含上报完整的消息
   q5lv q5out / q7lv q7out / dlv dout / splv spout   5h、7d、中转站日限额、网关花费限额的等级与用完倒计时
   rcost 中转站会话花费    runpriced 未计价消息数    rtoday 中转站今日    rlimit 日限额
@@ -204,7 +206,8 @@ TMP_PREFIX = '.claude-sl-state.'
 FIELDS = ('in', 'out', 'turn', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
           'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0',
           'q5reset', 'q7reset', 'spwindow', 'rdate', 'rglobal', 'runcertain', 'q5eta', 'q7eta', 'deta', 'speta',
-          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate', 'hitpart', 'q5raw', 'q7raw', 'turnat')
+          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate', 'hitpart', 'q5raw', 'q7raw', 'turnat',
+          'turnid')
 
 
 def fmt(n):
@@ -2364,7 +2367,8 @@ def main():
         return                                 # 未追平不出数（约束 2）
     d = {'in': fmt(st['in'] + st['cw'] + st['cr']), 'out': fmt(st['out']),
          'turn': ledger_amount(turn) if turn is not None else '-',
-         'turnat': str(int(st['turn']['rise'])) if turn else '-', 'comp': str(st['comp'])}
+         'turnat': str(int(st['turn']['rise'])) if turn else '-',
+         'turnid': st['turn']['id'] if turn is not None else '-', 'comp': str(st['comp'])}
     for k in ('q5', 'q7'):
         if k not in quota or quota[k][1] <= now:
             d[k + 'lv'] = d[k + 'out'] = d[k + 'reset'] = '-'
