@@ -34,11 +34,14 @@ The `+$1.84` after the session cost is what the session cost grew by since you s
 keyed on the `prompt_id` in Claude Code's status line input. A new prompt starts from the amount seen at the
 previous refresh (without `refreshInterval` the first frame of a turn already contains the first response),
 and shows nothing until the next background refresh has priced it.
-If the cost falls (recomputed after a restart), or old usage is back-filled or re-priced, the starting point
-moves with it, so neither counts as spend. Changing the cost basis (subscription / relay, price settings)
-drops the record and waits for the next prompt, as does a session picked up mid-turn. A message without a
-price, or an uncertain one, added during the current turn hides the figure (it would be too low); older ones
-do not. It is hidden when it rounds to `$0.00`, when the session cost is hidden, and when the cache is stale.
+If old usage is back-filled or re-priced, or a subscription's cost falls because a restart recomputed it, the
+starting point moves with it, so neither counts as spend. If a relay estimate turns out too high (a ledger
+entry replaces it, or the final block is cheaper than the first), the figure falls with it. Changing the cost
+basis (subscription / relay, price settings) drops the record and waits for the next prompt, as does a session
+picked up mid-turn. A message without a price, or an uncertain one, added during the current turn hides the
+figure (it would be too low); older ones do not. It is hidden when it rounds to `$0.00`, when the session cost
+is hidden, and when the cache is stale. If one session is open in two terminals (`claude -c` while the first is
+still running), each keeps its own record and only the one that refreshed last shows the figure.
 
 ### Manual CC Switch fallback
 

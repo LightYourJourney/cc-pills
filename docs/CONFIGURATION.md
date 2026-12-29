@@ -71,7 +71,7 @@ model_price_at = 2026-12-01T00:00:00+08:00,my-model,2,15,0.30,3.75,6
 model_price_at = 2026-12-14T14:00:00+08:00,my-model,3,15,0.30,3.75,6
 ```
 
-Local pricing remembers the initial system timezone, falling back to its UTC offset if no name is available. Override it with an IANA zone. Removing a config line preserves past rates. Exported events record an explicit timestamp (`explicit`) or detection time (`observed`).
+Local pricing remembers the initial system timezone, falling back to its UTC offset if no name is available. Override it with an IANA zone. The saved zone stays in use after you remove `budget_timezone` or run `clear-prices`; to return to the system timezone, set `budget_timezone` to its IANA name. Removing a config line preserves past rates. Exported events record an explicit timestamp (`explicit`) or detection time (`observed`).
 
 ```bash
 sl="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"

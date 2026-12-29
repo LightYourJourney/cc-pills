@@ -67,7 +67,7 @@ model_price_at = 2026-12-01T00:00:00+08:00,my-model,2,15,0.30,3.75,6
 model_price_at = 2026-12-14T14:00:00+08:00,my-model,3,15,0.30,3.75,6
 ```
 
-首次本地计费会保存系统时区，可用 IANA 名称覆盖。系统无法提供时区名时保存当时的 UTC 偏移。已检测到的价格历史会保留，移除配置行不会擦除旧版记录。内置价和自定义价均可导出，`explicit` 表示手动指定时间，`observed` 表示检测时间。
+首次本地计费会保存系统时区，可用 IANA 名称覆盖。系统无法提供时区名时保存当时的 UTC 偏移。删掉 `budget_timezone` 后仍用已保存的时区，`clear-prices` 也不清除它；要换回系统时区，把它的 IANA 名称写进 `budget_timezone`。已检测到的价格历史会保留，移除配置行不会擦除旧版记录。内置价和自定义价均可导出，`explicit` 表示手动指定时间，`observed` 表示检测时间。
 
 ```bash
 sl="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"
