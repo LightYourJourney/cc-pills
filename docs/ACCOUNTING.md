@@ -32,7 +32,8 @@ If only the uncertain portion pushes a budget over its cap, the bar shows `ÂèØËÉ
 
 The `+$1.84` after the session cost is what the session cost grew by since you sent the current prompt,
 keyed on the `prompt_id` in Claude Code's status line input. A new prompt starts from the amount seen at the
-previous refresh (without `refreshInterval` the first frame of a turn already contains the first response).
+previous refresh (without `refreshInterval` the first frame of a turn already contains the first response),
+and shows nothing until the next background refresh has priced it.
 If the cost falls (recomputed after a restart), or old usage is back-filled or re-priced, the starting point
 moves with it, so neither counts as spend. Changing the cost basis (subscription / relay, price settings)
 drops the record and waits for the next prompt, as does a session picked up mid-turn. A message without a
@@ -107,9 +108,9 @@ Misses use observations in exhausted windows. Empty denominators return `null`.
 
 ## Checkpoints
 
-The v15 checkpoint keeps message IDs and usage across the main and child logs,
-including IDs outside the 4,096-entry hot queue. Disk and memory use grow with
-distinct messages. A rotating 256 KiB checksum complements the cursor fingerprint.
+The checkpoint (format v16) keeps one record per message ID across the main and child logs.
+Disk and memory use grow with distinct messages. A checkpoint that was written by another
+version, or whose digest does not match, is discarded and rebuilt from the logs. A rotating 256 KiB checksum complements the cursor fingerprint.
 An earlier in-place edit in a large log may take several refreshes to detect.
 Each other transcript has a private `.claude-sl-day-<SHA256>.json` checkpoint keyed by its path. It stores daily counters, message metadata and the cursor without conversation text. All logs share a one-second budget for reading, parsing and saving new chunks, checked between chunks. A chunk can take longer. Reading and validating existing checkpoints and combining costs are outside that budget, so the refresh can take more than a second. Each completed chunk saves progress atomically so the next refresh can resume.
 

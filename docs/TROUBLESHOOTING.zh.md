@@ -33,7 +33,7 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 
 | 症状 | 先看哪一项 |
 |---|---|
-| 整行为空 | `环境/jq`、`环境/bash`、`数据/stdin`（会在临时目录里用两份夹具各跑一次，要求输出不同、不含 stdin 原文，且包含 ctxin 与模型 / ctx% / 费用 / 目录中的任一项） |
+| 整行为空 | `安装/statusLine`（`disableAllHooks` 为 `true` 时 Claude Code 不运行状态栏）、`环境/jq`、`环境/bash`、`数据/stdin`（会在临时目录里用两份夹具各跑一次，要求输出不同、不含 stdin 原文，且包含 ctxin 与模型 / ctx% / 费用 / 目录中的任一项） |
 | 只有文字、没有胶囊底色 | `缓存/色板`、`缓存/退避`、`环境/终端` |
 | 少了 `+$`（本轮花费）、`hit`、`io`、`msgs`、`out` | `缓存/token`（超过 `TOK_STALE` 会丢弃派生项） |
 | 少了分支 / 目录 | `环境/git`、`缓存/git` |
@@ -54,10 +54,10 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 |---|---|---|
 | 安装完整、配置合法 | 无 FAIL | 全部 |
 | 脚本没装 | FAIL | `安装/副本-statusline-command.sh` |
-| `statusLine` 没配 / 指向不存在 / 指向 `.bak` | FAIL | `安装/statusLine` |
+| `statusLine` 没配 / 指向不存在 / 指向 `.bak` / `disableAllHooks` 为 `true` | FAIL | `安装/statusLine` |
 | `settings.json` 缺失 / 不可读 / 不是普通文件 / 语法错误 | FAIL | `安装/settings.json` |
 | `jq` 缺失 | FAIL | `环境/jq` |
-| `python3` < 3.9 或缺失 | FAIL | `环境/python3` |
+| `python3` 缺失、无法运行或 < 3.9（按安装目录里的版本，不受项目钉的版本影响） | FAIL | `环境/python3` |
 | `bash` < 4.2 且没有 ≥4.2 的替代 | FAIL | `环境/bash` |
 | `bash` < 4.2 但有 ≥4.2 的替代（靠脚本换壳） | WARN | `环境/bash` |
 | 线上副本与仓库不一致 | WARN | `安装/副本-*` |
@@ -67,7 +67,7 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 | 面板状态权限不是 0600 / 不是普通文件 / 不属于本人 | WARN | `缓存/面板状态` |
 | 色板缓存缺失 / 首行与配置不符 / 缺少或非法颜色键 | WARN | `缓存/色板` |
 | 检测到色板生成失败标记，提示退避仍有效或下次刷新可重试 | WARN | `缓存/退避` |
-| 状态页缓存超过 10 分钟 / 格式损坏 / indicator 缺失或未知 / 不是普通文件 | WARN | `缓存/状态页` |
+| 后台近期试过拉取，状态页缓存仍超过 10 分钟；或缓存格式损坏 / indicator 缺失或未知 / 不是普通文件 | WARN | `缓存/状态页` |
 | token 缓存超过 15 分钟（按 `.ts` 或文件 mtime 计），且主会话、子任务或工作流的 transcript 近 15 分钟内有写入，或无法判断活跃度 | WARN | `缓存/token` |
 | token 缓存不是当前格式版本（旧版留下的 / 被截断） | WARN | `缓存/token` |
 | token 缓存是符号链接（会被忽略） | WARN | `缓存/token` |
@@ -78,6 +78,7 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 | 面板的写回失败标记不是普通文件（目录或符号链接，读不出原因） | WARN | `缓存/面板锁` |
 | 缓存目录不可写 | FAIL | `缓存/后台刷新` |
 | 显式 `CLAUDE_SL_TMP` 不存在或不可用（渲染不会创建显式根；自定义 `CLAUDE_CONFIG_DIR` 时，有效根下缺失的 `profile-<digest>` 子目录会在首次刷新创建，报 SKIP） | FAIL / SKIP | `缓存/根` |
+| `git` 无法运行 / git 拒绝读取仓库（如所有者不符） | WARN | `环境/git` / `缓存/git` |
 | 手动回退但找不到 CC Switch 库 | WARN | `数据/CCSwitch库` |
 | CC Switch 供应商不唯一 / 日限额值非法 / 当前供应商缺少可归属的 ID | WARN | `数据/CCSwitch库` |
 | 日限额未设置（当前供应商唯一） | SKIP | `数据/CCSwitch库` |

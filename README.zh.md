@@ -179,7 +179,8 @@ src/subagent-statusline.sh    agent 面板里每个 subagent 的状态行（上�
 mods/agent-row/               替代 subagentStatusLine 的 AgentRow mod
 .claude-plugin/               /plugin install 用的 marketplace 清单
 config/                       用户示例配置
-docs/                         DECISIONS.md（现行规则）与 HISTORY.md（审查沿革）
+docs/                         DECISIONS.md（现行规则）、HISTORY.md（审查沿革）、index.html（介绍页）
+GLOSSARY.md                   术语表：代码注释与 docs/DECISIONS.md 里的说法
 tools/lib/install_files.py    安装暂存与回滚
 tools/manage.py               `--manage` 统一入口：主栏与插件的更新和回滚
 tools/release.py              发布前验证与标签推送
@@ -221,7 +222,7 @@ CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 P
 
 `hit` 是主会话及子任务的缓存读取 token 占全部输入 token 的比例。缺少输入侧计数的消息不超过 5% 时，剔除它们再计算并加 `~` 前缀。缺口更大、无法剔除或分母为零时，改用带「进程」标记的进程级命中率；两者都不可用时隐藏。显式上报的零正常参与计算。
 
-升级到 v15 断点格式后，每个会话首次刷新时会在后台从日志重建 token 统计。较大的会话可能需要几次刷新才能追平。
+升级换了断点格式时（现为 v16），每个会话首次刷新会在后台从日志重建 token 统计。较大的会话可能需要几次刷新才能追平，本轮花费与预测随之重新开始。
 
 token 计数、费用、本轮花费、命中率和额度节奏都是**客户端估算**。订阅模式显示 Claude Code 提供的等价费用。中转站使用本地标价，实际账单可能受代理折扣或倍率影响。今日金额覆盖当前 Claude 配置目录下可读的当日同类别（Claude 或第三方）会话，缺价或信息不完整时隐藏本地预算预测。
 

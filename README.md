@@ -206,6 +206,7 @@ mods/agent-row/               AgentRow mod replacing subagentStatusLine
 .claude-plugin/               marketplace manifest for /plugin install
 config/                       example user configuration
 docs/                         DECISIONS.md (current rules), HISTORY.md (audit trail), index.html (introduction page)
+GLOSSARY.md                   the terms the code comments and docs/DECISIONS.md use (Chinese)
 tools/lib/install_files.py    installation staging and rollback
 tools/manage.py               `--manage` entry point: independent main / plugin update and rollback
 tools/release.py              CI checks and tag publication
@@ -249,7 +250,7 @@ Use `--publish` to create and push the annotated version tag after all nine requ
 
 The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If at most 5% of messages lack an input-side count, they are left out and the value gets a `~` prefix. If the gap is larger or cannot be isolated, or the denominator is zero, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available. An explicitly reported zero counts as a valid reading.
 
-On the first refresh after upgrading to checkpoint format v15, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
+When an upgrade changes the checkpoint format (currently v16), each session rebuilds its token totals from the transcript in the background on its first refresh. Large sessions can take several refreshes to catch up, and the current turn's spend and the forecasts start over.
 
 Token counts, costs, the current turn's spend, hit rates and quota pacing are **client-side estimates**. Subscription mode shows Claude Code's equivalent cost. Local relay costs can differ from a provider's bill. Daily estimates combine readable sessions of the same model category (Claude or third-party) in the active Claude configuration directory. Incomplete daily data disables local budget forecasts.
 
