@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 from pathlib import Path
-from _util import need_system_bash
+from _util import multibyte_locales, need_system_bash
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALL = os.path.join(REPO, 'install.sh')
@@ -82,6 +82,42 @@ class Install(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('subagentStatusLine', r.stdout)
 
+    def test_statusline_advice_tells_missing_from_foreign_command(self):
+        """/statusline 会让模型另写一份状态栏脚本、可能覆盖刚装好的，不能建议运行它。没配置时指向
+        --configure；已配置别的程序时照实说（--configure 不会改它），命令默认不显示。"""
+        r = self.run_sh()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('尚未配置 statusLine。运行 bash install.sh --configure 自动写入（先备份）', r.stdout)
+        self.assertIn('"statusLine": {"type": "command"', r.stdout)
+        self.assertNotIn('/statusline ', r.stdout)
+        other = {'statusLine': {'type': 'command', 'command': 'node /opt/other-bar.js'}}
+        r = self.run_sh(settings=other)
+        self.assertIn('statusLine 配置的是别的程序（未改动）', r.stdout)
+        self.assertIn('要换成 cc-pills，请手工改成：', r.stdout)
+        self.assertIn('"statusLine": {"type": "command"', r.stdout)
+        for absent in ('尚未配置 statusLine', '--configure', '/statusline ', 'other-bar'):
+            self.assertNotIn(absent, r.stdout)
+        self.assertIn('node /opt/other-bar.js', self.run_sh('--verbose').stdout)
+
+    def test_install_warns_when_all_hooks_are_disabled(self):
+        """disableAllHooks 为 true 时装好、指对了也不会运行。"""
+        r = self.run_sh(settings=dict(self.cmds(sub=False), disableAllHooks=True))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('statusLine 已指向它', r.stdout)
+        self.assertIn('⚠ settings.json 里 disableAllHooks 为 true：Claude Code 不运行 statusLine', r.stdout)
+        r = self.run_sh(settings=self.cmds(sub=False))
+        self.assertIn('statusLine 已指向它', r.stdout)
+        self.assertNotIn('disableAllHooks', r.stdout)
+
+    def test_rollback_reports_the_panel_script_it_removes(self):
+        self.assertEqual(self.run_sh().returncode, 0)
+        self.assertEqual(self.run_sh('--with-subagent').returncode, 0)
+        r = self.run_sh('--manage', 'rollback', 'main')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.lexists(os.path.join(self.dest, 'subagent-statusline.sh')))
+        self.assertIn('  已删除 subagent-statusline.sh（上一组安装里没有它）', r.stdout)
+        self.assertIn('settings.json 的 subagentStatusLine 若仍指向它，请删掉该键', r.stdout)
+
     def test_configure_only_merges_missing_key_with_private_backup(self):
         before = {'env': {'HELLO': 'world'}, 'permissions': {'allow': []}}
         settings = Path(self.dest) / 'settings.json'
@@ -134,6 +170,25 @@ class Install(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.run_sh('--check').returncode, 0)
 
+    def test_rollback_refuses_snapshot_that_fails_its_checksum(self):
+        """快照里某个脚本的内容与记录的摘要不符：拒绝回滚，已装的文件不动。"""
+        import base64
+
+        self.assertEqual(self.run_sh().returncode, 0)
+        dest = Path(self.dest)
+        with (dest / 'statusline-command.sh').open('a') as out:
+            out.write('# Previous copy\n')
+        self.assertEqual(self.run_sh().returncode, 0)
+        manifest = dest / '.cc-pills-previous.json'
+        snapshot = json.loads(manifest.read_text())
+        snapshot['previous']['statusline-tokens.py'] = base64.b64encode(b'# tampered\n').decode('ascii')
+        manifest.write_text(json.dumps(snapshot))
+        before = {f.name: f.read_bytes() for f in dest.iterdir()}
+        r = self.run_sh('--manage', 'rollback', 'main')
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('快照校验失败', r.stdout + r.stderr)
+        self.assertEqual({f.name: f.read_bytes() for f in dest.iterdir()}, before)
+
     def test_uninstall_and_same_version_reinstall_cannot_revive_old_snapshot(self):
         self.assertEqual(self.run_sh('--configure').returncode, 0)
         with Path(self.dest, 'statusline-command.sh').open('a') as out:
@@ -161,6 +216,8 @@ class Install(unittest.TestCase):
         rollback = ('--manage', 'rollback', 'main')
         r = self.run_sh(*rollback)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('  已删除 statusline-history.py（上一组安装里没有它）', r.stdout)
+        self.assertNotIn('subagentStatusLine', r.stdout)
         self.assertEqual((dest / 'statusline-command.sh').read_text(), old)
         self.assertFalse((dest / 'statusline-history.py').exists())
         self.assertEqual((dest / 'settings.json').read_bytes(), settings)
@@ -228,6 +285,64 @@ class Install(unittest.TestCase):
         )
         r = subprocess.run(['python3', '-I', '-c', script], capture_output=True, text=True, timeout=10)
         self.assertIn('settings.json 不是普通文件', r.stdout)
+
+    def test_manage_refuses_unverified_cli_and_foreign_marketplace(self):
+        """CLI 版本没验证过，或已有的同名市场不归本工具管（来源不是目录、目录不是自己那个）：
+        拒绝，不建插件快照目录，也不调 install / update。"""
+        manage = self.load_manage()
+        for label, release, markets, message in (
+                ('CLI 版本不在名单', '9.9.9', [], 'Claude Code 9.9.9 未通过本地市场切换验证'),
+                ('同名市场来自 github', '2.1.346', [{'name': 'cc-pills', 'source': 'github'}], '同名市场'),
+                ('同名市场是别的目录', '2.1.346',
+                 [{'name': 'cc-pills', 'source': 'directory', 'path': self.cfg}], '同名市场')):
+            with self.subTest(label):
+                calls = []
+
+                def cli(*args):
+                    calls.append(args)
+                    if args[0] == '--version':
+                        return release + ' (Claude Code)'
+                    return json.dumps(markets if args[:3] == ('plugin', 'marketplace', 'list') else [])
+
+                manage.cli = cli
+                with self.assertRaisesRegex(ValueError, message):
+                    manage.plugin('install')
+                self.assertFalse([c for c in calls if c[:2] in (('plugin', 'install'), ('plugin', 'update'))])
+                self.assertEqual(os.listdir(self.dest), [])
+
+    def test_manage_restores_old_plugin_when_update_fails_verification(self):
+        """更新后核验不过：市场目录换回旧版，让 CLI 再更新一次回到旧版，然后报错；
+        上一版快照 previous 不动。"""
+        manage = self.load_manage()
+        root = Path(self.dest) / '.cc-pills-agent-row'
+        root.mkdir(mode=0o700)
+        manage.REPO = Path(self.d) / 'newrepo'
+        market, previous = root / 'market', root / 'previous'
+        manifest = 'mods/agent-row/.claude-plugin/plugin.json'
+        for folder, release in ((manage.REPO, '2.0.0'), (market, '1.0.0'), (previous, '0.9.0')):
+            (folder / '.claude-plugin').mkdir(parents=True)
+            (folder / manifest).parent.mkdir(parents=True)
+            (folder / manifest).write_text(json.dumps({'name': 'cc-pills-agent-row', 'version': release}))
+        updates = []                              # 每次 update 时市场目录里的版本
+
+        def cli(*args):
+            if args[0] == '--version':
+                return '2.1.346 (Claude Code)'
+            if args[:3] == ('plugin', 'marketplace', 'list'):
+                return json.dumps([{'name': 'cc-pills', 'source': 'directory', 'path': str(market)}])
+            if args[:2] == ('plugin', 'update'):
+                updates.append(json.loads((market / manifest).read_text())['version'])
+                return ''
+            # CLI 一直报旧版：更新到 2.0.0 之后的核验过不了
+            return json.dumps([{'id': manage.ID, 'scope': 'user', 'version': '1.0.0', 'enabled': True}])
+
+        manage.cli = cli
+        with self.assertRaisesRegex(ValueError, '未通过核验'):
+            manage.plugin('update')
+        self.assertEqual(updates, ['2.0.0', '1.0.0'])
+        for folder, release in ((market, '1.0.0'), (previous, '0.9.0')):
+            self.assertEqual(json.loads((folder / manifest).read_text())['version'], release, folder.name)
+        self.assertEqual(sorted(os.listdir(root)), ['market', 'previous'])
 
     def test_installer_lists_and_verified_cli_versions_agree(self):
         """安装文件名单三处、插件管理版本白名单与 CI 作业两处必须同步，缺一处就会漏装或错配。"""
@@ -673,10 +788,6 @@ class Install(unittest.TestCase):
                   # 1.9–2.2 倍宽一点；平方级退化是十几倍，放到 6 倍既不误报也抓得住
                   ('脚本路径前黏着 20000 个字符', 'x' * 20000 + f'{home_dest}/{sc} yyyyyyyyyy', 2, 6),
                   ('脚本名后缀不干净 ×800', f'/a/{sc}.bak ' * 800, 1, 25),
-                  # -c 触发条件：`[[ $1 == *[引号]*"脚本名"* ]]` 在 3.2 上随引号数平方增长
-                  # （'a b' ×2000 / 4000 / 8000：0.12 / 0.48 / 1.93 s）
-                  ('-c 参数是无引号的路径，后接 8000 个引号词', f"bash -c /x/{sc} " + "'a b' " * 8000, 2, 30),
-                  ('-c 参数是无引号的路径，后接 20000 个单引号', f"bash -c /x/{sc} " + "'" * 20000, 2, 30),
                   # 第一个引号在 40000 字符之后：${1#*[引号]} 在 3.2 上要 7 分钟，${1%%[引号]*} 不受影响
                   ('第一个引号在 20000 个字符之后', 'x' * 20000 + f" '/x/{sc}' " + 'y' * 20000, 2, 6))
         for name, cmd, want_rc, factor in shapes:
@@ -711,6 +822,31 @@ class Install(unittest.TestCase):
                 small = max(min(cpu(call, 2500) for _ in range(2)), 0.05)
                 big = min(cpu(call, 20000) for _ in range(2))
                 self.assertLess(big, small * 13, f'20000 个转义 {big:.2f}s CPU，2500 个 {small:.2f}s')
+
+    def test_points_to_cpu_is_linear_on_quotes_after_dash_c_path(self):
+        """-c 参数是无引号的路径、后面跟大量引号：耗时随引号数线性增长。`[[ $1 == *[引号]*"脚本名"* ]]`
+        这类写法在 /bin/bash 3.2 上是平方级。数量放大 4 倍，线性约 4 倍，平方约 16 倍，上限 8 倍。
+        空格分开的引号词会让切词提前结束，平方级的部分在这一形态里最显眼。"""
+        if not os.path.exists('/bin/bash'):
+            need_system_bash(self, '没有 /bin/bash')
+        import resource
+        lib = os.path.join(REPO, 'tools', 'lib', 'points_to.sh')
+
+        def cpu(tail):
+            cmd = 'bash -c /x/statusline-command.sh ' + tail
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
+            r = subprocess.run(['/bin/bash', '-c', '. "$1"; points_to "$2" statusline-command.sh "$3"; echo $?',
+                                '_', lib, cmd, os.path.join(self.d, '.claude')],
+                               capture_output=True, text=True, env=self.env, timeout=120)
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            self.assertEqual(r.stdout.strip(), '2', r.stderr)
+            return (after.ru_utime + after.ru_stime) - (before.ru_utime + before.ru_stime)
+
+        for unit, k in (("'", 5000), ("'a b' ", 4000)):
+            with self.subTest(unit=unit):
+                small = max(min(cpu(unit * k) for _ in range(2)), 0.05)
+                big = min(cpu(unit * k * 4) for _ in range(2))
+                self.assertLess(big, small * 8, f'{unit!r}×{k * 4} {big:.2f}s CPU，×{k} {small:.2f}s')
 
     def test_norm_path_cmd_cpu_is_flat_on_quote_and_dot_runs(self):
         """norm_path_cmd 的跨窗 carry 不能无限增长（13 条终审发现的第 7 条）：窗尾连续的引号 / 点斜杠
@@ -992,7 +1128,9 @@ class Install(unittest.TestCase):
         for opts in ('-t', '-k', '-o onecmd', '-o keyword', '+t'):
             cmd = f'sh {opts} {P}'
             with self.subTest(cmd=cmd):
-                if self.points_to(cmd, home_dest, env=env) == 0:
+                got = self.points_to(cmd, home_dest, env=env)
+                self.assertIn(got, (0, 2), cmd)
+                if got == 0:
                     self.assertTrue(self.real_run(cmd, env), cmd)
 
     def test_points_to_prefix_assignment_changes_what_c_inner_expands(self):
@@ -1100,6 +1238,32 @@ class Install(unittest.TestCase):
                             self.fail(f'{shell} 在 {loc} 下不返回：{cmd}')
         if not ran:
             self.skipTest('这台机器没有 Big5 / eucJP / GB2312 / SJIS 的 locale')
+
+    def test_check_and_preview_run_in_non_utf8_multibyte_locales(self):
+        """同一批 locale 下，安装器与预览脚本自己的中文也会把引号吃掉：语法错误，什么都没做就退出。"""
+        locales = multibyte_locales()
+        if not locales:
+            self.skipTest('这台机器没有非 UTF-8 的多字节 locale')
+        self.assertEqual(self.run_sh(settings=self.cmds(sub=False)).returncode, 0)
+
+        def run(script, shell, loc, *args):
+            r = subprocess.run([shell, script, *args], capture_output=True, text=True, timeout=120,
+                               env=dict(self.env, LC_ALL=loc, PREVIEW_COLS='100'))
+            return r.returncode, r.stdout, r.stderr
+
+        shells = ['bash'] + ['/bin/bash'] * os.path.exists('/bin/bash')
+        for shell in shells:
+            want = run(INSTALL, shell, 'C', '--check')
+            self.assertEqual((want[0], want[2]), (0, ''), want)
+            for loc in locales:
+                with self.subTest(shell=shell, locale=loc):
+                    self.assertEqual(run(INSTALL, shell, loc, '--check'), want)
+        preview = os.path.join(REPO, 'tools', 'preview.sh')
+        for loc in locales:
+            with self.subTest(preview=loc):
+                rc, out, err = run(preview, 'bash', loc, 'tint')
+                self.assertEqual((rc, err), (0, ''))
+                self.assertIn('ctx', out)
 
     def test_dash_c_inner_terminates_on_multibyte_char_ending_in_backslash(self):
         """直接调 dash_c_inner（不经过 points_to 里的按字节处理）：SJIS 下 `文\\` 是单个字符，
@@ -1247,6 +1411,38 @@ class Install(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.dest, 'statusline-command.sh')),
                          '依赖不满足时不应安装任何副本')
 
+    def test_python_runs_in_the_install_folder(self):
+        """python3 可能是 pyenv / asdf 的垫片，按所在目录选解释器。助手从安装目录启动，版本要在那里问（还没建就在家目录），
+        安装本身也在那里跑：在钉了别的版本的项目目录里照样装得上。"""
+        import sys
+        b = os.path.join(self.d, 'bin')
+        os.makedirs(b)
+        low = os.path.join(b, 'low')
+        with open(os.path.join(b, 'python3'), 'w') as f:
+            f.write(f'#!/bin/sh\nif [ "$(pwd -P)" = "$(cat "{low}")" ]; then echo "Python 3.7.9"; exit 1; fi\n'
+                    f'exec "{sys.executable}" "$@"\n')
+        os.chmod(os.path.join(b, 'python3'), 0o755)
+        env = dict(self.env, PATH=b + os.pathsep + self.env['PATH'])
+        fresh = dict(env, CLAUDE_CONFIG_DIR=os.path.join(self.d, 'not-yet'))
+        for where, e, code in ((os.getcwd(), env, 0), (self.dest, env, 1), (self.d, fresh, 1), (self.dest, fresh, 0)):
+            with self.subTest(where=where, dest=e['CLAUDE_CONFIG_DIR']):
+                with open(low, 'w') as f:
+                    f.write(os.path.realpath(where))
+                r = self.run_sh(env=e)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertEqual('当前 Python 3.7.9' in r.stderr, code == 1, r.stderr)
+                if code == 0:
+                    r = self.run_sh('--manage', 'install', 'main', env=e)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_relative_config_folders_are_resolved_where_the_installer_runs(self):
+        env = dict(self.env, CLAUDE_CONFIG_DIR='rel/claude', XDG_CONFIG_HOME='rel/xdg')
+        for args in (('--with-conf',), ('--manage', 'install', 'main')):
+            with self.subTest(args=args):
+                r = subprocess.run(['bash', INSTALL, *args], capture_output=True, text=True, env=env, timeout=60, cwd=self.d)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertTrue(os.path.isfile(os.path.join(self.d, 'rel/claude/statusline-command.sh')))
+                self.assertTrue(os.path.isfile(os.path.join(self.d, 'rel/xdg/claude-statusline.conf')))
 
     def test_uninstall_refuses_hand_edited_copy_without_force(self):
         """线上副本与仓库不同（被手改过）时卸载拒绝删它、返回 1，别的未改动副本照删；加 --force
@@ -1327,21 +1523,28 @@ class Install(unittest.TestCase):
         self.assertEqual(self.run_sh().returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(self.dest, 'subagent-statusline.sh')))
 
-    @unittest.skipIf(os.geteuid() == 0, 'root 不受文件权限限制')
     def test_backup_failure_keeps_the_local_copy(self):
-        """备份失败还照样覆盖，用户对已安装副本的改动就没了。"""
-        self.assertEqual(self.run_sh().returncode, 0)
-        dst = os.path.join(self.dest, 'statusline-command.sh')
-        with open(dst, 'a') as f:
-            f.write('# 本地改动\n')
-        os.chmod(dst, 0o000)                    # 读不了 → 备份失败
-        r = self.run_sh()
-        os.chmod(dst, 0o644)
-        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
-        with open(dst) as f:
-            self.assertIn('# 本地改动', f.read(), '备份失败后仍覆盖了本地改动')
-        self.assertFalse([n for n in os.listdir(self.dest) if '.bak.' in n],
-                         '备份失败留下了空的 .bak 残留')
+        """备份写到一半磁盘满：整次安装停下，用户改过的副本原样，不留半截的 .bak。"""
+        import errno
+        import runpy
+        from unittest.mock import patch
+
+        install = runpy.run_path(os.path.join(REPO, 'tools/lib/install_files.py'))['install']
+        names = ['statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py']
+        dest = Path(self.dest)
+        for name in names:
+            (dest / name).write_text('本地改动 ' + name)
+
+        def disk_full(src, dst, **kwargs):
+            Path(dst).write_bytes(Path(src).read_bytes()[:4])
+            raise OSError(errno.ENOSPC, 'No space left on device')
+
+        with patch.dict(install.__globals__, report=lambda *args: None), patch('shutil.copy2', disk_full), \
+                self.assertRaisesRegex(OSError, 'No space left'):
+            install(Path(REPO), dest, None, names)
+        self.assertEqual(sorted(os.listdir(dest)), sorted(names))
+        for name in names:
+            self.assertEqual((dest / name).read_text(), '本地改动 ' + name)
 
     def test_group_install_rollback(self):
         """在最后一次替换注入故障。先前的普通文件、断链、空位和新配置都要恢复。"""
@@ -1392,6 +1595,70 @@ class Install(unittest.TestCase):
                     self.assertEqual(cfg.read_text(), 'user config')
                 if cfg.exists():
                     cfg.unlink()
+
+    def test_target_changed_by_someone_else_is_never_overwritten(self):
+        """安装期间别人改了某个目标：保留别人的内容，其余撤回原样。替换前发现就停下；撤销时才发现
+        已换好的目标又被改了，还要留下恢复目录（里面有旧副本）并说明。"""
+        import runpy
+        from unittest.mock import patch
+
+        install = runpy.run_path(os.path.join(REPO, 'tools/lib/install_files.py'))['install']
+        names = ['statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py']
+        dest = Path(self.dest)
+        replace = os.replace
+        # (场景, 换到哪个目标时别人动手, 被改的目标, 这次替换本身是否失败, 异常, 是否留恢复目录)
+        for label, at, victim, fails, error, kept in (
+                ('替换前被改', names[0], names[1], False, '安装期间目标有变化', False),
+                ('换好后被改，随后安装失败', names[2], names[0], True, 'injected', True)):
+            with self.subTest(label):
+                for f in dest.iterdir():
+                    f.unlink() if f.is_file() else shutil.rmtree(f)
+                for name in names:
+                    (dest / name).write_text('old ' + name)
+                messages = []
+
+                def meddle(src, dst):
+                    if dst == dest / at and not str(src).endswith('.old'):
+                        (dest / victim).write_text('别人的内容')
+                        if fails:
+                            raise OSError('injected')
+                    replace(src, dst)
+
+                with patch.dict(install.__globals__, report=lambda message, stream=None: messages.append(message)), \
+                        patch('os.replace', meddle), self.assertRaisesRegex(OSError, error):
+                    install(Path(REPO), dest, None, names)
+                for name in names:
+                    self.assertEqual((dest / name).read_text(), '别人的内容' if name == victim else 'old ' + name, name)
+                stages = list(dest.glob('.cc-pills-*'))
+                self.assertEqual(len(stages), int(kept), stages)
+                failures = [m for m in messages if '回滚失败' in m]
+                self.assertEqual(len(failures), int(kept), messages)
+                if kept:
+                    self.assertEqual((stages[0] / (victim + '.old')).read_text(), 'old ' + victim)
+                    for part in (str(dest / victim), '保留现场', f'恢复目录 {stages[0]}'):
+                        self.assertIn(part, failures[0])
+
+    def test_concurrent_installer_waits_for_the_directory_lock(self):
+        """另一个安装器持有安装目录的锁时，这一个排队等着、什么都不写；放锁后正常装完。"""
+        import fcntl
+        import sys
+
+        names = ['statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py']
+        fd = os.open(self.dest, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with subprocess.Popen([sys.executable, '-I', os.path.join(REPO, 'tools/lib/install_files.py'),
+                               REPO, self.dest, '', *names], env=self.env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    proc.wait(timeout=0.5)
+                self.assertEqual(os.listdir(self.dest), [])
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                self.assertEqual(proc.wait(timeout=60), 0)
+            finally:
+                proc.kill()
+        self.assertEqual(sorted(os.listdir(self.dest)), sorted(names))
 
     def test_rollback_main_after_user_removed_the_old_panel(self):
         """装有面板时 update main，按 README 删掉面板脚本后回滚：视为已停用，不装回来也不拒绝；
@@ -1485,6 +1752,34 @@ class Install(unittest.TestCase):
         self.assertNotIn('Errno', r.stderr)
         with open(real) as f:
             self.assertEqual(f.read(), '{}')
+
+    def test_configure_refuses_broken_or_non_object_settings(self):
+        """settings.json 损坏或不是 JSON 对象：--configure 拒绝，文件一个字节不变，脚本也不装。"""
+        settings = Path(self.dest) / 'settings.json'
+        for content, message in ((b'{broken', '安装失败'), (b'', '安装失败'),
+                                 (b'[]', 'settings.json 须为 JSON 对象'), (b'"x"', 'settings.json 须为 JSON 对象')):
+            with self.subTest(content=content):
+                settings.write_bytes(content)
+                r = self.run_sh('--configure')
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(message, r.stderr)
+                self.assertEqual(settings.read_bytes(), content)
+                self.assertEqual(os.listdir(self.dest), ['settings.json'])
+
+    def test_configure_refuses_settings_owned_by_someone_else(self):
+        """settings.json 不属于运行安装器的用户：--configure 拒绝，不改它，也不装脚本。"""
+        import runpy
+        from unittest.mock import patch
+
+        install = runpy.run_path(os.path.join(REPO, 'tools/lib/install_files.py'))['install']
+        dest = Path(self.dest)
+        (dest / 'settings.json').write_text('{}')
+        other = os.getuid() + 1
+        with patch.dict(install.__globals__, report=lambda *args: None), patch('os.getuid', lambda: other), \
+                self.assertRaisesRegex(OSError, '不是本人的普通文件'):
+            install(Path(REPO), dest, None, ['statusline-command.sh'], configure=True)
+        self.assertEqual((dest / 'settings.json').read_text(), '{}')
+        self.assertEqual(os.listdir(dest), ['settings.json'])
 
     def test_configure_keeps_settings_mode_and_creates_new_private(self):
         settings = Path(self.dest) / 'settings.json'
@@ -1852,6 +2147,28 @@ class Install(unittest.TestCase):
         with open(os.path.join(self.cfg, 'claude-statusline.conf')) as f:
             self.assertEqual(f.read(), 'theme = nord\n')
 
+    def test_config_created_between_check_and_write_is_preserved(self):
+        """确认配置不存在之后、写入示例之前，用户的配置出现了：不覆盖它。"""
+        import runpy
+        from unittest.mock import patch
+
+        install = runpy.run_path(os.path.join(REPO, 'tools/lib/install_files.py'))['install']
+        cfg = Path(self.cfg) / 'claude-statusline.conf'
+        real = tempfile.TemporaryDirectory
+        messages = []
+
+        def user_writes_first(*args, **kwargs):
+            if kwargs.get('dir') == cfg.parent:
+                cfg.write_text('theme = nord\n')
+            return real(*args, **kwargs)
+
+        with patch.dict(install.__globals__, report=lambda message, stream=None: messages.append(message)), \
+                patch('tempfile.TemporaryDirectory', user_writes_first):
+            install(Path(REPO), Path(self.dest), cfg, ['statusline-command.sh'])
+        self.assertEqual(cfg.read_text(), 'theme = nord\n')
+        self.assertIn(f'  配置已存在，未覆盖：{cfg}', messages)
+        self.assertEqual(os.listdir(self.cfg), ['claude-statusline.conf'])
+
     def repo_copy(self):
         """把安装器要用到的部分复制成一份可改动的仓库（src / config 是真副本，可以 chmod）。"""
         repo = os.path.join(self.d, 'repo')
@@ -1877,6 +2194,24 @@ class Install(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, (dest, args, r.stdout))
                 self.assertIn('src', r.stderr)
                 self.assertEqual({f: os.stat(os.path.join(src, f)).st_ino for f in os.listdir(src)}, before)
+
+    def test_manage_refuses_when_install_dir_is_the_source_directory(self):
+        """安装目录就是仓库 src：--manage 在动任何东西之前拒绝。"""
+        repo = self.repo_copy()
+        # manage.py 按自身解析后的位置认仓库，tools 要真复制一份
+        tools = os.path.join(repo, 'tools')
+        os.unlink(tools)
+        shutil.copytree(os.path.join(REPO, 'tools'), tools, ignore=shutil.ignore_patterns('__pycache__'))
+        src = os.path.join(repo, 'src')
+        before = sorted(os.listdir(src))
+        env = dict(self.env, CLAUDE_CONFIG_DIR=src, PATH=self.minimal_path())   # PATH 里没有 claude
+        for args in (('rollback', 'main'), ('install', 'plugin')):
+            with self.subTest(args=args):
+                r = subprocess.run(['bash', os.path.join(repo, 'install.sh'), '--manage', *args],
+                                   env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn('安装目录与源码相同', r.stderr)
+                self.assertEqual(sorted(os.listdir(src)), before)
 
     def test_non_regular_renderer_is_rejected_before_version_probe(self):
         repo = self.repo_copy()

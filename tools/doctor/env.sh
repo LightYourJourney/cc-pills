@@ -30,11 +30,18 @@ else
   fi
 fi
 
+# python3 可能是 pyenv / asdf / mise 的垫片，按所在目录选解释器：助手从安装目录启动（渲染脚本的 py），这里也在那里问
+py3() { (cd "$DEST" 2>/dev/null || :; exec python3 "$@"); }
 py=$(command -v python3 2>/dev/null)
-pver=""
-[ -n "$py" ] && pver=$("$py" -V 2>&1 | sed 's/[^0-9.]//g' | head -1)
+pver=""                                   # 空 = 没有 python3，或跑不起来
+[ -n "$py" ] && pver=$(py3 -V 2>/dev/null | sed 's/[^0-9.]//g' | head -1)
 if [ -z "$py" ]; then
   res FAIL 环境/python3 "未找到 python3" "后台的 token / 色板助手无法运行：brew install python"
+elif [ -z "$pver" ]; then
+  # 如垫片指到没装的版本、macOS 升级后的「xcrun: error」
+  perr=$(py3 -V 2>&1); perr=${perr%%$'\n'*}; perr=${perr//[[:cntrl:]]/}
+  res FAIL 环境/python3 "python3 无法运行：${perr:-没有任何输出}（${py}）" \
+    "后台的 token / 色板助手无法运行：给 pyenv / asdf 设一个已安装的全局版本，或 brew install python 并修正 PATH"
 elif ver_ge "$pver" "$PY_MIN"; then
   res PASS 环境/python3 "${pver}（${py}）"
 else
@@ -55,10 +62,16 @@ else
 fi
 
 git=$(command -v git 2>/dev/null)
+git_ok=0                                  # 缓存/git 用：在 PATH 里的 git 不一定跑得起来
 if [ -z "$git" ]; then
   res WARN 环境/git "未找到 git" "分支 / 目录状态项会消失，其余照常：xcode-select --install"
+elif gver=$(git --version 2>/dev/null) && [ -n "$gver" ]; then
+  git_ok=1
+  res PASS 环境/git "${gver#git version }（${git}）"
 else
-  res PASS 环境/git "$(git --version 2>/dev/null | sed 's/^git version //')（${git}）"
+  # 如 macOS 升级后的「xcrun: error」
+  gerr=$(git --version 2>&1); gerr=${gerr%%$'\n'*}; gerr=${gerr//[[:cntrl:]]/}
+  res WARN 环境/git "git 无法运行：${gerr:-没有任何输出}" "xcode-select --install，或修正 PATH"
 fi
 
 curl=$(command -v curl 2>/dev/null)

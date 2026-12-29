@@ -1,6 +1,6 @@
 import { adaptAgentInfo } from './agent-info.ts'
 import display from './display-cases.ts'
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import { dw, kfmt, register, sweepStale } from './register.tsx'
 
 // AgentRow 的输入是 AgentInfo 再加 rowIds / columns / body / isHidden。
@@ -298,16 +298,25 @@ function clocked($: any, on: any, start: number) {
   return [(ms: number) => { now += ms }, render] as const
 }
 
-// 不经引擎直接驱动 register：on 只收下处理函数，$ 只有假时钟，next 原样返回。挂载一次要几毫秒到
+// 不经引擎直接驱动 register：on 只收下处理函数，$ 只有假时钟与重画请求，next 原样返回。挂载一次要几毫秒到
 // 几百毫秒（看机器负载），要问几十上百次的用例走这里，免得撞上 5 秒的单例超时；body 能否被引擎
-// 接受由上面走引擎的用例守着。返回 [推进时钟, 渲染]，渲染结果是 body（原样放行时为 null）。
+// 接受由上面走引擎的用例守着。返回 [推进时钟, 渲染, 原始渲染, 定时记录]，渲染结果是 body（原样放行
+// 时为 null）；推进时钟会触发到点的 $.clock.after 回调。
 function direct(start: number) {
   let now = start
   let handler: any
   register(((_name: string, _filter: unknown, h: unknown) => { handler = h }) as any)
+  const timers = { waits: [] as number[], pending: [] as { due: number; fn: () => void }[], invalidated: [] as string[] }
+  const $ = {
+    clock: {
+      now: async () => now,
+      after: (ms: number, fn: () => void) => { timers.waits.push(ms); timers.pending.push({ due: now + ms, fn }) },
+    },
+    ui: { invalidate: (event: string) => { timers.invalidated.push(event) } },
+  }
   const renderRaw = async (over: Record<string, unknown> = {}) => {
     const e = { props: { ...row(over).props } }
-    const out = await handler({ clock: { now: async () => now } }, e, (x: unknown) => x)
+    const out = await handler($, e, (x: unknown) => x)
 
     return out === e ? null : (out.props.body as string)
   }
@@ -318,7 +327,14 @@ function direct(start: number) {
     return raw === null ? null : strip(raw)
   }
 
-  return [(ms: number) => { now += ms }, render, renderRaw] as const
+  const tick = (ms: number) => {
+    now += ms
+    const due = timers.pending.filter(t => t.due <= now)
+    timers.pending = timers.pending.filter(t => t.due > now)
+    for (const t of due) t.fn()
+  }
+
+  return [tick, render, renderRaw, timers] as const
 }
 
 test('a narrow row preserves context warnings and status without overflowing', async () => {
@@ -463,9 +479,9 @@ test('whitespace is folded the way the bash panel folds it', async ($, on) => {
   expect(text.startsWith('a   b c d  — ')).toBe(true)
 })
 
-test('the label wins over the description and is cleared on its way to the engine', async ($, on) => {
+test('the label wins over the description and is cleared everywhere but on mobile', async ($, on) => {
   // label 是模型写的进度摘要，优先于 description；正文已经带上它，props.label 必须清空，
-  // 否则引擎会在行首再画一遍
+  // 否则引擎会在行首再画一遍。手机端保留自己的行、body 画在下面，清空会让那一行没了名字
   let label: unknown = 'unset'
   on('clock.now', () => ({ value: Date.now() }))
   on('ui.render', ($: any, e: any) => {
@@ -474,16 +490,18 @@ test('the label wins over the description and is cleared on its way to the engin
 
     return Text({ children: strip(String(e.props.body ?? '')) })
   })
-  const ui = await $.ui.mount({
-    ...row({ label: '第 3 步：跑测试', description: '审查并发写' }),
-    surface: 'terminal',
-  })
-  const text = (await ui.find({ type: 'Text' }))?.text ?? ''
-  await ui.unmount()
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({
+      ...row({ label: '第 3 步：跑测试', description: '审查并发写' }),
+      surface,
+    })
+    const text = (await ui.find({ type: 'Text' }))?.text ?? ''
+    await ui.unmount()
 
-  expect(text.startsWith('第 3 步：跑测试  — ')).toBe(true)
-  expect(text).not.toContain('审查并发写')
-  expect(label).toBe('')
+    expect(text.startsWith('第 3 步：跑测试  — ')).toBe(true)
+    expect(text).not.toContain('审查并发写')
+    expect(label).toBe(surface === 'mobile' ? '第 3 步：跑测试' : '')
+  }
 })
 
 test('an increase within a second neither shows a rate nor moves the baseline', async ($, on) => {
@@ -652,16 +670,17 @@ test('a stall under an hour but over 600 s behaves as before expiry existed', as
   expect(await render({ id: 'mid', tokenCount: 210_000 })).toContain('↑2.0k/s')
 })
 
-test('the expiry sweep leaves a healthy row rate alone', async ($, on) => {
-  const [tick, render] = clocked($, on, 1_700_003_000_000)
+test('the expiry sweep leaves a healthy row rate alone', async () => {
+  const [tick, render] = direct(1_700_003_000_000)
   await render({ id: 'live', tokenCount: 100_000 })
   await render({ id: 'old', tokenCount: 5000 })
-  let last = ''
-  for (let i = 1; i <= 80; i++) {                    // 80 分钟里每 5 秒一帧，中途 old 被扫掉
+  const gaps: number[] = []
+  for (let i = 1; i <= 960; i++) {                   // 80 分钟里每 5 秒一帧，过了一小时 old 被扫掉
     tick(5000)
-    last = await render({ id: 'live', tokenCount: 100_000 + i * 5000 })
+    const text = await render({ id: 'live', tokenCount: 100_000 + i * 5000 })
+    if (!text?.includes('↑1.0k/s')) gaps.push(i)     // 逐帧看：清掉的基线下一帧就补回来了
   }
-  expect(last).toContain('↑1.0k/s')
+  expect(gaps).toEqual([])
 })
 
 test('after a sweep an unchanged reading rebuilds the baseline and the next change shows a low rate', async ($, on) => {
@@ -699,6 +718,84 @@ test('AgentInfo 兼容缺字段和新增字段，缺失的计数不变成零', (
   expect(b.windowSize).toBe(null)
   expect(b.live).toBe(false)
   expect(b.model).toBe('')
+})
+
+// ── 定时重画：宿主只在属性变化时重新询问 ──
+
+test('the duration keeps counting while the readings stand still', async ($, on) => {
+  const start = 1_700_005_000_000
+  const clock = mock.clock(on, { now: start })
+  on('ui.render', ($: any, e: any) => {
+    const { Text } = $.ui.resolve(e)
+
+    return Text({ children: strip(String(e.props.body ?? '')) })
+  })
+  const ui = await $.ui.mount({ ...row({ startTime: start - 75_000 }), surface: 'terminal' })
+  const shown = async () => (await ui.find({ type: 'Text' }))?.text ?? ''
+
+  expect(await shown()).toContain('1m15s')
+  await clock.advance(5000)                          // 属性一个没变，只有时间在走
+  expect(await shown()).toContain('1m20s')
+  await clock.advance(5000)
+  expect(await shown()).toContain('1m25s')
+  await ui.unmount()
+})
+
+test('rows showing a duration share one pending repaint, others schedule none', async () => {
+  const start = 1_700_005_100_000
+  const [tick, render, , timers] = direct(start)
+  await render({ id: 'done', status: 'completed', startTime: start - 1000 })
+  await render({ id: 'untimed', startTime: undefined })
+  expect(timers.waits).toEqual([])
+
+  for (const id of ['a', 'b', 'a']) await render({ id, startTime: start - 1000 })
+  expect(timers.waits).toEqual([5000])
+  tick(5000)
+  expect(timers.invalidated).toEqual(['ui.render'])
+
+  await render({ id: 'a', startTime: start - 1000 }) // 重画问到还在走的行：续一次
+  await render({ id: 'b', startTime: start - 1000 })
+  expect(timers.waits).toEqual([5000, 5000])
+  tick(5000)
+  await render({ id: 'a', status: 'completed', startTime: start - 1000 })
+  await render({ id: 'b', status: 'completed', startTime: start - 1000 })
+  expect(timers.waits).toEqual([5000, 5000])         // 没有行在走时长了：不再续
+})
+
+// ── 嵌套行：columns 是顶层行的宽度，连接符每层占 2 列 ──
+
+// 描述是一长串 ASCII，截断后整行恰好占满可用列数
+const LONG = { description: 'x'.repeat(200), columns: 80, startTime: undefined }
+
+test('a nested row gives up two columns for each level of its ancestors', async () => {
+  const [, render] = direct(1_700_005_200_000)
+  const width = async (id: string, parentId?: unknown) => dw((await render({ ...LONG, id, parentId }))!)
+
+  expect(await width('grandchild', 'child')).toBe(78)   // 祖先还没画过：暂时只知道一层
+  expect(await width('top')).toBe(80)
+  expect(await width('child', 'top')).toBe(78)
+  expect(await width('grandchild', 'child')).toBe(76)
+  for (const none of ['', 5, {}, null]) expect(await width('odd', none)).toBe(80)
+})
+
+test('a looping parent chain still renders, and at least one column is left', async () => {
+  const [, render] = direct(1_700_005_300_000)
+  await render({ ...LONG, id: 'a', parentId: 'b' })
+  await render({ ...LONG, id: 'b', parentId: 'a' })
+  const looped = dw((await render({ ...LONG, id: 'a', parentId: 'b' }))!)
+  expect(looped).toBeGreaterThan(0)
+  expect(looped).toBeLessThan(80)
+  // 层数扣完列数也不为负：只有状态的行还剩一个省略号，而不是整行退回引擎
+  expect(await render({ ...LONG, id: 'a', parentId: 'b', columns: 3, status: 'failed' })).toBe('…')
+})
+
+test('parent links nobody has asked about for an hour are swept', async () => {
+  const [tick, render] = direct(1_700_005_400_000)
+  const leaf = { ...LONG, id: 'leaf', parentId: 'mid' }
+  await render({ ...LONG, id: 'mid', parentId: 'top' })
+  expect(dw((await render(leaf))!)).toBe(76)
+  tick(3_700_000)
+  expect(dw((await render(leaf))!)).toBe(78)
 })
 
 // ── 分层上色（12-16 用户裁定） ──

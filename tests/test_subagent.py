@@ -1401,6 +1401,33 @@ class SubagentState(unittest.TestCase):
             os.path.join(target, f'claude-subagent-sl-{os.getuid()}.json')),
             '状态被写进了符号链接指向的目录')
 
+    def test_state_is_not_kept_under_a_root_owned_by_someone_else(self):
+        """缓存根是别人的目录（哪怕人人可写）时只渲染、不写状态；自定义配置目录下也不在里面建
+        profile 子目录。"""
+        root = next((p for p in ('/private/tmp', '/tmp') if os.path.isdir(p) and not os.path.islink(p)), None)
+        if root is None or os.stat(root).st_uid == os.getuid() or not os.access(root, os.W_OK):
+            self.skipTest('没有别人拥有、本人可写的真实目录（以 root 运行时如此）')
+
+        def remove(paths):
+            for p in paths:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                elif os.path.lexists(p):
+                    os.unlink(p)
+
+        for case, extra in (('默认配置目录', {}),
+                            ('自定义配置目录', {'CLAUDE_CONFIG_DIR': os.path.join(self.d, 'profile')})):
+            with self.subTest(case):
+                env = dict(extra, CLAUDE_SL_TMP=root, CLAUDE_SUBAGENT_SL_STATE='')
+                state = self.panel_facts(env)['state']
+                paths = [os.path.dirname(state)] if extra else [state, state + '.lock', state + '.fail']
+                if any(os.path.lexists(p) for p in paths):
+                    self.skipTest(f'{paths[0]} 运行前就在')
+                self.addCleanup(remove, paths)              # 只清运行前不存在的
+                rows = self.panel(json.loads(task('a')), '', env)
+                self.assertEqual([r['id'] for r in rows], ['a'])
+                self.assertEqual([p for p in paths if os.path.lexists(p)], [])
+
     def test_cache_path_with_spaces_and_unicode(self):
         tmp = os.path.join(self.d, 'T 空 格')
         os.makedirs(tmp, mode=0o700)

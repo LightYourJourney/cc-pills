@@ -13,11 +13,13 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
-from _util import REPO, THEME, TOKENS, need_system_bash, sandbox_git_env, tok_line
+from _util import (LOCALE, REPO, THEME, TOKENS, multibyte_locales, need_system_bash, run_facts, sandbox_git_env,
+                   tok_line)
 
 DOCTOR = os.path.join(REPO, 'tools', 'doctor.sh')
 PAL_KEYS = ('P_NEU P_GIT P_MODEL P_CTX P_Q5 P_Q7 P_USD P_TAIL T_NEU T_SEC T_DIR T_GIT T_MODEL T_TER T_CRIT '
@@ -117,6 +119,18 @@ FACTS_V = read_const('FACTS_V', DOCTOR)
 # 面板写回失败的原因码 → doctor 文案里的关键词（集合由契约测试与两边源码对齐）
 PANEL_FAIL_TEXT = {'busy': '抢锁超时', 'merge': '状态合并失败', 'tmp': '临时文件创建失败',
                    'write': '写入失败', 'mv': '替换失败'}
+
+
+# 只实现 doctor 与渲染脚本用到的 GNU stat 写法（-c / -Lc 配 %a %Y %s）：%a 带 setgid 位，macOS 自带的
+# stat -f %Lp 不带，在 macOS 上要靠它模拟 Linux
+GNU_STAT = """#!{py}
+import os, stat, sys
+flag, fmt, *paths = [a for a in sys.argv[1:] if a != '--']
+for p in paths:
+    s = os.stat(p) if 'L' in flag else os.lstat(p)
+    print(format(stat.S_IMODE(s.st_mode), 'o') if fmt == '%a'
+          else {{'%Y': int(s.st_mtime), '%s': s.st_size}}[fmt])
+"""
 
 
 class DoctorSandbox:
@@ -410,6 +424,32 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '缓存/后台刷新'), 'SKIP')
         self.assertIn('3.7.9', self.sb.detail(r, '缓存/后台刷新'))
 
+    def test_python_is_asked_where_the_helpers_start(self):
+        """python3 可能是 pyenv / asdf 的垫片，按所在目录选解释器。助手从安装目录启动，所以诊断也在那里问，与运行诊断时
+        所在的目录无关。垫片说「没装」时附原话，不能从报错里抠出版本号当成装好了。"""
+        env = self.sb.healthy(relay=True)
+        self.sb.make_ccswitch([('p1', 'claude', 1, 50, '{"limitDailyUsd": 50}')])
+        b = self.sb.minimal_path()
+        proj = os.path.join(self.sb.d, 'proj')
+        os.makedirs(proj)
+
+        def run(where, answer):
+            self.sb.fake(b, 'python3', f'#!/bin/sh\ncase "$(pwd -P)/" in "{os.path.realpath(where)}/"*) {answer} ;; '
+                                       f'esac\nexec "{sys.executable}" "$@"\n')
+            return subprocess.run([BASE_BASH, DOCTOR], cwd=proj, env=dict(self.sb.env, **env, PATH=b),
+                                  capture_output=True, text=True, timeout=120)
+        missing = 'echo "version 3.12.1 is not installed" >&2; exit 1'
+        r = run(proj, missing)
+        self.assertEqual(self.sb.status(r, '环境/python3'), 'PASS', r.stdout)
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'PASS', r.stdout)
+        r = run(self.sb.dest, missing)
+        self.assertEqual(self.sb.status(r, '环境/python3'), 'FAIL', r.stdout)
+        self.assertIn('version 3.12.1 is not installed', self.sb.detail(r, '环境/python3'))
+        self.assertEqual(self.sb.status(r, '缓存/后台刷新'), 'SKIP')
+        self.assertIn('无法运行', self.sb.detail(r, '缓存/后台刷新'))
+        r = run(self.sb.dest, 'echo "Python 3.7.9"; exit 0')
+        self.assertIn('3.7.9 低于最低', self.sb.detail(r, '环境/python3'))
+
     def test_low_bash_is_reported(self):
         """PATH 里是 3.2 时必须报出来。本机若另装了 ≥4.2 的 bash，脚本的换壳守卫能接管，
         此时正确结论是 WARN；没有替代才是 FAIL——两种都算「查到了」，不能一律 FAIL。"""
@@ -432,6 +472,27 @@ class Doctor(unittest.TestCase):
                     break
         self.assertEqual(self.sb.status(r, '环境/bash'), 'WARN' if alt else 'FAIL', r.stdout)
         self.assertIn('4.2', r.stdout)
+
+    def test_bash_below_minimum_without_substitute_is_fail(self):
+        """PATH 里的 bash 低于下限、固定候选位置也没有够新的：FAIL。下限取自脚本自述，这里把已安装
+        副本的下限抬到哪个 bash 都达不到。"""
+        self.sb.install(subagent=False)
+        self.sb.set_installed(lambda src: src.replace('BASH_MIN=402 ', 'BASH_MIN=9900 ', 1))
+        r = self.sb.run('--runtime')
+        self.assertEqual(self.sb.status(r, '环境/bash'), 'FAIL', r.stdout)
+        self.assertIn('低于 99.0', self.sb.detail(r, '环境/bash'))
+        self.assertIn('找不到', self.sb.detail(r, '环境/bash'))
+
+    def test_missing_bash_and_python_are_fail(self):
+        b = self.sb.minimal_path()
+        os.unlink(os.path.join(b, 'bash'))
+        os.unlink(os.path.join(b, 'python3'))
+        r = self.sb.run(env={'PATH': b})
+        self.assertEqual(self.sb.status(r, '环境/bash'), 'FAIL', r.stdout)
+        self.assertIn('没有 bash', self.sb.detail(r, '环境/bash'))
+        self.assertEqual(self.sb.status(r, '环境/python3'), 'FAIL', r.stdout)
+        self.assertIn('未找到', self.sb.detail(r, '环境/python3'))
+        self.assertEqual(r.returncode, 1)
 
     # ── 2. settings.json：缺失 / 损坏 / 路径错误 ────────────────────────
     def test_missing_settings_is_fail(self):
@@ -480,6 +541,52 @@ class Doctor(unittest.TestCase):
         self.assertIn('不是目录', d)
         self.assertNotIn('不存在', d)
 
+    def test_missing_config_dir_is_fail(self):
+        """安装目录不存在：目录与脚本副本都 FAIL。同一次运行里临时目录也建不出来，冒烟只能 SKIP。"""
+        os.rmdir(self.sb.dest)
+        r = self.sb.run(env={'TMPDIR': os.path.join(self.sb.d, 'no-such-tmp')})
+        for name, word in (('安装/目录', '不存在'), ('安装/副本-statusline-command.sh', '未安装')):
+            self.assertEqual(self.sb.status(r, name), 'FAIL', r.stdout)
+            self.assertIn(word, self.sb.detail(r, name))
+        self.assertEqual(self.sb.status(r, '数据/stdin'), 'SKIP', r.stdout)
+        self.assertIn('临时目录', self.sb.detail(r, '数据/stdin'))
+        self.assertEqual(r.returncode, 1)
+
+    def test_settings_path_that_is_not_a_file_is_fail(self):
+        self.sb.install(settings=False)
+        sj = os.path.join(self.sb.dest, 'settings.json')
+        for kind in ('dir', 'dangling'):
+            with self.subTest(kind=kind):
+                if kind == 'dir':
+                    os.mkdir(sj)
+                else:
+                    os.symlink(os.path.join(self.sb.d, 'gone'), sj)
+                r = self.sb.run()
+                (os.rmdir if kind == 'dir' else os.unlink)(sj)
+                self.assertEqual(self.sb.status(r, '安装/settings.json'), 'FAIL', r.stdout)
+                self.assertIn('不是普通文件', self.sb.detail(r, '安装/settings.json'))
+
+    def test_repository_with_missing_sources_skips_what_needs_them(self):
+        """仓库缺源文件时，对应副本的比对与限额探针都是 SKIP。渲染脚本在诊断途中消失（如并发卸载）时
+        冒烟也是 SKIP：假 mktemp 在冒烟建临时目录时删掉它。"""
+        env = self.sb.healthy(relay=True)
+        self.sb.make_ccswitch([('p1', 'claude', 1, 50, None)])
+        repo = os.path.join(self.sb.d, 'repo')
+        for part in ('tools', 'src'):
+            shutil.copytree(os.path.join(REPO, part), os.path.join(repo, part))
+        os.remove(os.path.join(repo, 'src', 'statusline-tokens.py'))
+        b = os.path.join(self.sb.d, 'bin')
+        os.makedirs(b)
+        self.sb.fake(b, 'mktemp', f'#!/bin/sh\nrm -f "{repo}/src/statusline-command.sh"\n'
+                                  f'exec "{shutil.which("mktemp")}" "$@"\n')
+        r = subprocess.run([BASE_BASH, os.path.join(repo, 'tools', 'doctor.sh')], capture_output=True,
+                           text=True, env=dict(self.sb.env, **env, PATH=b + os.pathsep + BASE_PATH), timeout=120)
+        for name, word in (('安装/副本-statusline-tokens.py', '没有对应源文件'),
+                           ('数据/stdin', '找不到'),
+                           ('数据/CCSwitch库', '找不到')):
+            self.assertEqual(self.sb.status(r, name), 'SKIP', r.stdout)
+            self.assertIn(word, self.sb.detail(r, name))
+
     def test_script_path_not_regular_file_is_named(self):
         """主脚本路径是目录 / FIFO 时，「安装/statusLine」与「安装/副本-…」要说同一句话。"""
         for kind in ('dir', 'fifo'):
@@ -495,6 +602,7 @@ class Doctor(unittest.TestCase):
                 (os.rmdir if kind == 'dir' else os.unlink)(p)
                 self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL')
                 self.assertIn('不是普通文件', self.sb.detail(r, '安装/statusLine'))
+                self.assertEqual(self.sb.status(r, '安装/副本-statusline-command.sh'), 'FAIL')
                 self.assertIn('不是普通文件',
                               self.sb.detail(r, '安装/副本-statusline-command.sh'))
 
@@ -621,7 +729,7 @@ class Doctor(unittest.TestCase):
     def test_subagent_installed_but_unconfigured_offers_both_routes(self):
         """面板脚本已装、settings 没配：修复建议要给两条路——已改用 mod（cc-pills-agent-row）的删掉
         $DEST/subagent-statusline.sh，继续用 bash 面板的才写 subagentStatusLine。只让人写键的话，
-        已装 mod 的人照做会画两行（README / DECISIONS 要求装 mod 后删脚本）。两条路都要真能变好。"""
+        已装 mod 的人照做就两个面板都启用了（README / DECISIONS 要求二选一）。两条路都要真能变好。"""
         self.sb.install(subagent=True, settings=False)
         main = {'type': 'command', 'command': f'bash {self.sb.dest}/statusline-command.sh'}
         self.sb.write_settings({'statusLine': main})
@@ -708,6 +816,40 @@ class Doctor(unittest.TestCase):
                                  text=True, env=self.sb.env, timeout=60)
             self.assertEqual(chk.returncode, rc, f'{cmd}\n{chk.stdout}')
 
+    def test_disable_all_hooks_fails_the_statusline_key(self):
+        """disableAllHooks 为 true 时 Claude Code 不运行 statusLine：doctor 与 install --check 都要说出来。
+        只认顶层的布尔 true；本来就 FAIL 的键保持原来的原因，面板键不重复报。"""
+        self.sb.healthy()
+        main = {'type': 'command', 'command': f'bash {self.sb.dest}/statusline-command.sh'}
+        panel = {'type': 'command', 'command': f'bash {self.sb.dest}/subagent-statusline.sh'}
+        base = {'statusLine': main, 'subagentStatusLine': panel}
+        self.sb.write_settings(dict(base, disableAllHooks=True))
+        r = self.sb.run()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL', r.stdout)
+        self.assertEqual(self.sb.detail(r, '安装/statusLine'),
+                         'settings.json 里 disableAllHooks 为 true：Claude Code 不运行 statusLine')
+        self.assertIn('修：删掉 disableAllHooks 或设为 false', r.stdout)
+        self.assertEqual(self.sb.status(r, '安装/subagentStatusLine'), 'PASS', r.stdout)
+        self.assertEqual(r.stdout.count('disableAllHooks 为 true'), 1, r.stdout)
+        check = self.sb.check_install()
+        self.assertEqual(check.returncode, 1, check.stdout)
+        self.assertIn('disableAllHooks 为 true：Claude Code 不运行 statusLine', check.stdout)
+        for extra in ({'disableAllHooks': False}, {'disableAllHooks': 'true'},
+                      {'env': {'disableAllHooks': True}}):
+            with self.subTest(extra=extra):
+                self.sb.write_settings(dict(base, **extra))
+                r = self.sb.run()
+                self.assertEqual(self.sb.status(r, '安装/statusLine'), 'PASS', r.stdout)
+                check = self.sb.check_install()
+                self.assertEqual(check.returncode, 0, check.stdout)
+                self.assertNotIn('disableAllHooks', check.stdout)
+        self.sb.write_settings({'statusLine': {'type': 'command', 'command': 'unrelated'},
+                                'disableAllHooks': True})
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL', r.stdout)
+        self.assertIn('未指向', self.sb.detail(r, '安装/statusLine'))
+
     # ── 3. 安装副本不一致 ───────────────────────────────────────────────
     def test_installed_copy_drift_warns(self):
         self.sb.healthy()
@@ -724,22 +866,50 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '缓存/根'), 'SKIP')
         self.assertNotEqual(self.sb.status(r, '缓存/色板'), 'FAIL')
 
-    def test_cache_root_not_a_directory_is_fail(self):
+    def test_cache_root_that_is_a_file_or_symlink_is_fail(self):
+        """缓存根被普通文件占住或是符号链接（渲染不跟随）时整轮放弃写缓存，必须 FAIL。默认根、显式
+        CLAUDE_SL_TMP、自定义配置目录下的父根与 profile 子目录都一样。"""
         self.sb.install()
-        with open(self.sb.cache, 'w') as f:
-            f.write('x')
-        r = self.sb.run()
-        self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL')
-
-    def test_cache_root_symlink_is_fail(self):
-        """渲染不跟随符号链接：根是链接时整轮放弃写缓存，必须当故障报出来。"""
-        self.sb.install()
+        profile = os.path.join(self.sb.d, 'profile')
         target = os.path.join(self.sb.d, 'target')
-        os.makedirs(target)
-        os.symlink(target, self.sb.cache)
-        r = self.sb.run()
-        self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL')
-        self.assertIn('符号链接', self.sb.detail(r, '缓存/根'))
+        os.makedirs(profile)
+        os.makedirs(target, mode=0o700)
+        explicit = os.path.join(self.sb.d, 'slt')
+        scoped = {'CLAUDE_CONFIG_DIR': profile, 'CLAUDE_SL_TMP': explicit}
+        sub = run_facts(env=dict(self.sb.env, **scoped))[0]['slt']
+        self.assertEqual(os.path.dirname(sub), explicit, '前提：profile 子目录在显式根下面')
+        for where, env, path in (('默认根', {}, self.sb.cache),
+                                 ('显式根', {'CLAUDE_SL_TMP': explicit}, explicit),
+                                 ('父根', scoped, explicit),
+                                 ('profile 子目录', scoped, sub)):
+            for kind, word in (('file', '不是目录'), ('symlink', '符号链接')):
+                if where == '父根' and kind == 'symlink':
+                    continue                          # 见 test_scoped_explicit_symlink_root_fails
+                with self.subTest(where=where, kind=kind):
+                    if path == sub:
+                        os.mkdir(explicit, 0o700)
+                    if kind == 'file':
+                        with open(path, 'w') as f:
+                            f.write('x')
+                    else:
+                        os.symlink(target, path)
+                    r = self.sb.run(env=env)
+                    os.unlink(path)
+                    if path == sub:
+                        os.rmdir(explicit)
+                    self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL', r.stdout)
+                    self.assertIn(word, self.sb.detail(r, '缓存/根'))
+
+    @unittest.skipIf(os.geteuid() == 0, '运行者是 root 时没有「别人的目录」')
+    def test_cache_root_owned_by_another_user_is_fail(self):
+        """缓存根不属于本人时渲染拒绝读取。用系统里 root 拥有的 /usr 当显式根（默认模式只读）。"""
+        profile = os.path.join(self.sb.d, 'profile')
+        os.makedirs(profile)
+        for env in ({}, {'CLAUDE_CONFIG_DIR': profile}):
+            with self.subTest(env=env):
+                r = self.sb.run(env=dict(env, CLAUDE_SL_TMP='/usr'))
+                self.assertEqual(self.sb.status(r, '缓存/根'), 'FAIL', r.stdout)
+                self.assertIn('不属于当前用户', self.sb.detail(r, '缓存/根'))
 
     def test_symlinked_token_cache_warns(self):
         self.sb.healthy()
@@ -953,6 +1123,22 @@ class Doctor(unittest.TestCase):
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/权限'), 'WARN')
         self.assertIn('chmod 700', r.stdout)
+
+    def test_setgid_bit_on_cache_dir_is_not_a_permission_problem(self):
+        """Linux 上父目录带 setgid 时新建目录是 2700，chmod 700 去不掉这一位：权限只看后三位。"""
+        self.sb.healthy()
+        b = os.path.join(self.sb.d, 'gnustat')
+        os.makedirs(b)
+        self.sb.fake(b, 'stat', GNU_STAT.format(py=sys.executable))
+        env = {'OSTYPE': 'linux-gnu', 'PATH': b + os.pathsep + BASE_PATH}
+        os.chown(self.sb.cache, -1, os.getgid())                 # macOS 的 /tmp 下新目录属 wheel 组，设不上 setgid 位
+        for mode, want, shown in ((0o2700, 'PASS', '0700'), (0o2750, 'WARN', '目录权限 750，')):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(self.sb.cache, mode)
+                self.assertTrue(os.stat(self.sb.cache).st_mode & 0o2000, '前提：setgid 位设上了')
+                r = self.sb.run(env=env)
+                self.assertEqual(self.sb.status(r, '缓存/权限'), want, r.stdout)
+                self.assertIn(shown, self.sb.detail(r, '缓存/权限'))
 
     @unittest.skipIf(os.geteuid() == 0, 'root 不受文件权限限制')
     def test_read_only_cache_root_is_fail(self):
@@ -1200,10 +1386,35 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '缓存/token'), 'PASS')
 
     def test_theme_header_mismatch_warns(self):
+        """首行与配置不符：主题相同还能按旧色板上色；主题不同就不能上色，此时再有生成失败的退避
+        记录，要说没有可用色板。"""
         self.sb.install()
         self.sb.make_cache(theme_line=f'THEME=auto/12/tint/on/v{PALETTE_V}old')
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/色板'), 'WARN')
+        self.assertIn('仍按旧色板', self.sb.detail(r, '缓存/色板'))
+        self.sb.make_cache(theme_line=f'THEME=nord/12/tint/on/v{PALETTE_V}')
+        with open(os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache.fail'), 'w') as f:
+            f.write(f'{int(time.time())}\n')
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '缓存/色板'), 'WARN', r.stdout)
+        self.assertIn('不能上色', self.sb.detail(r, '缓存/色板'))
+        self.assertEqual(self.sb.status(r, '缓存/退避'), 'WARN', r.stdout)
+        self.assertIn('没有可用色板', self.sb.detail(r, '缓存/退避'))
+
+    def test_future_palette_time_passes_and_symlinked_backoff_warns(self):
+        """色板时间戳在未来不算故障，说明里点出时钟回拨；退避文件是符号链接时渲染不读它，WARN。"""
+        self.sb.install()
+        self.sb.make_cache(theme_line=f'THEME=auto/12/tint/on/v{PALETTE_V}', theme_age=-3600)
+        target = os.path.join(self.sb.d, 'fail-target')
+        with open(target, 'w') as f:
+            f.write(f'{int(time.time())}\n')
+        os.symlink(target, os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache.fail'))
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '缓存/色板'), 'PASS', r.stdout)
+        self.assertIn('时钟回拨', self.sb.detail(r, '缓存/色板'))
+        self.assertEqual(self.sb.status(r, '缓存/退避'), 'WARN', r.stdout)
+        self.assertIn('符号链接', self.sb.detail(r, '缓存/退避'))
 
     def test_missing_palette_names_the_terminal_readably(self):
         """终端键在文件名里是转义过的（iterm-_cDark_sMode），给人看时要还原。"""
@@ -1241,16 +1452,38 @@ class Doctor(unittest.TestCase):
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/状态页'), 'PASS')
 
-    def test_stale_status_cache_warns(self):
+    def stale_status_cache(self):
+        """开着状态页、状态缓存超过 STATUS_STALE；返回后台记「上次尝试拉取时刻」的 .try 路径。"""
         self.sb.healthy()
         self.sb.enable_status_page()
         p = os.path.join(self.sb.cache, 'claude-sl-status.cache')
         with open(p, 'w') as f:
             f.write(f'{int(time.time()) - STATUS_STALE - 60}\tminor\n')
         os.chmod(p, 0o600)
+        return os.path.join(self.sb.cache, 'claude-sl-status.try')
+
+    def test_stale_status_cache_warns(self):
+        """近期尝试拉取过、缓存却没更新：拉取在失败。"""
+        with open(self.stale_status_cache(), 'w') as f:
+            f.write(f'{int(time.time()) - STATUS_STALE + 60}\n')
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/状态页'), 'WARN')
         self.assertIn('隐藏', self.sb.detail(r, '缓存/状态页'))
+
+    def test_stale_status_cache_without_recent_attempt_passes(self):
+        """没有会话在跑就没人拉取，状态缓存变旧是正常的。"""
+        stry = self.stale_status_cache()
+        now = int(time.time())
+        for label, body in (('没有尝试记录', None), ('尝试也很久以前', f'{now - STATUS_STALE - 60}\n'),
+                            ('内容不合法', 'a[$(id)]\n'), ('时间戳在未来', f'{now + 5000}\n')):
+            with self.subTest(label):
+                if body is not None:
+                    with open(stry, 'w') as f:
+                        f.write(body)
+                r = self.sb.run()
+                self.assertEqual(self.sb.status(r, '缓存/状态页'), 'PASS', r.stdout)
+                self.assertIn('这段时间没有后台刷新，属正常', self.sb.detail(r, '缓存/状态页'))
+                self.assertEqual(r.stderr, '')
 
     def test_corrupt_status_cache_warns(self):
         self.sb.healthy()
@@ -2222,6 +2455,14 @@ class Doctor(unittest.TestCase):
                      '--auth-token ***', '--token=***', '--password ***', '--passwd ***',
                      '--secret ***'),
             absent=('A1', 'B2', 'C3', 'D4', 'E5', 'F6', 'G7', 'H8', 'I9'))
+        self.assert_scrub(
+            '--pat J1x --pat=J2x --auth K3x --auth=K4x --proxy-auth L5x --proxy-auth=L6x',
+            present=('--pat ***', '--pat=***', '--auth ***', '--auth=***',
+                     '--proxy-auth ***', '--proxy-auth=***'),
+            absent=('J1x', 'J2x', 'K3x', 'K4x', 'L5x', 'L6x'))
+        # 反例：只是以这些关键词开头的参数名不动
+        plain = '--patch file --author name --path x'
+        self.assertEqual(self.assert_scrub(plain), plain)
 
     def test_scrub_pass_and_pwd_names(self):
         """12-01 用户裁定：pass / pwd 作为名字片段加入名单，与 password / secret / token 同等
@@ -2235,6 +2476,8 @@ class Doctor(unittest.TestCase):
         self.assert_scrub('{"pass": "hunter2"}', present=('"pass": "***"',),
                           absent=('hunter2',))
         self.assert_scrub('pass: hunter2', present=('pass: ***',), absent=('hunter2',))
+        self.assert_scrub('{"db_pwd": "hunter2"}', present=('"db_pwd": "***"',), absent=('hunter2',))
+        self.assert_scrub('pwd: hunter2', present=('pwd: ***',), absent=('hunter2',))
         self.assert_scrub('--pass hunter2 --pass=hunter2 --db-pwd hunter2',
                           present=('--pass ***', '--pass=***', '--db-pwd ***'),
                           absent=('hunter2',))
@@ -2372,7 +2615,9 @@ class Doctor(unittest.TestCase):
 
     def test_scrub_json_bare_numeric_value(self):
         """名单内的键跟裸数字值（{"token": 123456789012345}）同样要抹：不是所有 JSON 都加引号。
-        shell 里转义过的写法（{\\"token\\": 123…}）也要抹。"""
+        单引号键、shell 里转义过的写法（{\\"token\\": 123…}）也要抹。"""
+        self.assertEqual(self.assert_scrub("{'token': 123456789012345}", absent=('123456789012345',)),
+                         "{'token': ***}")
         self.assertEqual(self.assert_scrub('{"token": 123456789012345}', absent=('123456789012345',)),
                          '{"token": ***}')
         self.assertEqual(self.assert_scrub('{\\"token\\": 123456789012}',
@@ -2694,6 +2939,23 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.assert_scrub('Authorization: Digest dGVzdDEyMw', absent=('dGVzdDEyMw',)),
                          'Authorization: Digest ***')
 
+    def test_scrub_authorization_scheme_with_digits_or_hyphens(self):
+        """方案名带数字、连字符或下划线时分不清它是方案还是令牌：从它起到引号 / 分号 / 行尾整段抹掉。
+        AWS4 的 SignedHeaders 列表里的分号不算结束，否则 Signature 漏出来。"""
+        for text, want, secrets in (
+                ('curl -H "Authorization: Api-Key SEKRIT99" https://x',
+                 'curl -H "Authorization: ***" https://x', ('SEKRIT99',)),
+                ("curl -H 'Authorization: AWS4-HMAC-SHA256 Credential=AKID/20130524/us-east-1/s3/aws4_request, "
+                 "SignedHeaders=host;range;x-amz-date, Signature=fe5f80f7' url",
+                 "curl -H 'Authorization: ***' url", ('AKID', 'fe5f80f7', 'SignedHeaders')),
+                ('authorization:\tApiKey2 "SEKRIT99"; bash /x', 'authorization:\t***; bash /x', ('SEKRIT99',)),
+                ('Authorization: token-v2 SEKRIT99 tail77; bash /x', 'Authorization: ***; bash /x',
+                 ('SEKRIT99', 'tail77')),
+                ('Authorization: Api_Key SEKRIT99', 'Authorization: ***', ('SEKRIT99',)),
+                ('Authorization: Api-Key SEKRIT99\nbash /x', 'Authorization: ***\nbash /x', ('SEKRIT99',))):
+            with self.subTest(text=text):
+                self.assertEqual(self.assert_scrub(text, absent=secrets), want)
+
     def test_scrub_url_fragment_parameters(self):
         """# 后面的参数（OAuth 回调把令牌放在 fragment 里）与 ? / & 后面的一样只抹值。"""
         self.assertEqual(
@@ -2706,9 +2968,16 @@ class Doctor(unittest.TestCase):
     def test_no_network(self):
         self.sb.install()
         marker = os.path.join(self.sb.d, 'curl-was-called')
-        b = self.sb.minimal_path(extra={'curl': f'#!/bin/sh\ntouch "{marker}"\nexit 7\n'})
+        # 用重定向记下调用：临时 PATH 里没有 touch
+        b = self.sb.minimal_path(extra={'curl': f'#!/bin/sh\n: > "{marker}"\nexit 7\n'})
         self.sb.run(env={'PATH': b})
         self.assertFalse(os.path.exists(marker), 'doctor 默认不得发起任何网络请求')
+        # 状态页开着、缓存已过期：这时也只读缓存
+        self.stale_status_cache()
+        r = self.sb.run(env={'PATH': b})
+        self.assertIn('status_page = on', self.sb.detail(r, '环境/curl'), '前提：状态页开着')
+        self.assertIn('缓存/状态页', self.sb.checks(r))
+        self.assertFalse(os.path.exists(marker), 'status_page = on 时 doctor 也不得联网')
 
     # ── 8. 契约：常量与判据不得与渲染脚本漂移 ───────────────────────────
     def _points_to_verdict(self, cmd):
@@ -3021,7 +3290,8 @@ class Doctor(unittest.TestCase):
                        'AUTHORIZATION: BASIC UPBASIC444; BEARER "tok with space 555"; '
                        'https://usr:pa/ss@relay.example/v1 https://usr:p@ss@relay.example/v2 '
                        'bash /wrong/statusline-command.sh'}})
-        r = self.sb.run()
+        r = self.sb.run('--verbose')
+        self.assertIn('/wrong/statusline-command.sh', r.stdout, '前提：命令显示出来了')
         for sec in ('UPKEY111', 'UPKEY222', 'UPTOK333', 'UPBASIC444', 'tok with space 555',
                     'with space', 'pa/ss', 'p@ss'):
             self.assertNotIn(sec, r.stdout, f'{sec!r} 泄露到了诊断输出')
@@ -3117,6 +3387,77 @@ class Doctor(unittest.TestCase):
         self.assertIn('git 不可用', self.sb.detail(r, '缓存/git'))
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '环境/git'), 'PASS', r.stdout)
+
+    def fake_git(self, body):
+        """PATH 最前面放一个假 git（脚本体是 sh）。"""
+        b = os.path.join(self.sb.d, 'fakegit')
+        os.makedirs(b, exist_ok=True)
+        self.sb.fake(b, 'git', '#!/bin/sh\n' + body)
+        return b + os.pathsep + BASE_PATH
+
+    def test_git_that_cannot_run_warns_with_its_error(self):
+        """git 在 PATH 里却跑不起来（macOS 升级后的 xcrun 报错）或什么都不输出：不是「不是 git 仓库」。"""
+        self.sb.healthy()
+        for body, word in (("printf '\\033[31mxcrun: error: invalid active developer path\\nsecond line\\n' >&2; exit 1\n",
+                            'xcrun: error: invalid active developer path'),
+                           ('exit 0\n', '没有任何输出')):
+            with self.subTest(word=word):
+                r = self.sb.run(env={'PATH': self.fake_git(body)})
+                self.assertEqual(self.sb.status(r, '环境/git'), 'WARN', r.stdout)
+                d = self.sb.detail(r, '环境/git')
+                self.assertIn('git 无法运行：', d)
+                self.assertIn(word, d)
+                self.assertNotIn('\x1b', r.stdout, '错误信息里的控制字符要去掉')
+                self.assertNotIn('second line', r.stdout, '只取首行')
+                self.assertIn('xcode-select --install', r.stdout)
+                self.assertEqual(self.sb.status(r, '缓存/git'), 'SKIP', r.stdout)
+                self.assertNotIn('不是 git 仓库', r.stdout)
+
+    def test_only_not_a_git_repository_is_called_that(self):
+        """git 读不了仓库（dubious ownership）要照实报；只有它说 not a git repository 才说不是仓库，
+        按 LC_ALL=C 问，翻译过的错误信息认不出。"""
+        self.sb.healthy()
+        version = 'case "$*" in --version) echo "git version 9.9.9"; exit 0 ;; esac\n'
+        dubious = version + ('echo "fatal: detected dubious ownership in repository at \'/srv/x\'" >&2\n'
+                             'echo "To add an exception for this directory, call:" >&2; exit 128\n')
+        r = self.sb.run(env={'PATH': self.fake_git(dubious)})
+        self.assertEqual(self.sb.status(r, '缓存/git'), 'WARN', r.stdout)
+        d = self.sb.detail(r, '缓存/git')
+        self.assertIn('git 读不了 ', d)
+        self.assertIn("fatal: detected dubious ownership in repository at '/srv/x'", d)
+        self.assertNotIn('To add an exception', r.stdout)
+        self.assertIn('safe.directory', r.stdout)
+        self.assertIn('分支', r.stdout)
+        translated = version + ('if [ "${LC_ALL:-}" = C ]; then echo "fatal: not a git repository" >&2\n'
+                                'else echo "致命错误：不是 git 仓库" >&2; fi; exit 128\n')
+        r = self.sb.run(env={'PATH': self.fake_git(translated), 'LC_ALL': LOCALE})
+        self.assertEqual(self.sb.status(r, '缓存/git'), 'SKIP', r.stdout)
+        self.assertIn('不是 git 仓库', self.sb.detail(r, '缓存/git'))
+        bare = os.path.join(self.sb.d, 'bare.git')
+        subprocess.run(['git', 'init', '-q', '--bare', bare], check=True, env=self.sb.env, timeout=30)
+        for where in (self.sb.home, bare):              # 真 git：不是仓库 / 裸仓库没有工作区
+            r = self.sb.run('--dir', where)
+            self.assertEqual(self.sb.status(r, '缓存/git'), 'SKIP', r.stdout)
+            self.assertIn('不是 git 仓库', self.sb.detail(r, '缓存/git'))
+
+    def test_runs_in_non_utf8_multibyte_locales(self):
+        """GB2312、eucJP 下诊断脚本自己语法错误，GBK、Big5、SJIS 下中途因「未绑定变量」退出。结论应与 C locale 相同。"""
+        locales = multibyte_locales()
+        if not locales:
+            self.skipTest('这台机器没有非 UTF-8 的多字节 locale')
+        self.sb.healthy()
+
+        def verdicts(shell, loc):
+            r = subprocess.run([shell, DOCTOR], capture_output=True, text=True, timeout=120,
+                               env=dict(self.sb.env, LC_ALL=loc, LANG=loc))
+            return r.returncode, r.stderr, {k: v[0] for k, v in self.sb.checks(r).items()}
+
+        for shell in [BASE_BASH] + ['/bin/bash'] * os.path.exists('/bin/bash'):
+            want = verdicts(shell, 'C')
+            self.assertGreater(len(want[2]), 20, want)
+            for loc in locales:
+                with self.subTest(shell=shell, locale=loc):
+                    self.assertEqual(verdicts(shell, loc), want)
 
     def test_terminal_colour_depth_is_reported(self):
         """色深由渲染脚本按 COLORTERM / TERM 判：真彩与 256 色是 PASS，判成无色（状态栏退化成

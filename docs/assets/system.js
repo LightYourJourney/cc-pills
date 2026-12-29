@@ -4,7 +4,8 @@
   Write no second script for any of this.
 
   - nav: hover menus are CSS; this adds the phone sheet, the accordion, Escape and aria-expanded, and
-    closes the sheet after a tap on any link in it.
+    closes the sheet after a tap on any link in it. While the sheet is open the page under it is inert;
+    the toggle button moves the focus to the sheet's first link, and gets it back on closing.
   - tabs: [role=tablist] with [role=tab][aria-controls] and [role=tabpanel]. aria-controls may name
     several ids (the tab's text and its screen in a frame); they are shown and hidden together.
   - text highlight: none. <p data-hl> (older markup) stays plain ink from the first frame; nothing
@@ -78,9 +79,14 @@ function nav() {
   const setOpen = open => {
     nav.classList.toggle('is-open', open);
     document.body.classList.toggle('nav-locked', open);
+    document.querySelectorAll('body > main, body > footer').forEach(el => { el.inert = open; });
     if (toggle) { toggle.setAttribute('aria-expanded', String(open)); toggle.innerHTML = open ? cross : bars; }
   };
-  toggle?.addEventListener('click', () => setOpen(!nav.classList.contains('is-open')));
+  toggle?.addEventListener('click', () => {
+    const open = !nav.classList.contains('is-open');
+    setOpen(open);
+    (open ? nav.querySelector('.nav__links a[href]') : toggle)?.focus();
+  });
   nav.querySelectorAll('.nav__item').forEach(item => {
     if (!item.querySelector('.nav__menu')) return;
     let btn = item.querySelector('.nav__expand');

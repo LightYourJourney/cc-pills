@@ -17,7 +17,7 @@
 # 同步路径（每次刷新执行，目标 <20 ms）：
 #   stdin → 1 次 jq 提取全部字段 → 读缓存（配色 / git / token / 中转站 / claude 状态）
 #   → 按降级序列缩短 / 丢弃、放得下后按逆序回填 → 组装输出 → 脱钩后台刷新进程 → 退出。
-# 后台刷新（--refresh 模式，本脚本自调用；同会话同一时刻只跑一个，见约束 9）：
+# 后台刷新（--refresh <dir> <transcript> <sid> <mode> [键=值 …]，本脚本自调用；同会话同一时刻只跑一个，见约束 9）：
 #   （下列文件都在 $SLT：默认 ${TMPDIR:-/tmp}/claude-sl-<uid>（0700，只读本人）；
 #     预览 / 测试用 CLAUDE_SL_TMP 指定隔离目录。旧版写在 /tmp 的本会话文件在首次刷新时迁入；
 #     默认根内 30 天没动过的会话 / 路径缓存由后台每天清一次，显式根由调用方负责）
@@ -29,7 +29,8 @@
 #                                           会话键见 session_key：常规 ID 用原名，特殊 ID 为 _x… / _h…，
 #                                           摘要键（_h…）的缓存第二行另有 sid=<完整 ID>；
 #                                           旁的 .cache.ts 是写入时刻，超过 TOK_STALE 秒
-#                                           同步路径丢弃派生项，只保留 stdin 的额度百分比）
+#                                           同步路径丢弃派生项，只保留 stdin 的额度百分比；
+#                                           窗口、日期、计价来源或提问换了的读数同样丢弃，归属见 TOK_MAP）
 #     $SLT/claude-statusline-<会话键>.json （statusline-tokens.py 的续读断点）与 claude-sl-vol-<会话键>.json
 #                                           （断点里每轮都变的部分，按摘要与前者配对）
 #     $SLT/claude-sl-status.cache          （拉取时刻 epoch \t indicator，全会话共享）
@@ -39,7 +40,7 @@
 #                                           没有 5h 时前两项写 -；7d 的 resets_at 充当账号标识。只有后台 python
 #                                           助手持锁（同名 .lock）合并写，同步路径只读第一行、不 fork；可选的第二行是助手共享的 5h 追踪器；见 docs/DECISIONS.md「额度账号级共享」）
 #   并发刷新幂等（同输入同输出 + mv 原子替换）；被 abort 杀掉的刷新进程由下一周期重试补上。
-#   token 缓存仍可读、输入（transcript 属性 / 费用 / 额度及阈值 / 共享额度的整数取整 / 提问 ID）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
+#   token 缓存仍可读、输入（transcript 属性 / 交给助手的整张参数表 / 共享额度的整数取整）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
 #
 # 外观契约
 # --------
@@ -70,8 +71,8 @@
 #   模式判定：stdin 有 5h / 7d 额度 → 订阅；否则设了非官方 ANTHROPIC_BASE_URL → 中转站；
 #   都没有 → 按订阅处理（订阅会话首个 API 响应之前还没有 rate_limits）。
 #   - 订阅：显示 $x——Claude Code 按标价估算的【等价价值】，订阅用户并不为它付费。
-#   - 中转站默认按 Transcript 与本地价格计算，日预算覆盖所有项目。缺价消息不猜价，
-#     今日统计不完整时隐藏预算与预测。网关限额与本地预算独立。
+#   - 中转站默认按 Transcript 与本地价格计算；日预算对照所有项目里同类模型（Claude / 第三方）的
+#     今日合计。缺价消息不猜价，今日统计不完整时隐藏预算与预测、今日金额带 ?。网关限额与本地预算独立。
 #   - 手动回退到 ccswitch：CC Switch 账本 + 尚未入账的尾部（实时），由 statusline-tokens.py 计算。
 #     账本与尾部按会话身份一对一核对，候选归属不明时标 ?。尾部按 CC Switch 的价格表
 #     与计价规则自算。有未计价消息（模型不在价格表）时显示「$x+」下限。另显示今日
@@ -81,8 +82,9 @@
 #     rollup），不含 '_session' 的会话日志与未入账尾部；供应商无法唯一确定时整项隐藏。
 #   - 拿不到 CC Switch 数据（未装 / 读库失败）：回落「$x*」（Claude Code 标价估算）。
 #   - 网关花费限额（rate_limits.spend_limit）：显示「今日 / 本周 / 本月 $已用/$限额」
-#     （无美元时显示百分比），按节奏告警；存在时优先于 CC Switch 的日限额。
-#   本地估算使用 ~ 前缀，含有尾部估算的合计单独标记。
+#     （无美元时显示百分比），按节奏告警；存在时优先于 CC Switch 的日限额：日限额的网关连今日金额一起
+#     替掉，周 / 月 / 周期不明时今日仍按「全库」显示。本地日预算与网关限额各自显示。
+#   本地估算使用 ~ 前缀；CC Switch 含有尾部估算的金额标「含估」。
 #
 # ⚠️ 估算值声明
 # -------------
@@ -97,7 +99,8 @@
 #     低信息量时隐藏：5h 的重置倒计时、以及整个 7d，只在已用 ≥ WARN_AT 或节奏告警时出现。
 #     已用 ≥ 100% 判最高级并显示「用尽」。
 #   - 本轮花费（+$1.84）：从用户发出当前提问起累计的花费，由 statusline-tokens.py 按 stdin 的 prompt_id 切换起点
-#     （规则见其 turn_update 与 docs/DECISIONS.md「费用胶囊：本轮花费」）；会话费用隐藏、缓存过期、四舍五入后是 $0.00 时隐藏。
+#     （规则见其 Turn 与 docs/DECISIONS.md「费用胶囊：本轮花费」）；会话费用隐藏、缓存过期、四舍五入后是 $0.00 时隐藏；
+#     缓存里的提问（turnid）与 stdin 的 prompt_id 对不上时隐藏（换提问后、后台刷新前）；中转站没有账本金额时也不显示。
 #   - cache：prompt_cache.expires_at 倒计时（TTL 取 prompt_cache.ttl）。剩余 ≥ TTL/2
 #     时隐藏；TTL/6 ~ TTL/2 在尾段弱化显示；不足 TTL/6 升为黄色胶囊；expires_at 已过才判
 #     cold（红），并附「+<recache_tokens_if_cold>」= 过期后下一轮要按 cache write 重写的
@@ -169,6 +172,11 @@
 # 调试渲染：bash install.sh 之后，用 CLAUDE_SL_NO_REFRESH=1 手工喂 stdin（见 tests/_util.py）
 #
 
+# ── 非 UTF-8 locale 守卫 ────────────────────────────────────────────────
+# GB2312、GBK、Big5、SJIS、eucJP 这类 locale 下 bash 按双字节切源码里的中文，切剩的半个字符会吃掉后面的引号，
+# 整个脚本语法错误、一行都不出。不是 UTF-8 就一律按字节处理：画面与 C locale 相同。要放在第一句代码之前。
+_u=$'\xe2\x80\xa6'; [ "${#_u}" = 1 ] || export LC_ALL=C   # 「…」的三个字节在 UTF-8 下才算一个字符
+
 # ── bash 版本守卫（约束 14）─────────────────────────────────────────────
 # 关联数组需要 bash ≥ 4.2；macOS 自带 /bin/bash 是 3.2。
 # 先换用常见位置的 ≥4.2 bash 重跑，找不到就只输出「模型 · ctx%」的最简行。
@@ -219,7 +227,7 @@ WARN_AT=50               # 额度已用 ≥ 此值才显示 5h 重置时间与 7
 BAD_AT=80                # 额度已用 ≥ 此值 → 红
 CTX_WARN=70              # ctx 已用 ≥ 此值 → 黄（与额度阈值分开）
 CTX_BAD=90               # ctx 已用 ≥ 此值 → 红
-CRIT_AT=95               # 额度已用 ≥ 此值 → 强红；ctx 还要同时 ≥ CTX_BAD（T_CRIT；只有 tokyo-glass 与红色有别）
+CRIT_AT=95               # 额度已用 ≥ 此值 → 强红；ctx 还要同时 ≥ CTX_BAD（T_CRIT，文字只有 tokyo-glass 与红色有别；MOTION=on 时液面还会呼吸）
 PILL_STYLE=tint          # 胶囊风格：tint cool jewel glass mono pastel tokyo-glass（见 statusline-theme.py STYLES）
 PILL_CHROMA=12           # tint 风格的淡染彩度（0 = 所有胶囊同一底色）
 GAUGE=on                 # on | off：ctx / 5h / 7d / 日预算与网关限额胶囊的底色按已用百分比从左填起（液位）
@@ -245,8 +253,15 @@ PALETTE_V=8              # 色板缓存格式版本：theme.py 新增 / 改名�
 JQ_MIN=1.6
 PY_MIN=3.9               # 两个 python 助手要求的最低版本（str.removesuffix 是 3.9，math.dist 是 3.8）
 TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1，首行不符的缓存整份不读
-# token 缓存「键:本脚本的变量名」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
-TOK_MAP=" in:t_in out:t_out turn:p_turn comp:comp q5lv:q5lv q5out:q5out q7lv:q7lv q7out:q7out dlv:dlv dout:dout rcost:r_cost runpriced:r_unpriced rtoday:r_today rlimit:r_limit hit:t_hit splv:splv spout:spout msgs:msgs hit0:t_hit0 q5reset:q5reset q7reset:q7reset spwindow:spwindow rdate:rdate rglobal:r_global runcertain:r_uncertain q5eta:q5eta q7eta:q7eta deta:deta speta:speta rsource:r_source rpartial:r_partial rend:r_end ralert:r_alert rest:r_est rgest:r_gest rstate:r_state hitpart:t_hitpart q5raw:q5raw q7raw:q7raw turnat:p_turnat "
+# token 缓存「键:变量:归属」（键见 statusline-tokens.py 的 FIELDS，契约测试守护）。必须写在一行里。
+# 变量为空 = 只用于核对、不落变量。归属 = 这个读数只在什么还对得上时有效，字母可组合，空 = 只随整份缓存过期：
+#   5 / 7 / g  采样时的 5h / 7d / 网关窗口仍是本帧的窗口，且预测时刻没过
+#   b          日预算的预测时刻没过
+#   d          采样那天没过完
+#   s          计价来源没变（订阅 ↔ 中转站、换计价配置）
+#   p          还是同一问
+# 以后加读数只要在这里写明它属于谁：哪些归属失效、怎么判，读缓存处统一处理，不用另列清空名单。
+TOK_MAP=" in:t_in: out:t_out: turn:p_turn:sp comp:comp: q5lv:q5lv:5 q5out:q5out:5 q7lv:q7lv:7 q7out:q7out:7 dlv:dlv:sdb dout:dout:sdb rcost:r_cost:s runpriced:r_unpriced:s rtoday:r_today:sd rlimit:r_limit:sd hit:t_hit: splv:splv:g spout:spout:g msgs:msgs: hit0:t_hit0: q5reset:: q7reset:: spwindow:: rdate:: rglobal:r_global:sd runcertain:r_uncertain:s q5eta:: q7eta:: deta:: speta:: rsource:r_source:s rpartial:r_partial:s rend:: ralert:r_alert:sd rest:r_est:s rgest:r_gest:s rstate:r_state:sd hitpart:t_hitpart: q5raw:: q7raw:: turnat:p_turnat:sp turnid:: "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -380,6 +395,9 @@ fi
 # 绝对路径定位——不依赖 CLAUDE_CONFIG_DIR，也不怕被相对路径调用后 cd 走（后台刷新会 cd 到工作目录）
 SELF=${BASH_SOURCE[0]}; [ "${SELF#/}" = "$SELF" ] && SELF="$PWD/$SELF"
 HERE=${SELF%/*}
+# py <脚本 | -c 代码> [参数…]：跑 python3，一律从脚本所在目录启动。python3 可能是 pyenv / asdf / mise 的垫片，按工作
+# 目录里钉的版本选解释器：项目钉的版本没装或低于 PY_MIN 时，在项目目录里启动的助手一个都跑不起来。参数里的路径要是绝对路径。
+py() { (cd "$HERE" && exec python3 -I "$@"); }
 
 # PK 返回 UTF-8 字节的 FNV-1a 64 位摘要，热路径只用 bash 内建。
 fnv64() {
@@ -429,7 +447,8 @@ if [ "${1:-}" = --history ]; then
     ensure_slt_dir
     [ "$SLT_OK" = 1 ] || exit 1
   fi
-  exec python3 -I "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" "${2:-prices}"
+  py "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" "${2:-prices}"
+  exit
 fi
 
 # 常规 ID 保留原名。特殊 ID 只用小写 ASCII，避免路径分隔、大小写与 Unicode 归一化混用。
@@ -639,7 +658,7 @@ if [ "${1:-}" = --facts ]; then
   facts_line conf_readable "$CONF_READ"
   # 时区名外形合法不等于存在：只在这里核实（渲染路径不增加进程）。没有 python3 或 zoneinfo 时不判
   if [ -n "$BUDGET_ZONE" ] && [[ " $CONF_BAD " != *" budget_timezone "* ]] && command -v python3 >/dev/null 2>&1; then
-    python3 -I -c 'import sys
+    py -c 'import sys
 try:
     import zoneinfo
 except ImportError:
@@ -754,7 +773,7 @@ cost_key() {
 # 没有 5h 时前两项写 -；百分比截断到三位小数），这里只读：只用内建（约束 17），任何一段不合法整行不用。
 # 依赖 q7arg（"已用,重置时刻"）；成功置 SQ_OK=1 与 sq5r / sq5p / sq7p。
 QPCT_RE='^(100(\.0{1,3})?|[0-9]{1,2}(\.[0-9]{1,3})?)$'
-SQ_OK=0; sq5r=""; sq5p=""; sq7p=""; QD=""; QL=""
+SQ_OK=0; sq5r=""; sq5p=""; sq7p=""; QD=""
 quota_shared() {
   local qr f line r5 p5 p7 extra
   SQ_OK=0; sq5r=""; sq5p=""; sq7p=""
@@ -781,20 +800,26 @@ qdisp() {
   [ "$i" -gt 99 ] && i=99
   QD=$i
 }
-# qleft <绝对时刻> → QL：距重置的倒计时，写法同 jq 的 dfmt（已过 / 超过一年不显示）
-qleft() {
-  local s=$(( $1 - now ))
-  if [ "$s" -le 0 ] || [ "$s" -gt 31536000 ]; then QL=""
-  elif [ "$s" -lt 60 ]; then QL=${s}s
-  elif [ "$s" -lt 3600 ]; then QL=$((s / 60))m
-  elif [ "$s" -lt 86400 ]; then printf -v QL '%dh%02dm' "$((s / 3600))" "$((s % 3600 / 60))"
-  else QL="$((s / 86400))d$((s % 86400 / 3600))h"; fi
+# countdown <绝对时刻> → CD：从现在起的倒计时，写法同 jq 的 dfmt；已过、超过一年、不是 1–12 位数字时为空
+countdown() {
+  local s
+  CD=""
+  [[ $1 =~ ^[0-9]{1,12}$ ]] || return 0
+  s=$(( 10#$1 - now ))
+  if (( s <= 0 || s > 31536000 )); then :
+  elif (( s < 60 )); then CD=${s}s
+  elif (( s < 3600 )); then CD=$((s / 60))m
+  elif (( s < 86400 )); then printf -v CD '%dh%02dm' "$((s / 3600))" "$((s % 3600 / 60))"
+  else CD="$((s / 86400))d$((s % 86400 / 3600))h"; fi
 }
 
-# ── 后台刷新模式（--refresh <dir> <tp> <sid> <mode> <cost> <q5> <q7> <sp> <prompt_id>）──────
+# ── 后台刷新模式（--refresh <dir> <tp> <sid> <mode> [键=值 …]）──────────
+# mode 之后的参数是交给 token 助手的包（见同步路径 jq 里的 pack），原样转交，不认识的键也照转。
+# 助手以后多要一个 stdin 字段，只改 jq 里的 pack 与助手读取的那一行（跳过签名随参数表自动带上）。
 if [ "${1:-}" = "--refresh" ]; then
-  dir=${2:-}; tp=${3:-}; sid=${4:-}; mode=${5:-sub}; costraw=${6:--}; q5arg=${7:--}; q7arg=${8:--}; sparg=${9:--}
-  pidarg=${10:--}                          # 提问 ID：jq 里已按 [A-Za-z0-9_-]{1,64} 过滤，助手收参数时再核一次
+  dir=${2:-}; tp=${3:-}; sid=${4:-}; mode=${5:-sub}
+  q7arg=""                                 # 共享额度按包里的 7d 读数定位（见 quota_shared）
+  for v in "${@:6}"; do [[ $v == q7=* ]] && q7arg=${v#q7=}; done
   printf -v now '%(%s)T' -1
   session_key "$sid"
   # 私有缓存目录：默认位置不存在则创建（0700）；已存在但不是我们的就整轮放弃写缓存。
@@ -864,7 +889,7 @@ if [ "${1:-}" = "--refresh" ]; then
   [ -n "$fw" ] && [ "$fw" != "$THEME_WANT" ] && ft=0
   # 先检查退避。助手退出后再确认实际写出的色板可以用于当前配置。
   if [ $((now - ft)) -ge "$THEME_TTL" ] && { [ "$tage" -ge "$THEME_TTL" ] || ! palette_current; }; then
-    if python3 -I "${HERE}/statusline-theme.py" "$THEME" "$THEME_CACHE" "$PILL_CHROMA" "$PILL_STYLE" "$PALETTE_V" "$GAUGE" >/dev/null 2>&1 &&
+    if py "${HERE}/statusline-theme.py" "$THEME" "$THEME_CACHE" "$PILL_CHROMA" "$PILL_STYLE" "$PALETTE_V" "$GAUGE" >/dev/null 2>&1 &&
        palette_current; then
       rm -f "$failf" 2>/dev/null
     else put "$failf" theme-fail "$now"$'\t'"$THEME_WANT"   # 失败退避：同配置 THEME_TTL 内不再每轮重跑
@@ -892,21 +917,24 @@ if [ "${1:-}" = "--refresh" ]; then
     fi
     [ "$need" = 1 ] && put "$gc" "git-${key}" "$(git_data)"$'\t'"$now"
   fi
+  case $tp in ''|-|/*) ;; *) tp=$PWD/$tp ;; esac      # 相对的日志路径按工作目录补全：助手不在这里启动（见 py）
 
-  relayarg="-"
-  if [ "$mode" = relay ]; then
-    cost_key
-    if [ "$COST_SOURCE" = ccswitch ]; then relayarg=$CCSWITCH_DB; else relayarg=$COST_KEY; fi
-  fi
-
-  if [ -f "$DATA_ROOT/today.json" ] && { [ -z "$tp" ] || [ "$tp" = "-" ] || [ ! -f "$tp" ] || [ -z "$sid" ] || [ "$sid" = "-" ]; }; then
-    python3 -I "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" expire 2>/dev/null
-  fi
-  if [ -n "$tp" ] && [ "$tp" != "-" ] && [ -n "$sid" ] && [ "$sid" != "-" ]; then
-    # 输入都没变、且距上次不足 TOK_MIN_GAP 秒 → 跳过 python
-    sig="${TOK_V}|$(transcript_sig "$tp")|${costraw}|${q5arg}|${q7arg}|${sparg}|${relayarg}|${WARN_AT},${BAD_AT}"
-    [ "$pidarg" != - ] && sig+="|p${pidarg}"       # 换提问立即重算本轮花费；没有提问 ID 时签名与此前逐字相同
-    [[ $skey == _h* ]] && sig+="|${sid}"
+  if [ -z "$tp" ] || [ "$tp" = "-" ] || [ -z "$sid" ] || [ "$sid" = "-" ]; then
+    # 不起 token 助手的刷新：过期的当日留存在这里清（助手自己会清）
+    [ -f "$DATA_ROOT/today.json" ] && py "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" expire 2>/dev/null
+  else
+    # 交给助手的完整参数表只在这里拼；跳过签名用的也是它
+    args=("$tp" "$sid" "th=${WARN_AT},${BAD_AT}" "fmt=${TOK_V}" "data=$DATA_ROOT" "${@:6}")
+    if [ "$mode" = relay ]; then
+      if [ "$COST_SOURCE" = ccswitch ]; then
+        args+=("relay=$CCSWITCH_DB")
+      else
+        cost_key
+        args+=("local=$COST_KEY" "prices=$MODEL_PRICES" "budget=$DAILY_BUDGET" "dated=$DATED_PRICES" "zone=$BUDGET_ZONE")
+      fi
+    fi
+    # 输入都没变、且距上次不足 TOK_MIN_GAP 秒 → 跳过 python。start 不算：它是倒推的，各帧会差一秒
+    sig="$(transcript_sig "$tp")|${args[*]/#start=*/}"
     # 共享额度的整数取整进签名：别的会话把读数推到新的整数时，空闲会话要重算预测；小数波动不算，
     # 所以每个会话最多随显示值变化多跑几十次（而不是每 2 秒一次）。不共享时签名不变。
     quota_shared
@@ -915,26 +943,14 @@ if [ "${1:-}" = "--refresh" ]; then
       [ -n "$sq5r" ] && { qdisp "$sq5p"; sigr="$sq5r:$QD"; }
       sig+="|q${sigr}:${sigq}"
     fi
+    sig=${sig//$'\t'/ }; sig=${sig//$'\n'/ }        # 跳过文件是一行、tab 分隔，而会话 ID 与路径里可能有这两种字符
     skipf="${SLT}/claude-sl-skip-${skey}"
     lsig=""; lts=0
     cache_ok "$skipf" && IFS=$'\t' read -r lsig lts < "$skipf"
     case "$lts" in ''|*[!0-9]*|???????????????????*) lts=0 ;; *) lts=$((10#$lts)) ;; esac
     not_future "$lts" lts
     if [ "$sig" != "$lsig" ] || [ $((now - lts)) -ge "$TOK_MIN_GAP" ] || ! cache_ok "$tokf0"; then
-      args=("th=${WARN_AT},${BAD_AT}" "fmt=${TOK_V}" "data=$DATA_ROOT")
-      [ "$costraw" != "-" ] && args+=("cost=${costraw}")
-      [ "$q5arg" != "-" ] && args+=("q5=${q5arg}")
-      [ "$q7arg" != "-" ] && args+=("q7=${q7arg}")
-      [ "$sparg" != "-" ] && args+=("sp=${sparg}")
-      [ "$pidarg" != "-" ] && args+=("pid=${pidarg}")
-      if [ "$mode" = relay ]; then
-        if [ "$COST_SOURCE" = ccswitch ]; then
-          args+=("relay=$CCSWITCH_DB")
-        else
-          args+=("local=$COST_KEY" "prices=$MODEL_PRICES" "budget=$DAILY_BUDGET" "dated=$DATED_PRICES" "zone=$BUDGET_ZONE")
-        fi
-      fi
-      tok=$(CLAUDE_SL_TMP=$SLT python3 -I "${HERE}/statusline-tokens.py" "$tp" "$sid" "${args[@]}" 2>/dev/null)
+      tok=$(CLAUDE_SL_TMP=$SLT py "${HERE}/statusline-tokens.py" "${args[@]}" 2>/dev/null)
       # 约束 10：输出为空不覆盖旧缓存。新鲜度时间戳：同步路径据此丢弃长期未更新的派生值
       # （约束 10 只防抖，不防永久陈旧）
       # 助手总是最后打印 tp=…：末行不是它就是半截输出（非 UTF-8 locale 下打印「用尽」抛异常那次，
@@ -1059,7 +1075,7 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
       input: (.context_window | obj | .total_input_tokens | nn),
       short: ($limits.five_hour | quota_input), week: ($limits.seven_day | quota_input),
       gateway: (($limits.spend_limit | gateway_input) // {}),
-      cost: ($cost.total_cost_usd | nn), api_ms: ($cost.total_api_duration_ms | nn),
+      cost: ($cost.total_cost_usd | nn), api_ms: ($cost.total_api_duration_ms | nn), lasted: ($cost.total_duration_ms | nn),
       cache: {observed: ($cache.caching_observed == true), warm: ($cache.warm == true),
               expires: ($cache.expires_at | num), ttl: (if $cache.ttl == "1h" then 3600 else 300 end),
               recache: ($cache.recache_tokens_if_cold | nn), hit: ($cache.hit_ratio | nn),
@@ -1085,13 +1101,16 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
   claude_frame as $in | $in.cache as $p |
   ($in.gateway | if .reset != null and .reset <= $now then {} else . end) as $sl |
   $in.context as $ctx |
+  quota($in.short) as $q5 | quota($in.week) as $q7 | ($in.cost | usd) as $cost |
+  (if $sl.percent == null or $sl.reset == null or $sl.period == null then "-"
+   else "\($sl.percent),\($sl.reset + 0),\($sl.period)" end) as $sp |
   [ $in.dir, $in.model, $in.effort,
     (if $ctx == null then "-" else ($ctx | tostring) end),
     (if $ctx == null then "-" elif $ctx >= $bad then "bad" elif $ctx >= $warn then "warn" else "ok" end),
     (if $in.input == null then "-" else ($in.input | hfmt) end),
-    (quota($in.short) | .[]),
-    (quota($in.week) | .[]),
-    ($in.cost | usd),
+    ($q5 | .[]),
+    ($q7 | .[]),
+    $cost,
     # 超过一年不是 api 时长（1e300 毫秒会打出「api 1.157e+292d15h」），隐藏该项（12-10）
     (if $in.api_ms == null or ($in.api_ms / 1000 | floor) > 31536000 then "-"
      else ($in.api_ms / 1000 | floor | dfmt) end),
@@ -1108,8 +1127,7 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
     $in.transcript, $in.sid,
     # 网关花费限额 rate_limits.spend_limit（官方 schema：已用可超过 100；resets_at 已过则不出现）
     (if $sl.percent == null then "-" else ($sl.percent | if . < 0 then 0 elif . > 999 then 999 else . + 0 end | pct | tostring) end),
-    (if $sl.percent == null or $sl.reset == null or $sl.period == null then "-"
-     else "\($sl.percent),\($sl.reset + 0),\($sl.period)" end),
+    $sp,
     ($sl.period // "-"),
     # 网关金额更新慢于百分比。跨越用尽边界或相差超过一个百分点时只显示当前百分比。
     (if $sl.amount != null and $sl.cap > 0 and $sl.percent != null
@@ -1120,14 +1138,21 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
     $in.prompt,
     # 缓存意外失效（MISS_LIVE 秒内）："<本会话失效次数> <这些请求共重写的 token>"；两个数都是会话累计，官方没给单次的
     (if $p.observed != true or $p.miss_at == null or $p.expired or $p.miss_at > $now + 60 or $now - $p.miss_at >= $misslive then "-"
-     else "\([($p.misses // 1 | floor), 999] | min) \(if $p.rewritten == null then "-" else ($p.rewritten | hfmt) end)" end)
+     else "\([($p.misses // 1 | floor), 999] | min) \(if $p.rewritten == null then "-" else ($p.rewritten | hfmt) end)" end),
+    # pack：交给 token 助手的 stdin 字段，空格分隔的「键=值」，没有的不写。派生后台时不加引号展开：值只有
+    # 数字写法与逗号、expired、三个周期名和 [A-Za-z0-9_-]（提问 ID），不含空白与通配符。
+    # start 是这个 Claude Code 进程的启动时刻，由总时长倒推：同一会话可以同时开在两个终端里，助手靠它分辨读数是谁的
+    ([ "cost=\($cost)", "q5=\(if $q5[0] == "expired" then "expired" else $q5[2] end)",
+       "q7=\($q7[2])", "sp=\($sp)", "pid=\($in.prompt)",
+       "start=\(if $in.lasted == null then "-" else $now - ($in.lasted / 1000 | floor) | if . > 0 then . else "-" end end)" ]
+     | map(select(endswith("=-") | not)) | join(" "))
   ] | map(tostring | gsub("[\t\n]"; " ") | gsub("\\p{Cc}"; "")   # 约束 16：按 Unicode 剔除控制字符（含 C1，
          | if . == "" then "-" else . end)                         # C locale 下 bash 的 [[:cntrl:]] 认不出）；空串也占位
     | join("\t")' 2>/dev/null <<< "$input")
 
 # 变量名单只写一份，顺序与上面 jq 数组一致；read 与占位符清空共用
 F_STDIN="dir model eff ctx ctxlv ctxin q5 q5r q5arg q7 q7r q7arg costraw apidur cache recache hit hit0 tp sid
-  sp sparg spper spusd splim promptid miss"
+  sp sparg spper spusd splim promptid miss pack"
 # shellcheck disable=SC2229  # 有意展开成变量名单
 IFS=$'\t' read -r $F_STDIN <<< "$fields"
 # @uri 已将原文中的百分号和反斜杠编码；%b 只会解释由编码生成的 \xHH。
@@ -1137,12 +1162,12 @@ for v in $F_STDIN; do
 done
 # 模式（见头部「费用口径」）：有 5h / 7d → 订阅；否则非官方 ANTHROPIC_BASE_URL → 中转站；都没有 → 订阅
 mode=sub
-daypct=""; WCALC=0        # 日预算 / 日限额的已用百分比、各组宽度算过没有（液位用）；先清空，不继承环境变量
+WCALC=0                  # 各组宽度算过没有（液位用）；先清空，不继承环境变量
 [ -z "$q5" ] && [ -z "$q7" ] && relay_env && mode=relay
 # 过期窗口仍能识别订阅模式，旧窗口的百分比与用尽提醒均已失效。
-# q5=expired 交给助手：本会话的 5h 窗口已过、别的会话已进入新窗口时，预测也要跟到新窗口（见 quota_effective）
-q5exp=0; q5raw=""; q7raw=""        # 先清空，不继承环境变量；缓存里读到才有值
-[ "$q5" = expired ] && { q5=""; q5exp=1; q5arg=expired; }
+# 过期的 5h 在包里是 q5=expired：本会话的窗口已过、别的会话已进入新窗口时，预测也要跟到新窗口（见 quota_effective）
+q5exp=0
+[ "$q5" = expired ] && { q5=""; q5exp=1; }
 [ "$q7" = expired ] && q7=""
 
 # ── 色板缓存（约束 11）→ SGR 片段：truecolor "2;R;G;B"，否则 256 色 "5;N" ──
@@ -1206,7 +1231,7 @@ clean_display branch; clean_display gstatus
 
 # ── token / 节奏 / 中转站缓存（键=值，见 statusline-tokens.py）───────────
 session_key "$sid"
-declare -A TK=()                                  # 缓存里读到的「键 → 值」，最后按 TOK_MAP 落到变量
+declare -A TK=()                                  # 缓存里读到的「键 → 值」，核对归属后按 TOK_MAP 落到变量
 tokf="${SLT}/claude-sl-tok-${skey}.cache"
 tok_ok=1
 tok_loaded=0                                     # 读到本版格式的 token 缓存（区分「尚未刷新」与「刷新失败」）
@@ -1228,8 +1253,8 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
   # 首行是格式版本：不符（升级后磁盘上的旧文件、别的版本写的）整份不读，等下一轮刷新重写。
   # 其后每行「键=值」，按 TOK_MAP 落到变量；不认识的键忽略。缓存内容同样不可信（约束 16）：
   # 键只收小写字母与数字（它要当数组下标；目标变量名只取自 TOK_MAP）；值只收生产者会写的
-  # 形状——字母数字加 . $ / 或「用尽」，不符的那一项按没有处理（宁缺勿假）。等级不在这里认：
-  # pl / al / risky 只认四个已知值，其余等同于没有。值另有长度上限 64（12-10 用户裁定）：生产者
+  # 形状——字母数字加 . $ / 或「用尽」（窗口标识与提问 ID 各有自己的字符集），不符的那一项按没有处理
+  # （宁缺勿假）。等级不在这里认：verdict 只认四个已知值，其余等同于没有。值另有长度上限 64（12-10 用户裁定）：生产者
   # 写得出的最长值约 31 个字符（窗口标识「1.7976931348623157e+308,monthly」），留一倍余量；
   # 字符集合法的超长值会原样上屏。
   {
@@ -1245,20 +1270,13 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
       [ "${#v}" -le 64 ] || continue
       case "$k" in
         q5reset|q7reset|spwindow|q5raw|q7raw) case "$v" in *[!A-Za-z0-9.,+-]*) continue ;; esac ;; # 指数写法可含正负号，仅作字符串比对
+        turnid) case "$v" in *[!A-Za-z0-9_-]*) continue ;; esac ;;         # 字符集同 jq 里的提问 ID
         *) case "$v" in 用尽) ;; *[!A-Za-z0-9.\$/]*) continue ;; esac ;;
       esac
       TK[$k]=$v
     done
   } < "$tokf"
 fi
-for m in $TOK_MAP; do printf -v "${m#*:}" '%s' "${TK[${m%%:*}]-}"; done   # 没读到的项清空
-# 预测只属于采样时的窗口。旧缓存没有窗口标识，仍用「当前未满但缓存已用尽」排除矛盾值。
-check_window() {  # 当前百分比、当前标识、缓存标识、等级变量、倒计时变量
-  if { [ -n "$3" ] && [ "$2" != "$3" ]; } ||
-     { [ -n "$1" ] && [ "$1" -lt 100 ] && [ "${!5}" = 用尽 ]; }; then
-    printf -v "$4" '%s' ''; printf -v "$5" '%s' ''
-  fi
-}
 # 账号级额度共享（12-16）：逐项决定显示 stdin 还是共享值。stdin 的 raw（"已用,重置时刻"）与缓存里助手
 # 上次见到的 q5raw / q7raw 不同（刚收到响应、后台还没发布），或缓存没有 raw → 用 stdin；否则用共享值。
 # 5h 另有窗口之分：共享的重置时刻更晚（别的会话已进入新窗口，含本会话的窗口已过期）→ 共享的整窗口；
@@ -1266,61 +1284,63 @@ check_window() {  # 当前百分比、当前标识、缓存标识、等级变量
 q5win=${q5arg#*,}                                         # 5h 窗口标识：用共享值时换成共享的重置时刻
 quota_shared
 if [ "$SQ_OK" = 1 ]; then
-  [ -n "$q7" ] && [ "$q7arg" = "$q7raw" ] && { qdisp "$sq7p"; q7=$QD; }
+  [ -n "$q7" ] && [ "$q7arg" = "${TK[q7raw]-}" ] && { qdisp "$sq7p"; q7=$QD; }
   if [ -n "$sq5r" ] && [ "$sq5r" -gt "$now" ] && [ "$sq5r" -le $((now + 18600)) ]; then   # 上限同助手的 QUOTA_R5_MAX
     use=0; own=$q5win
     if [ "$q5exp" = 1 ]; then use=1
     elif [ -n "$q5" ] && [[ $own =~ ^[1-9][0-9]{0,11}$ ]]; then
       if [ "$sq5r" -gt "$own" ]; then use=1
-      elif [ "$sq5r" -eq "$own" ] && [ "$q5arg" = "$q5raw" ]; then use=1; fi
+      elif [ "$sq5r" -eq "$own" ] && [ "$q5arg" = "${TK[q5raw]-}" ]; then use=1; fi
     fi
     if [ "$use" = 1 ]; then
       qdisp "$sq5p"; q5=$QD
-      [ "$sq5r" = "$own" ] || { qleft "$sq5r"; q5r=$QL; }
+      [ "$sq5r" = "$own" ] || { countdown "$sq5r"; q5r=$CD; }
       q5win=$sq5r
     fi
   fi
 fi
-check_window "$q5" "$q5win" "$q5reset" q5lv q5out
-check_window "$q7" "${q7arg#*,}" "$q7reset" q7lv q7out
-check_window "$sp" "${sparg#*,}" "$spwindow" splv spout
-# 预测用绝对时间。过期预测不代表已用尽，同时清除旧告警，百分比仍由当前帧决定。
-refresh_eta() {
-  local deadline=$1 level=$2 output=$3 secs label
-  [ -n "$deadline" ] && [ -n "${!output}" ] || return 0
-  if [[ ! $deadline =~ ^[0-9]{1,12}$ ]] || (( 10#$deadline <= now || 10#$deadline > now + 31536000 )); then
-    printf -v "$output" '%s' ''
-    printf -v "$level" '%s' ''
-    return 0
+# 缓存里的读数各有归属（见 TOK_MAP），归属对不上本帧的不落到变量。STALE 收集失效的字母，初值 -
+# 让 [$STALE] 永远是合法的字符类。额度窗口要用上面合并后的百分比与窗口标识，所以核对排在合并之后。
+STALE=-
+# tok_window <归属> <键前缀> <当前已用%> <当前窗口标识> <缓存里的标识>：标识不符（采样时是别的窗口）或
+# 预测时刻不可用 → 归属失效，否则把缓存里写好的倒计时换成从现在算起的。没有标识的旧缓存，用「当前未满
+# 但缓存写着用尽」排除矛盾值。过期预测不代表已用尽，旧告警一起清掉，百分比仍由当前帧决定。
+tok_window() {
+  if { [ -n "$5" ] && [ "$4" != "$5" ]; } ||
+     { [ -n "$3" ] && [ "$3" -lt 100 ] && [ "${TK[${2}out]-}" = 用尽 ]; }; then
+    STALE+=$1
+  elif [ -n "${TK[${2}eta]-}" ] && [ -n "${TK[${2}out]-}" ]; then
+    countdown "${TK[${2}eta]}"
+    if [ -n "$CD" ]; then TK[${2}out]=$CD; else STALE+=$1; fi
   fi
-  secs=$((10#$deadline - now))
-  if (( secs < 60 )); then label=${secs}s
-  elif (( secs < 3600 )); then label=$((secs/60))m
-  elif (( secs < 86400 )); then printf -v label '%dh%02dm' "$((secs/3600))" "$((secs%3600/60))"
-  else label="$((secs/86400))d$((secs%86400/3600))h"; fi
-  printf -v "$output" '%s' "$label"
 }
-refresh_eta "$q5eta" q5lv q5out
-refresh_eta "$q7eta" q7lv q7out
-refresh_eta "$speta" splv spout
-refresh_eta "$deta" dlv dout
-if [[ $r_end =~ ^[0-9]{1,12}$ ]]; then
-  (( now < 10#$r_end )) || { r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; r_state=""; }
-elif [ -n "$rdate" ]; then
+tok_window 5 q5 "$q5" "$q5win" "${TK[q5reset]-}"
+tok_window 7 q7 "$q7" "${q7arg#*,}" "${TK[q7reset]-}"
+tok_window g sp "$sp" "${sparg#*,}" "${TK[spwindow]-}"
+tok_window b d "" "" ""                          # 日预算没有窗口标识，只看预测时刻
+# 日合计只属于采样那天：两个中转站来源都写 rend（当日结束时刻）；只有 rdate 的是还没写 rend 的版本
+# 留下的缓存。两个都没有按没过期
+if [[ ${TK[rend]-} =~ ^[0-9]{1,12}$ ]]; then
+  (( now < 10#${TK[rend]} )) || STALE+=d
+elif [ -n "${TK[rdate]-}" ]; then
   printf -v today '%(%Y%m%d)T' "$now"
-  [ "$rdate" = "$today" ] || { r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; r_state=""; }
+  [ "${TK[rdate]}" = "$today" ] || STALE+=d
 fi
-# turn 与同一份缓存里的 rcost 同源。模式刚切换时隐藏另一种口径的本轮花费。
+# 计价来源：订阅写的缓存没有 rcost / rsource；中转站的要与本帧的计价键一致（只有中转站才算摘要）
 if [ "$mode" = sub ]; then
-  [ -n "$r_cost" ] && p_turn=""
-  r_cost=""; r_today=""; r_limit=""
+  [ -z "${TK[rsource]-}${TK[rcost]-}" ] || STALE+=s
 else
   cost_key
-  if [ "$r_source" != "$COST_KEY" ]; then
-    r_cost=""; r_today=""; r_global=""; r_limit=""; dlv=""; dout=""; r_alert=""; r_state=""
-  fi
-  [ -n "$r_cost" ] || p_turn=""
+  [ "${TK[rsource]-}" = "$COST_KEY" ] || STALE+=s
 fi
+# 本轮花费属于某一问：换了提问而后台还没刷新时，缓存里是上一问的。stdin 没有 prompt_id 时无从核对
+[ -z "$promptid" ] || [ "${TK[turnid]-}" = "$promptid" ] || STALE+=p
+for m in $TOK_MAP; do                            # 失效的与没读到的一律清空
+  [[ $m == *:: ]] && continue                    # 只用于核对的键不落变量
+  v=${m#*:}
+  [[ $m == *:*:*[$STALE]* ]] && m=-              # 归属失效：改取 TK 里不会有的键，得到空
+  printf -v "${v%:*}" '%s' "${TK[${m%%:*}]-}"
+done
 # comp 要进 [ -gt ]：非数字、超过 9 位（19 位会让 [ ] 报「需要整数」写 stderr）按没有处理，
 # 其余按十进制规范化（007 → 7，约束 18）
 case "$comp" in ''|*[!0-9]*|??????????*) comp="" ;; *) comp=$((10#$comp)) ;; esac
@@ -1400,8 +1420,10 @@ money() {
 # NEU 前景色 / ACC 组色（字重 W_ACC）/ LIVE 组色不加粗（本轮花费正在涨）/ DIR、GIT 点缀 / WARN 提醒 / BAD 危险 / CRIT 强危险 /
 # MUTED 弱化；底色按组（pcolor）。
 # LB[id] = 标签（写法以它开头时，这段用组标签色 L_*，其余按角色上色）。
-# 取舍顺序见「默认降级序列」（可被配置文件替换）；风险态由调用方置 NODROP。
+# 取舍顺序见「默认降级序列」（可被配置文件替换）；风险态由 verdict 置 NODROP。
 declare -A GRP ROLE NODROP NV LV V VW LB FLASH
+# 带百分比的项的登记表（meter / verdict 写）：液位、时间刻度、跨档提示都只读这里
+declare -A PCT RST SPAN METER     # 项 → 已用%（空 = 没有可信的百分比）、重置时刻、窗口秒数；组 → 这组里登记过的项
 # 附属项 → 主项：附属项的文字自己不带标签（↺12m、out 3h、+$1.84、今日金额），主项不在时看不出它属于谁。
 # 回填时主项仍被丢就不恢复它（见 fit）。后六项的主项（5h / ctx / cache / git）默认序列永不丢弃，
 # 配置里写了 step = drop q5 这类才会被丢。claudem / cachet 与 claude / cache 互斥且自带标签，不列。
@@ -1503,8 +1525,8 @@ setlv() {
 # 按降级序列逐步执行，每步后复核宽度，放得下即停。不存在 / 已丢弃 / 已是最短写法 /
 # 风险态不可丢的项，对应步骤直接跳过。
 # 放得下之后回填：后面某一步可能一次省出很多列（如缩短长模型名），
-# 前面那些牺牲就不必要了。从倒数第二步起逆序逐步撤销——越晚被牺牲的越重要、越先恢复——
-# 撤销后仍在预算内才保留；最后一步正是让它放得下的那一步，撤销必然超宽，不试。
+# 前面那些牺牲就不必要了。逆序逐项撤销——越晚被牺牲的越重要、越先恢复——撤销后仍在预算内才保留。
+# 最后一步也要试：它可能连附属项一起丢了，主项单独放得下。
 fit() {
   local st act id old new i m dep ok=0 budget cols
   local -a applied=()
@@ -1539,7 +1561,7 @@ fit() {
     [ "$W" -le "$budget" ] && { ok=1; break; }
   done
   [ "$ok" = 1 ] || return
-  for (( i = ${#applied[@]} - 2; i >= 0; i-- )); do
+  for (( i = ${#applied[@]} - 1; i >= 0; i-- )); do
     set -- ${applied[i]}; id=$1; old=$2; new=$3
     [ "${LV[$id]}" = "$new" ] || continue
     # 主项太宽放不回来时，较窄的附属项也不能单独恢复，否则会只剩「↺12m」「+$1.84」。
@@ -1609,8 +1631,8 @@ flash_colors() {
 # 0 < p < 100 时夹在 1..总宽-1（有一点用量就看得见，没满就不填右帽），0 为 0，≥ 100 为全宽。
 # 分界可以落在文字中间，所以文字按「段」输出（gput）：整段在分界一侧就一次输出，只有被分界切开的
 # 那一段才逐字符找切点——宽字符（用尽占 2 列）不拆、也不切开 UTF-8 序列（LC_ALL=C 下按字节处理）。
-# 第五组 cache（只在黄色告警时）方向相反：已填 = 剩余秒数 ÷ (TTL/6)（$cachep，往下退），色用 F_NEU / E_NEU，
-# 没有 B_NEU（它不会 CRIT）也没有时间刻度；cold 与未到 TTL/6 时 $cachep 为空，不画。
+# 第五组 cache（只在黄色告警时）方向相反：已填 = 剩余秒数 ÷ (TTL/6)（往下退），色用 F_NEU / E_NEU，
+# 没有 B_NEU（它不会 CRIT）也没有时间刻度；cold 与未到 TTL/6 时不登记，不画。
 # 状态全在全局变量里（约束 8）：GA 本组是否画液位、GW 总宽、GN 已填列数、GX 当前列、GBG 当前底色、GT 时间刻度所在列。
 # 时间刻度（5h / 7d）：窗口已过的时间占比落在哪一列，就给那一列的字符加下划线（SGR 4）；那一列是空格就顺延到下一列
 # （下划线落在空格上像多出来的横线）。液位越过刻度 = 用得比时间快。只落在两端帽之间；重置时刻未知、不在本窗口内、
@@ -1626,21 +1648,18 @@ gw() {
   GWID=$(( n + w ))
 }
 # gauge_begin <组>：算本组是否画液位；画则定总宽 GW、填充列数 GN、已填 / 未填底色 GFC / GEC
+# 画哪一项、画多满都取自登记表：只看本组里在场的项，取已用% 最高的（相等取先登记的：日预算先于网关限额），呼吸看它的
+# 角色，时间刻度用它登记的重置时刻与窗口秒数。有一项在场而没有可信的百分比（「可能超支」）整组不画，免得被另一项的低液面误导。
 gauge_begin() {
-  local id w=2 n=0 p="" k main
+  local id w=2 n=0 p="" k main=""
   GA=0
   [ "$GAUGE_ON" = 1 ] || return 0
-  case "$1" in ctx) p=$ctx; GK=CTX; main=ctx ;; 5h) p=$q5; GK=Q5; main=q5 ;; 7d) p=$q7; GK=Q7; main=q7 ;;
-    day)                                     # 日预算与网关限额可能同在这个胶囊：按已用比例更高的那个画
-      GK=USD
-      if [ "${LV[day]:--1}" -ge 0 ]; then
-        [ -n "$daypct" ] || return 0         # 「可能超支」没有可信的百分比：不画，免得被限额的低液面误导
-        p=$daypct; main=day
-      fi
-      if [ "${LV[spend]:--1}" -ge 0 ] && { [ -z "$p" ] || [ "$sp" -gt "$p" ]; }; then p=$sp; main=spend; fi ;;
-    cache) p=$cachep; GK=NEU; main=cache ;;   # cache 将过期（黄）：从左填到「剩余 ÷ TTL/6」，往下退；cold / 未到时 p 为空，不画
-    *) return 0 ;;
-  esac
+  case "$1" in ctx) GK=CTX ;; 5h) GK=Q5 ;; 7d) GK=Q7 ;; day) GK=USD ;; cache) GK=NEU ;; *) return 0 ;; esac
+  for id in ${METER[$1]:-}; do
+    [ "${LV[$id]:--1}" -ge 0 ] || continue
+    [ -n "${PCT[$id]}" ] || return 0
+    if [ -z "$p" ] || [ "${PCT[$id]}" -gt "$p" ]; then p=${PCT[$id]}; main=$id; fi
+  done
   [ -n "$p" ] || return 0
   if [ "$UTF8" = 1 ]; then
     w=$(( 2 + GS[$1] + (GC[$1] - 1) * ${#JOIN} ))       # fit / calc_width 已按当前写法记好的各组宽度
@@ -1658,7 +1677,7 @@ gauge_begin() {
   # 呼吸：主项为强红（CRIT）时已填色在 F 与 B 间每 2 秒切换一次（无状态，只看 now）
   if [ "$MOTION" = on ] && [ "${ROLE[$main]:-}" = CRIT ] && [ $(( now / 2 % 2 )) = 1 ]; then k=B_$GK; GFC=${!k}; fi
   GT=-1
-  case "$1" in 5h) gauge_tick "$p" "$q5win" 18000 ;; 7d) gauge_tick "$p" "${q7arg#*,}" 604800 ;; esac
+  [ -z "${SPAN[$main]}" ] || gauge_tick "$p" "${RST[$main]}" "${SPAN[$main]}"
   GA=1; GX=0; GBG=""
 }
 gauge_tick() {   # gauge_tick <已用%> <重置时刻> <窗口秒数>：定时间刻度所在列 GT
@@ -1788,24 +1807,35 @@ close_group() {
 [ "$NC" = 1 ] && { PL_LCAP=" "; PL_RCAP=" "; }
 CAPSGR=38; [ "$GLYPHS" = ascii ] && CAPSGR=48           # ascii 端帽是空格：用底色填，免得两头露出终端背景
 
-# 等级 → 角色：pl = 百分比等「现状」项；al = out 等「提醒」项
-# 等级（statusline-tokens.py pace）：ok / warn 将提前用完 / high 已用 ≥ BAD_AT / bad 很快用完或用尽
-# pl <等级> [已用%]：有百分比时按【当前值】定色（≥ 100 或 ≥ CRIT_AT → CRIT，≥ BAD_AT → BAD），
-# 缓存等级只贡献「很快用完」（bad）——此前全看后台缓存，新会话 / 刚 /clear 时 82% 不红、
-# 窗口刚重置时 3% 反被旧缓存标红（2026-10-28 终审）。无百分比（中转站日限额）时沿用等级。
-pl() {
-  if [ "$1" = bad ]; then R=CRIT
-  elif [ -n "${2:-}" ]; then
-    if [ "$2" -ge 100 ] || [ "$2" -ge "$CRIT_AT" ]; then R=CRIT; elif [ "$2" -ge "$BAD_AT" ]; then R=BAD; else R=PRI; fi
-  elif [ "$1" = high ]; then R=BAD
-  else R=PRI; fi
+# meter <项> <组> <已用%> [重置时刻 窗口秒数]：只登记
+meter() {
+  PCT[$1]=$3; RST[$1]=${4:-}; SPAN[$1]=${5:-}; METER[$2]+=" $1"
 }
-al() { [ "$1" = bad ] && R=CRIT || R=WARN; }
+# verdict <项> <组> <已用%> <等级> <用完倒计时> [重置时刻 窗口秒数]：登记，并对这个额度下结论
+#   → PR 百分比的角色、OR out 的角色、OT out 的文字、RISK 0/1；有风险时该项不可丢（百分比随 out 一起留下）
+# 等级（statusline-tokens.py pace）：ok / warn 将提前用完 / high 已用 ≥ BAD_AT / bad 很快用完或用尽。
+# 有百分比时百分比按【当前值】定色（≥ CRIT_AT → CRIT，≥ BAD_AT → BAD），缓存等级只贡献「很快用完」（bad）——
+# 只看后台缓存的话，新会话 / 刚 /clear 时 82% 不红、窗口刚重置时 3% 会被旧缓存标红。无百分比时沿用等级。
+# 风险 = 等级 warn / high / bad，或已用 ≥ BAD_AT。
+verdict() {
+  local lv=$4 eta=$5
+  meter "$1" "$2" "$3" "${6:-}" "${7:-}"
+  if [ -n "$3" ] && [ "$3" -ge 100 ]; then lv=bad; eta=用尽; fi      # 用尽不等后台缓存
+  OR=WARN; PR=PRI
+  if [ "$lv" = bad ]; then PR=CRIT; OR=CRIT
+  elif [ -n "$3" ]; then
+    if [ "$3" -ge "$CRIT_AT" ]; then PR=CRIT; elif [ "$3" -ge "$BAD_AT" ]; then PR=BAD; fi
+  elif [ "$lv" = high ]; then PR=BAD; fi
+  RISK=0
+  case $lv in warn|high|bad) RISK=1 ;; *) [ -n "$3" ] && [ "$3" -ge "$BAD_AT" ] && RISK=1 ;; esac
+  [ "$RISK" = 1 ] && NODROP[$1]=1
+  case $eta in '') OT="" ;; 用尽) OT="用尽" ;; risk) OT="偏快" ;; *) OT="out $eta" ;; esac
+}
 # day_pct <已用> <限额> → 全局 DPCT：当前已用百分比（向下取整）；日预算 / 日限额没有 stdin 百分比，
-# 只能由助手写出的十进制金额自算。统一成 4 位小数的整数再乘除（整数部分 ≤ 12 位，×100 不溢出 64 位）；
-# 格式不对或限额为 0 留空，颜色退回按缓存等级
+# 只能由助手写出的十进制金额自算。统一成 4 位小数的整数再乘除（整数部分 ≤ 12 位，×100 不溢出 64 位），
+# 更多的小数位直接截掉（单价可写到九位小数，乘出来的金额更长）；格式不对或限额为 0 留空，颜色退回按缓存等级
 day_pct() {
-  local re='^([0-9]{1,12})(\.([0-9]{1,9}))?$' a b f
+  local re='^([0-9]{1,12})(\.([0-9]+))?$' a b f
   DPCT=""
   [[ $1 =~ $re ]] || return 0
   f=${BASH_REMATCH[3]}0000; a=$((10#${BASH_REMATCH[1]} * 10000 + 10#${f:0:4}))
@@ -1813,10 +1843,6 @@ day_pct() {
   f=${BASH_REMATCH[3]}0000; b=$((10#${BASH_REMATCH[1]} * 10000 + 10#${f:0:4}))
   [ "$b" -gt 0 ] && DPCT=$((a * 100 / b))
 }
-# risky <等级> [已用%]：有风险（会提前用完 / 已用 ≥ BAD_AT / 很快用完）→ 真
-risky() { case "$1" in warn|high|bad) return 0 ;; esac; [ -n "${2:-}" ] && [ "$2" -ge "$BAD_AT" ]; }
-# outtxt <用完倒计时> → 全局 OT：「用尽」原样，其余加 out 前缀
-outtxt() { case "$1" in '') OT="" ;; 用尽) OT="用尽" ;; risk) OT="偏快" ;; *) OT="out $1" ;; esac; }
 
 # 环境
 g=""; gs=""                                            # 长分支名（显示宽 > 24）可缩到 20 列 + …
@@ -1865,6 +1891,7 @@ done
 
 # 预算：ctx / 5h / 7d（ctx 阈值 CTX_WARN / CTX_BAD，额度分级见 statusline-tokens.py）
 if [ -n "$ctx" ]; then
+  meter ctx ctx "$ctx"
   case "$ctxlv" in bad) [ "$ctx" -ge "$CRIT_AT" ] && R=CRIT || R=BAD ;; warn) R=WARN ;; *) R=PRI ;; esac
   item ctx   ctx "$R" "ctx ${ctx}%" "ctx${ctx}%"; LB[ctx]=ctx
   item ctxin ctx SEC "$ctxin"
@@ -1872,18 +1899,19 @@ if [ -n "$ctx" ]; then
   [ -n "$comp" ] && [ "$comp" -gt 0 ] && item comp ctx SEC "↻${comp}"
 fi
 if [ -n "$q5" ]; then
-  [ "$q5" -ge 100 ] && { q5lv=bad; q5out=用尽; }          # 用尽不等后台缓存
-  pl "$q5lv" "$q5"; item q5 5h "$R" "5h ${q5}%" "5h${q5}%"; LB[q5]=5h
-  [ "$q5" -ge "$WARN_AT" ] || risky "$q5lv" "$q5" && item q5r 5h SEC "${q5r:+↺${q5r}}"
-  al "$q5lv"; outtxt "$q5out"; item q5out 5h "$R" "$OT" "!"
-  risky "$q5lv" "$q5" && NODROP[q5]=1                        # 风险态：百分比随 out 一起不可丢
+  verdict q5 5h "$q5" "$q5lv" "$q5out" "$q5win" 18000
+  item q5 5h "$PR" "5h ${q5}%" "5h${q5}%"; LB[q5]=5h
+  [ "$q5" -ge "$WARN_AT" ] || [ "$RISK" = 1 ] && item q5r 5h SEC "${q5r:+↺${q5r}}"
+  item q5out 5h "$OR" "$OT" "!"
 fi
-if [ -n "$q7" ] && { [ "$q7" -ge "$WARN_AT" ] || risky "$q7lv" "$q7"; }; then
-  [ "$q7" -ge 100 ] && { q7lv=bad; q7out=用尽; }
-  pl "$q7lv" "$q7"; item q7 7d "$R" "7d ${q7}%" "7d${q7}%"; LB[q7]=7d
-  item q7r 7d SEC "${q7r:+↺${q7r}}"
-  al "$q7lv"; outtxt "$q7out"; item q7out 7d "$R" "$OT" "!"
-  risky "$q7lv" "$q7" && NODROP[q7]=1
+if [ -n "$q7" ]; then
+  # 结论在决定显不显示之前下：这一帧不显示，跨档提示也要记它的档位
+  verdict q7 7d "$q7" "$q7lv" "$q7out" "${q7arg#*,}" 604800
+  if [ "$q7" -ge "$WARN_AT" ] || [ "$RISK" = 1 ]; then
+    item q7 7d "$PR" "7d ${q7}%" "7d${q7}%"; LB[q7]=7d
+    item q7r 7d SEC "${q7r:+↺${q7r}}"
+    item q7out 7d "$OR" "$OT" "!"
+  fi
 fi
 
 # 费用（见头部「费用口径」）
@@ -1900,6 +1928,20 @@ if [ "$MOTION" = on ] && [[ $p_turnat =~ ^[1-9][0-9]{0,11}$ ]]; then
   [ $((now - p_turnat)) -lt "$TURN_LIVE" ] && turnrole=LIVE
 fi
 if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
+  # 两个中转站来源给的是同一种账单（statusline-tokens.py 的 Bill），展示上的差别只在这个 case 里：
+  #   day_off 今日整项不显示    day_lim 对照它画日胶囊的限额（空 = 不对照）
+  #   cap_pre 日胶囊金额的前缀  day_pre / day_q 今日单独显示时的前缀与问号
+  day_off=0; day_lim=""; cap_pre=""; day_pre=""; day_q=""
+  case $r_source in
+    local*)   # 本地计价：估算带 ~；日预算与网关限额各管各的；今日不完整标 ?
+      day_lim=$r_limit
+      [ "$r_gest" = estimate ] && { cap_pre="~"; day_pre="~"; }
+      case $r_partial in day|both) day_q="?" ;; esac ;;
+    *)        # CC Switch：网关限额优先于供应商日限额，日网关连今日金额一起替掉；不对照限额时标「全库」
+      if [ -z "$sp" ]; then day_lim=$r_limit; elif [ "$spper" = daily ]; then day_off=1; fi
+      day_pre="全库 "; [ "$r_gest" = estimate ] && day_pre+="含估"
+      [ "$r_uncertain" = 1 ] && day_q="?" ;;
+  esac
   money "$r_cost"; c=$MONEY; [ -n "$c" ] && [ "${r_unpriced:-0}" -gt 0 ] 2>/dev/null && c="${c}+"
   [ -n "$c" ] && [ "$r_uncertain" = 1 ] && c="${c}?"
   if [ -n "$c" ]; then
@@ -1908,32 +1950,22 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   if [ "$r_partial" = unknown ] || [ "$r_partial" = both ]; then c=未定价; fi
   item cost usd ACC "$c"
   item turn usd "$turnrole" "${c:+$p_turn}"
-  # 网关与本地预算独立。手动回退时网关优先于供应商限额，日网关还会隐藏供应商今日金额。
-  if [ -n "$sp" ] && [ "$spper" = daily ] && [ "$COST_SOURCE" = ccswitch ]; then
+  if [ "$day_off" = 1 ]; then
     :
   elif [ -n "$r_today" ]; then
     if [ -n "$sp" ] && [ -n "$r_global" ]; then money "$r_global"; else money "$r_today"; fi
-    t1=$MONEY; money "$r_limit"
-    if [ -n "$t1" ] && [ "$r_gest" = estimate ] && [[ $r_source == local* ]]; then t1="~$t1"; fi
-    if [ -n "$t1" ] && [ -n "$MONEY" ] && { [ -z "$sp" ] || [[ $r_source == local* ]]; }; then
-      day_pct "$r_today" "$r_limit"
-      pl "$dlv" "$DPCT"; item day day "$R" "${t1}/${MONEY}"; daypct=$DPCT
-      al "$dlv"; outtxt "$dout"; item dout day "$R" "$OT" "!"
-      risky "$dlv" "$DPCT" && NODROP[day]=1
+    t1=$MONEY; money "$day_lim"
+    if [ -n "$t1" ] && [ -n "$MONEY" ]; then
+      day_pct "$r_today" "$day_lim"
+      verdict day day "$DPCT" "$dlv" "$dout"
+      item day day "$PR" "${cap_pre}${t1}/${MONEY}"
+      item dout day "$OR" "$OT" "!"
     else
-      if [[ $r_source == local* ]]; then
-        [ -n "$t1" ] && { [ "$r_partial" = day ] || [ "$r_partial" = both ]; } && t1="$t1?"
-      else
-        if [ -n "$t1" ]; then
-          [ "$r_uncertain" = 1 ] && t1="$t1?"
-          [ "$r_gest" = estimate ] && t1="含估$t1"
-          t1="全库 $t1"
-        fi
-      fi
+      [ -n "$t1" ] && t1="$day_pre$t1$day_q"
       item today usd SEC "$t1"
       case $r_alert in
-        possible) item day day WARN "可能超支"; NODROP[day]=1 ;;
-        reached) item day day CRIT "已达预算"; NODROP[day]=1; daypct=100 ;;
+        possible) item day day WARN "可能超支"; meter day day ""; NODROP[day]=1 ;;
+        reached) item day day CRIT "已达预算"; meter day day 100; NODROP[day]=1 ;;
       esac
     fi
   elif [ "$r_state" = pending ]; then
@@ -1945,9 +1977,12 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   fi
 elif [ -n "$costraw" ]; then
   money "$costraw"
-  if [ "$mode" = sub ]; then item cost usd ACC "$MONEY"
-  else                       item cost usd ACC "${MONEY:+${MONEY}*}"; fi
-  item turn usd "$turnrole" "${MONEY:+$p_turn}"
+  if [ "$mode" = sub ]; then
+    item cost usd ACC "$MONEY"
+    item turn usd "$turnrole" "${MONEY:+$p_turn}"
+  else
+    item cost usd ACC "${MONEY:+${MONEY}*}"      # 本轮花费与 rcost 同源：账本金额没有时不挂在标价估算后面
+  fi
 fi
 if [ "$mode" = relay ] && [ -z "$r_cost" ]; then
   if [ "$tok_ok" = 0 ]; then item today usd SEC "已过期"
@@ -1968,14 +2003,13 @@ if [ -n "$sp" ]; then
   if [ -z "$t1" ]; then
     v0="${pn} ${sp}%"; v1="${sp}%"
   fi
-  [ "$sp" -ge 100 ] && { splv=bad; spout=用尽; }
-  pl "$splv" "$sp"; item spend day "$R" "$v0" "$v1"; LB[spend]=$pn
-  al "$splv"; outtxt "$spout"; item spout day "$R" "$OT" "!"
-  risky "$splv" "$sp" && NODROP[spend]=1
+  verdict spend day "$sp" "$splv" "$spout"
+  item spend day "$PR" "$v0" "$v1"; LB[spend]=$pn
+  item spout day "$OR" "$OT" "!"
 fi
 
 # 告警：cache 将过期（黄）/ 已冷（红）、Claude 故障（major / critical，红）
-ct=""; cachep=""
+ct=""
 case "$cache" in
   '') ;;
   cold) item cache cache BAD "cache cold" "cold"; item recache cache BAD "${recache:++${recache}}" ;;
@@ -1986,7 +2020,8 @@ case "$cache" in
      if [ $((left * 6)) -lt "$ttl" ]; then
        item cache cache WARN "cache ${cm}" "c${cm}"; item recache cache WARN "${recache:++${recache}}"
        # 液位：剩余秒数 ÷ (TTL/6) 的百分比（向下取整，必 < 100），还有一点剩余时至少 1，gauge_begin 再按总宽取列
-       cachep=$(( left * 600 / ttl )); [ "$cachep" -lt 1 ] && [ "$left" -gt 0 ] && cachep=1
+       pc=$(( left * 600 / ttl )); [ "$pc" -lt 1 ] && [ "$left" -gt 0 ] && pc=1
+       meter cache cache "$pc"
      elif [ $((left * 2)) -lt "$ttl" ]; then
        ct=$cm                                   # 过半：尾段弱化；未过半则隐藏
      fi ;;
@@ -2035,7 +2070,7 @@ seen_tier() { TR=0; [ "$1" -ge "$2" ] && TR=1; [ "$1" -ge "$3" ] && TR=2; [ "$1"
 seen_update() {
   local f="${SLT}/claude-sl-seen-${skey}.cache" i k tmp line changed=0 ok=1
   local r0="" r1="" r2="" r3="" r4="" r5="" rx=""
-  local -a nm=(ctx q5 q7) val=("$ctx" "$q5" "$q7") ot=("" "" "") ots=(0 0 0) nt nts rec
+  local -a nm=(ctx q5 q7) val=("${PCT[ctx]:-}" "${PCT[q5]:-}" "${PCT[q7]:-}") ot=("" "" "") ots=(0 0 0) nt nts rec
   local -a th=("$CTX_WARN $CTX_BAD $CRIT_AT" "$WARN_AT $BAD_AT $CRIT_AT" "$WARN_AT $BAD_AT $CRIT_AT")
   if cache_ok "$f"; then
     IFS=$'\t' read -r -n 100 r0 r1 r2 r3 r4 r5 rx < "$f" 2>/dev/null || [ -n "$r0" ]
@@ -2074,7 +2109,7 @@ seen_update() {
   set +C
   return 0
 }
-if [ "$MOTION" = on ] && [ "$NC" = 0 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && { [ -n "$ctx" ] || [ -n "$q5" ] || [ -n "$q7" ]; }; then
+if [ "$MOTION" = on ] && [ "$NC" = 0 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && [ -n "${PCT[ctx]:-}${PCT[q5]:-}${PCT[q7]:-}" ]; then
   seen_update
 fi
 
@@ -2083,7 +2118,8 @@ render
 printf '%s' "$out"                     # 约束 16：%s 而非 %b，外部文本里的反斜杠不被解释
 
 # ── 脱钩后台刷新（慢段下一周期更新；abort 杀掉也无害，下轮重试）──────────
+# shellcheck disable=SC2086  # $pack 有意按空格拆成逐个参数：值里没有空白与通配符，见 jq 里的 pack
 [ -n "${CLAUDE_SL_NO_REFRESH:-}" ] || \
-( "$BASH" "$SELF" --refresh "$dir" "${tp:--}" "${sid:--}" "$mode" "${costraw:--}" "${q5arg:--}" "${q7arg:--}" "${sparg:--}" "${promptid:--}" >/dev/null 2>&1 & ) 2>/dev/null   # 测试 / 预览设 CLAUDE_SL_NO_REFRESH=1：不派生后台刷新，结果确定、无残留进程
+( "$BASH" "$SELF" --refresh "$dir" "${tp:--}" "${sid:--}" "$mode" $pack >/dev/null 2>&1 & ) 2>/dev/null   # 测试 / 预览设 CLAUDE_SL_NO_REFRESH=1：不派生后台刷新，结果确定、无残留进程
 
 true

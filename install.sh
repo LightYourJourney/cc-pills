@@ -8,24 +8,31 @@
 #   bash install.sh --with-subagent  同时安装 subagent 状态行
 #   bash install.sh --with-conf      用户配置不存在时写入示例配置（${XDG_CONFIG_HOME:-~/.config}/claude-statusline.conf）
 #   bash install.sh --verbose       附加经脱敏的配置命令，分享前仍需检查
-#   bash install.sh --check          核对线上副本与 settings 两个键（不改任何文件）
+#   bash install.sh --check          核对线上副本、settings 两个键与 disableAllHooks（不改任何文件）
 #   bash install.sh --doctor [参数]  运行诊断（别名：tools/doctor.sh，默认只读，见其文件头）；
 #                                    --doctor 必须是第一个参数，其余参数原样交给诊断脚本
-#   bash install.sh --uninstall      删除已安装的副本（线上有改动时拒绝，需 --force），
+#   bash install.sh --uninstall      删除已安装的副本（与仓库不同的那些保留，需 --force），
 #                                    并提示仍指向已删除脚本的 settings 键
 #
 # 复制安装：线上文件是独立副本，改仓库后必须重新运行本脚本才生效。
 # 覆盖前把旧副本存为 <文件名>.bak.<时间戳>.<随机后缀>（内容相同则不备份）。
 set -u
+# GB2312、GBK、Big5、SJIS、eucJP 这类 locale 下 bash 会切坏源码里的中文（吃掉引号，语法错误）：不是 UTF-8 就按字节处理
+_u=$'\xe2\x80\xa6'; [ "${#_u}" = 1 ] || export LC_ALL=C   # 「…」的三个字节在 UTF-8 下才算一个字符
 unset CDPATH
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DEST=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf
+case $DEST in /*) ;; *) DEST=$PWD/$DEST; export CLAUDE_CONFIG_DIR=$DEST ;; esac
+case $CONF in /*) ;; *) CONF=$PWD/$CONF ;; esac
+# python3 可能是 pyenv / asdf / mise 的垫片，按所在目录选解释器。助手从安装目录启动，这里也从那里启动（还没建就在家目录），
+# 与运行安装器时所在的目录无关。路径因此都要是绝对的（见上两行）。它替换当前进程，还要继续的在子 shell 里调用。
+py3() { cd "$DEST" 2>/dev/null || cd 2>/dev/null || :; exec python3 "$@"; }
 FILES=(statusline-command.sh statusline-tokens.py statusline-theme.py statusline-history.py)
 if [ "${1:-}" = --manage ]; then
   shift
-  exec python3 -I "$REPO/tools/manage.py" "$BASH" "$@"
+  py3 -I "$REPO/tools/manage.py" "$BASH" "$@"
 fi
 CONFIGURE=()
 WITH_SUB=0; WITH_CONF=0; MODE=install; FORCE=0; VERBOSE=0
@@ -84,8 +91,8 @@ check_deps() {
     fi
   fi
   if command -v python3 >/dev/null 2>&1 &&
-     ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info[:2] >= tuple(map(int, sys.argv[1].split("."))) else 1)' "$py_min" 2>/dev/null; then
-    echo "需要 python3 ≥ ${py_min}（当前 $(python3 -V 2>&1)）：后台 token / 色板助手无法运行" >&2
+     ! (py3 -c 'import sys; raise SystemExit(0 if sys.version_info[:2] >= tuple(map(int, sys.argv[1].split("."))) else 1)' "$py_min" 2>/dev/null); then
+    echo "需要 python3 ≥ ${py_min}（当前 $(py3 -V 2>&1)）：后台 token / 色板助手无法运行" >&2
     miss=1
   fi
   # curl 只在 status_page = on 时用到（见 README），缺了只提示，不拦安装
@@ -191,7 +198,7 @@ install)
     mkdir -p "$(dirname "$CONF")" || exit 1
   fi
   # -I 隔离当前目录和 PYTHONPATH。先暂存全组，失败时逆序恢复已替换的文件。
-  python3 -I "$REPO/tools/lib/install_files.py" "$REPO" "$DEST" "$config_target" "${FILES[@]}" ${CONFIGURE[@]+"${CONFIGURE[@]}"} || exit 1
+  (py3 -I "$REPO/tools/lib/install_files.py" "$REPO" "$DEST" "$config_target" "${FILES[@]}" ${CONFIGURE[@]+"${CONFIGURE[@]}"}) || exit 1
   rc=0
   echo
   [ "$SJ_BAD" = 1 ] && { echo "⚠ $SJ_BAD_MSG"; exit "$rc"; }
@@ -201,10 +208,16 @@ install)
   else
     points_to "$SL_CMD" statusline-command.sh "$DEST"; st=$?
     case $st in
-      0) echo "settings.json 的 statusLine 已指向它：$DEST/statusline-command.sh$(command_detail "$SL_CMD")" ;;
+      0) echo "settings.json 的 statusLine 已指向它：$DEST/statusline-command.sh$(command_detail "$SL_CMD")"
+         hooks_disabled "$SJ" && echo "⚠ settings.json 里 disableAllHooks 为 true：Claude Code 不运行 statusLine。删掉它或设为 false" ;;
       2) echo "⚠ statusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$DEST/statusline-command.sh$(command_detail "$SL_CMD")"
          echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
-      *) echo "⚠ settings.json 尚未配置 statusLine。请在 Claude Code 里运行 /statusline 选择，或手工写入："
+      *) # 不建议 /statusline：它让模型另写一份状态栏脚本，可能覆盖刚装好的副本
+         if [ -z "$SL_CMD" ]; then
+           echo "⚠ settings.json 尚未配置 statusLine。运行 bash install.sh --configure 自动写入（先备份），或手工写入："
+         else
+           echo "⚠ settings.json 的 statusLine 配置的是别的程序（未改动）$(command_detail "$SL_CMD")。要换成 cc-pills，请手工改成："
+         fi
          echo '  "statusLine": {"type": "command", "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\""}' ;;
     esac
   fi
@@ -225,7 +238,7 @@ install)
     echo "  注意：subagentStatusLine 已被上游弃用（2.1.330–2.1.332 起每会话警告一次，未来版本会"
     echo "  停止调用）。替代品是本仓库的 mod，在提示符里装："
     echo "    /plugin install cc-pills-agent-row --marketplace LightYourJourney/cc-pills"
-    echo "  装好后删掉 settings.json 的 subagentStatusLine，否则两行会同时画出来。"
+    echo "  两者二选一：装好后删掉 settings.json 的 subagentStatusLine。"
   fi
   exit "$rc"
   ;;
@@ -243,6 +256,10 @@ check)
   fi
   [ "$SJ_BAD" = 1 ] && { echo "  $SJ_BAD_MSG"; exit 1; }
   check_key statusLine statusline-command.sh || rc=1
+  if hooks_disabled "$SJ"; then
+    echo "  settings.json 里 disableAllHooks 为 true：Claude Code 不运行 statusLine（删掉它或设为 false）"
+    rc=1
+  fi
   if has_file subagent-statusline.sh; then
     check_key subagentStatusLine subagent-statusline.sh || rc=1
   else

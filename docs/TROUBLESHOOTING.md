@@ -39,7 +39,7 @@ diagnostic modules cannot load, 2 = bad arguments.
 
 | Symptom | Look at |
 |---|---|
-| Empty line | `环境/jq`, `环境/bash`, `数据/stdin` (renders two fixtures in a temp dir; outputs must differ, must not echo stdin, and must include ctxin plus at least one of model / ctx% / cost / directory) |
+| Empty line | `安装/statusLine` (Claude Code runs no status line while `disableAllHooks` is `true`), `环境/jq`, `环境/bash`, `数据/stdin` (renders two fixtures in a temp dir; outputs must differ, must not echo stdin, and must include ctxin plus at least one of model / ctx% / cost / directory) |
 | Text but no pill colours | `缓存/色板`, `缓存/退避`, `环境/终端` |
 | No `+$` (turn spend), `hit`, `io`, `msgs`, `out` | `缓存/token` (older than `TOK_STALE` drops derived items) |
 | No branch / directory | `环境/git`, `缓存/git` |
@@ -58,10 +58,10 @@ The render path never calls the diagnostic, so refreshes do not get slower.
 |---|---|---|
 | Complete install, valid config | no FAIL | all |
 | Scripts not installed | FAIL | `安装/副本-statusline-command.sh` |
-| `statusLine` missing / dangling / pointing at `.bak` | FAIL | `安装/statusLine` |
+| `statusLine` missing / dangling / pointing at `.bak`, or `disableAllHooks` is `true` | FAIL | `安装/statusLine` |
 | `settings.json` missing / unreadable / not a regular file / invalid JSON | FAIL | `安装/settings.json` |
 | `jq` missing | FAIL | `环境/jq` |
-| `python3` < 3.9 or missing | FAIL | `环境/python3` |
+| `python3` missing, unable to run, or < 3.9 (as seen from the install folder; a version pinned by your project does not matter) | FAIL | `环境/python3` |
 | `bash` < 4.2 with no ≥4.2 fallback | FAIL | `环境/bash` |
 | `bash` < 4.2 but a ≥4.2 build exists (re-exec guard) | WARN | `环境/bash` |
 | Installed copy drifts from the repo | WARN | `安装/副本-*` |
@@ -71,7 +71,7 @@ The render path never calls the diagnostic, so refreshes do not get slower.
 | Panel state not 0600 / not a regular file / not yours | WARN | `缓存/面板状态` |
 | Palette cache missing / header mismatch / missing or invalid palette keys | WARN | `缓存/色板` |
 | Palette failure marker present (the check reports whether backoff is active or the next refresh can retry) | WARN | `缓存/退避` |
-| Status page cache older than 10 min / corrupt / missing or unknown indicator / not a regular file | WARN | `缓存/状态页` |
+| Status page cache older than 10 min although the background tried recently, or corrupt / missing or unknown indicator / not a regular file | WARN | `缓存/状态页` |
 | Token cache older than 15 min (by `.ts` or file mtime) while the main, subagent, or workflow transcript is active, or activity is unknown | WARN | `缓存/token` |
 | Token cache in another format version (left by an older install, or truncated) | WARN | `缓存/token` |
 | Token cache is a symlink (ignored) | WARN | `缓存/token` |
@@ -82,6 +82,7 @@ The render path never calls the diagnostic, so refreshes do not get slower.
 | Panel's write-failure marker is not a regular file (directory or symlink, reason unreadable) | WARN | `缓存/面板锁` |
 | Cache directory not writable | FAIL | `缓存/后台刷新` |
 | Explicit `CLAUDE_SL_TMP` missing or unusable (renderer never creates the explicit root; for a custom `CLAUDE_CONFIG_DIR`, a missing `profile-<digest>` subdirectory under a valid root is created on first refresh and reported SKIP) | FAIL / SKIP | `缓存/根` |
+| `git` cannot run, or refuses the repository (e.g. dubious ownership) | WARN | `环境/git` / `缓存/git` |
 | Manual fallback without a CC Switch database | WARN | `数据/CCSwitch库` |
 | CC Switch provider not unique / invalid daily limit / current provider has no attributable ID | WARN | `数据/CCSwitch库` |
 | Daily limit not set (single current provider) | SKIP | `数据/CCSwitch库` |

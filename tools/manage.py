@@ -81,7 +81,7 @@ def plugin(action):
     if isinstance(doc, dict) and doc.get('subagentStatusLine') is not None:
         left.append('从 settings.json 删掉 subagentStatusLine')
     if left:
-        raise ValueError('旧 bash 面板与 AgentRow 会同时画两行，先停用旧面板：' + '，'.join(left))
+        raise ValueError('旧 bash 面板与 AgentRow 二选一，先停用旧面板：' + '，'.join(left))
     release = cli('--version').split()[0]
     if release not in VERIFIED:
         raise ValueError(f'Claude Code {release} 未通过本地市场切换验证。{RECOVERY}')

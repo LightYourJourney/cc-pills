@@ -34,6 +34,7 @@ const LIVE = new Set(['pending', 'running', 'waiting'])
 // 宿主属性只在这里解码。保留原始 id 作键，显示文本与计数各自做类型检查。
 type AgentFields = {
   id?: unknown
+  parentId?: unknown
   status?: unknown
   tokenCount?: unknown
   contextWindowSize?: unknown
@@ -50,6 +51,7 @@ export function adaptAgentInfo(p: AgentFields) {
   const width = num(p.columns)
   return {
     id: typeof p.id === 'string' && p.id !== '' ? p.id : null,
+    parentId: typeof p.parentId === 'string' && p.parentId !== '' ? p.parentId : null,
     st,
     live: st === '' || LIVE.has(st),
     tokens: tokenCount(p.tokenCount),

@@ -13,7 +13,7 @@ import unicodedata
 import unittest
 
 from _util import (DISPLAY, EXAMPLE_CONF, LOCALE, RENDERER_FACTS, SCRIPT, STYLES, THEME, Sandbox, color_of,
-                   need_system_bash, run_facts, strip, width)
+                   multibyte_locales, need_system_bash, run_facts, strip, width)
 
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'golden', 'render.json')
 WIDTHS = (220, 120, 80)
@@ -193,6 +193,18 @@ class WidthProperty(unittest.TestCase):
             o = strip(sb.render(d, 110))
             self.assertIn('Claude Opus 5.5 (1M context)', o)
             self.assertIn('5h60%', o)
+
+    def test_backfill_tries_the_main_item_dropped_by_the_last_step(self):
+        """最后一步把主项连同附属项一起丢掉时，主项单独放得下就要回来：窄 1 到 7 列只该少一段「 +$1.84」。"""
+        with Sandbox(conf_extra='step = drop cost') as sb:
+            sb.write_tok('bl', turn='1.8400')
+            d = sb.stdin('bl')
+            full = width(sb.render(d, 400)) + SAFE
+            self.assertIn('$17.54 +$1.84', strip(sb.render(d, full)))
+            for c in (full - 1, full - len(' +$1.84')):
+                o = strip(sb.render(d, c))
+                self.assertIn('$17.54', o, f'C={c}')
+                self.assertNotIn('+$1.84', o, f'C={c}')
 
     # 附属项的文字自己不带标签（↺12m、out 3h、+$1.84、+275k）：主项不在时看不出它属于谁
     # （DECISIONS「信息项与降级」）。所以任何胶囊的第一项都不该是这种写法。
@@ -588,6 +600,22 @@ class Robustness(unittest.TestCase):
             os.makedirs(deep)
             o = strip(sb.render(sb.stdin(cwd=deep)))
             self.assertNotIn('a/b', o, '末行 truncate_length = 1 没生效')
+
+    def test_non_utf8_multibyte_locales_render_like_the_c_locale(self):
+        """GB2312、eucJP 这类 locale 下 bash 按双字节切源码里的中文，切剩的半个字符吃掉后面的引号：整个脚本
+        语法错误，一行都不出。画面应与 C locale 相同。"""
+        locales = multibyte_locales()
+        if not locales:
+            self.skipTest('这台机器没有非 UTF-8 的多字节 locale')
+        with Sandbox() as sb:
+            d = sb.stdin(q5=100, q7=82)
+            want = sb.render(d, env={'LC_ALL': 'C', 'LANG': 'C'})
+            self.assertIn('用尽', strip(want))
+            for loc in locales:
+                for env in ({'LC_ALL': loc, 'LANG': loc}, {'LC_ALL': '', 'LANG': loc}):
+                    with self.subTest(env=env):
+                        r = sb.render(d, raw=True, env=env)
+                        self.assertEqual((r.returncode, r.stderr, r.stdout), (0, '', want))
 
     def test_c1_controls_stripped_in_c_locale(self):
         """C locale 下 [[:cntrl:]] 只认单字节，U+009B（UTF-8 终端里等同 CSI）的两个字节会漏过去；
@@ -1247,6 +1275,10 @@ class Semantics(unittest.TestCase):
             sb.write_tok('t1', q5lv='high', q7lv='high')
             self.assertEqual(color_of(sb.render(sb.stdin(q5=3, q7=40)), '3%'), th['T_NEU'],
                              '窗口刚重置、旧缓存为 high 时 5h 3% 不应变红')
+        for conf, key in (('', 'T_NEU'), ('bad_at = 60', 'T_BAD')):
+            with Sandbox(conf_extra=conf) as sb:
+                self.assertEqual(color_of(sb.render(sb.stdin(q5=70)), '70%'), sb.theme()[key],
+                                 f'配置 {conf!r} 下 5h 70% 的颜色')
 
     def test_exhausted(self):
         with Sandbox() as sb:
@@ -1279,6 +1311,19 @@ class Semantics(unittest.TestCase):
             o = strip(sb.render(sb.stdin('risk', q5=30)))
             self.assertIn('5h 30%', o)
             self.assertIn('↺', o, '已用低于 warn_at 但处于风险态时丢掉了重置倒计时')
+
+    def test_risk_shows_7d_below_warn_at_and_says_pace_is_fast(self):
+        with Sandbox() as sb:
+            sb.write_tok('risk', q7lv='warn', q7out='risk')
+            o = strip(sb.render(sb.stdin('risk', q7=30)))
+            self.assertIn('7d 30%', o)
+            self.assertIn('偏快', o)
+
+    def test_used_up_7d_shows_at_once_whatever_the_thresholds(self):
+        """warn_at / bad_at 配到 100 以上时 7d 平时不显示，用满了照样当场露面，不等后台写出等级。"""
+        with Sandbox(conf_extra='warn_at = 101\nbad_at = 101') as sb:
+            self.assertNotIn('7d', strip(sb.render(sb.stdin(q7=99))))
+            self.assertRegex(strip(sb.render(sb.stdin(q7=100))), r'7d 100% ↺\S+ 用尽')
 
     def test_expired_spend_limit_does_not_mask_current_provider_limit(self):
         with Sandbox(conf_extra='cost_source = ccswitch') as sb:
@@ -1319,6 +1364,54 @@ class Semantics(unittest.TestCase):
                     self.assertIn('$8.00', o, f'{tok} {per}：今日金额被网关限额盖掉了')
                     self.assertNotIn('$8.00/$20.00', o, f'{tok} {per}：日限额项不该与网关限额并排')
 
+    def test_today_display_by_source_and_gateway(self):
+        """今日怎么显示只看来源与网关限额。期望值是费用那几个胶囊的全部文字（按屏幕次序）。"""
+        def spend(period):
+            return {'used_percentage': 47, 'used_usd': 23.4, 'limit_usd': 50, 'period': period}
+
+        def gate(label):
+            return f'{label} $23.40/$50.00'
+
+        def check(sb, period, label, tok, *want):
+            sb.write_tok('t1', rcost='4.20', **tok)
+            data = sb.stdin(spend=spend(period) if label else None)
+            out = strip(sb.render(data, 300, env={'ANTHROPIC_BASE_URL': 'https://gw.example'}))
+            pills = [p.strip() for p in re.findall('\ue0b6(.*?)\ue0b4', out)]
+            self.assertEqual(pills[3:-1], list(want), f'{period if label else "无网关限额"} {tok}')
+
+        gates = (('daily', 'UTC 今日'), ('weekly', '本周'), ('monthly', '本月'), (None, '限额'))
+        estimate = dict(rgest='estimate', runcertain='1')
+        with Sandbox() as sb:                                   # 本地计价：任何网关限额下写法都一样
+            for period, label in ((None, None),) + gates:
+                day = [gate(label)] if label else []
+                budget = dict(estimate, rtoday='17', rlimit='50', rpartial='day')
+                check(sb, period, label, budget, '$4.20?', ' '.join(['~$17.00/$50.00'] + day))
+                for partial, cost, mark in (('day', '$4.20', '?'), ('both', '未定价', '?'), ('unknown', '未定价', ''),
+                                            (None, '$4.20', '')):
+                    tok = dict(rtoday='21', rgest='estimate', **({'rpartial': partial} if partial else {}))
+                    check(sb, period, label, tok, f'{cost} ~$21.00{mark}', *day)
+                check(sb, period, label, dict(rtoday='21', rgest='ledger', runcertain='1'), '$4.20? $21.00', *day)
+                check(sb, period, label, dict(rtoday='21', rpartial='day', ralert='reached'),
+                      '$4.20 $21.00?', ' '.join(['已达预算'] + day))
+            for state, text in (('pending', '计算中'), ('incomplete', '今日不全'), ('error', '计价异常')):
+                check(sb, None, None, dict(rstate=state), f'$4.20 {text}')     # 还没有今日金额
+        with Sandbox(conf_extra='cost_source = ccswitch') as sb:
+            src = dict(rsource='ccswitch')
+            limit = dict(src, **estimate, rtoday='8', rglobal='33', rlimit='20', rpartial='day')
+            plain = dict(src, rtoday='8', rglobal='8', rgest='ledger', rpartial='day')
+            # 没有网关限额：有日限额时不带任何标记，否则「全库」
+            check(sb, None, None, limit, '$4.20?', '$8.00/$20.00')
+            check(sb, None, None, plain, '$4.20 全库 $8.00')
+            check(sb, None, None, dict(plain, **estimate), '$4.20? 全库 含估$8.00?')
+            # 日网关限额：今日整项不显示，状态文字也不显示
+            for tok in (limit, plain, dict(src, rstate='pending'), dict(src, rstate='incomplete'),
+                        dict(src, rstate='error')):
+                check(sb, 'daily', 'UTC 今日', tok, '$4.20?' if tok is limit else '$4.20', gate('UTC 今日'))
+            # 周 / 月 / 周期不明：全库金额（没有 rglobal 时用 rtoday），不对照供应商日限额
+            for period, label in gates[1:]:
+                check(sb, period, label, limit, '$4.20? 全库 含估$33.00?', gate(label))
+                check(sb, period, label, dict(src, rtoday='8', rlimit='20'), '$4.20 全库 $8.00', gate(label))
+
     def test_mode_detection(self):
         with Sandbox() as sb:
             o = strip(sb.render(sb.stdin()))
@@ -1331,10 +1424,17 @@ class Semantics(unittest.TestCase):
             self.assertNotIn('$17.54*', o)
 
     def test_cache_cold_only_when_expired(self):
+        """未到期时只有 warm 是 true 才显示倒计时（弱化与黄色告警两档都一样），也不判 cold；过期才判 cold。"""
         with Sandbox() as sb:
-            d = sb.stdin(cache=3000)
-            d['prompt_cache']['warm'] = False
-            self.assertNotIn('cold', strip(sb.render(d)))
+            for left, shown in ((900, 'cache 15m'), (300, 'cache 5m')):
+                self.assertIn(shown, strip(sb.render(sb.stdin(cache=left))), '对照失效：warm 时应当显示')
+                for warm in (False, None, 'true'):
+                    d = sb.stdin(cache=left)
+                    if warm is None:
+                        del d['prompt_cache']['warm']
+                    else:
+                        d['prompt_cache']['warm'] = warm
+                    self.assertNotIn('cache', strip(sb.render(d)), f'warm={warm!r} 剩 {left} 秒')
             self.assertIn('cache cold', strip(sb.render(sb.stdin(cache='cold'))))
 
     def test_cache_is_not_cold_unless_caching_was_observed(self):
@@ -1349,14 +1449,20 @@ class Semantics(unittest.TestCase):
                     d['prompt_cache']['caching_observed'] = observed
                 self.assertNotIn('cache', strip(sb.render(d)), f'caching_observed={observed!r} 仍判了 cold')
 
-    def test_spend_limit_of_zero_dollars_falls_back_to_percentage(self):
-        """网关给的 limit_usd ≤ 0 不是限额：退回百分比写法，不显示「$5.00/$0.00」。"""
+    def test_spend_limit_amounts_fall_back_to_percentage(self):
+        """网关金额用不上时只显示百分比：limit_usd ≤ 0 不是限额；金额 ≥ 100 万美元不可信；金额与
+        百分比不在「用尽」的同一侧（金额晚于百分比更新）时不拼金额。"""
         with Sandbox() as sb:
-            for limit in (0, -50):
-                d = sb.stdin(spend={'used_percentage': 40, 'used_usd': 5, 'limit_usd': limit, 'period': 'daily'})
-                o = strip(sb.render(d, env={'ANTHROPIC_BASE_URL': 'https://gw.example'}))
-                self.assertIn('今日 40%', o, f'limit_usd={limit}')
-                self.assertNotIn('/$', o, f'limit_usd={limit} 被当成了限额')
+            for percent, used, limit, want in (
+                    (99.6, 49.8, 50, '本周 $49.80/$50.00'),          # 对照：同一侧，金额照常显示
+                    (40, 5, 0, '本周 40%'), (40, 5, -50, '本周 40%'),
+                    (40, 400000, 1000000, '本周 40%'), (40, 1200000, 3000000, '本周 40%'),
+                    (99.6, 50, 50, '本周 99%'), (100.4, 49.9, 50, '本周 100%')):
+                with self.subTest(percent=percent, used=used, limit=limit):
+                    d = sb.stdin(spend={'used_percentage': percent, 'used_usd': used, 'limit_usd': limit,
+                                        'period': 'weekly'})
+                    o = strip(sb.render(d, env={'ANTHROPIC_BASE_URL': 'https://gw.example'}))
+                    self.assertIn(want, o)
 
     def test_risky_five_hour_survives_a_configured_drop_step(self):
         """默认序列不丢 5h，配置里写了 step = drop q5 才看得出：风险态（会提前用完 / 已用 ≥ BAD_AT）
@@ -1526,7 +1632,7 @@ class Semantics(unittest.TestCase):
                 self.assertEqual('$3.21+' in o, plus, f'runpriced={kw.get("runpriced")!r}')
 
     def test_risky_boundary_at_bad_at_is_kept_on_narrow_screen(self):
-        """risky 的 80 边界：恰好等于 BAD_AT 也算风险态，q7 的 drop 失效；79% 未到，窄屏下被 drop。"""
+        """风险态的 80 边界：恰好等于 BAD_AT 也算风险态，q7 的 drop 失效；79% 未到，窄屏下被 drop。"""
         with Sandbox() as sb:
             self.assertIn('7d', strip(sb.render(sb.stdin(q7=80), 60)),
                           '恰好 80% 应算风险态，7d 不能被 drop')
@@ -1534,7 +1640,7 @@ class Semantics(unittest.TestCase):
                              '79% 未到风险态，60 列时本应被 drop（对照失效）')
 
     def test_pl_boundary_at_crit_at(self):
-        """pl 的 95 边界：恰好等于 CRIT_AT（默认 95）就是强红，94 仍是普通红。
+        """百分比定色的 95 边界：恰好等于 CRIT_AT（默认 95）就是强红，94 仍是普通红。
         只有 tokyo-glass 的 T_CRIT 与 T_BAD 不同，正好用来区分。"""
         with Sandbox(style='tokyo-glass') as sb:
             th = sb.theme()
@@ -1718,6 +1824,9 @@ class Semantics(unittest.TestCase):
             turn_cache('2.0000', '新提问')
             o = strip(sb.render(frame(7.0, prompt_id='abc-123_X')))   # 同步路径只读缓存
             self.assertIn('$7.00 +$2.00', o)
+            o = strip(sb.render(frame(7.0, prompt_id='next')))        # 刷新写出的 turnid 是上一问的：第一帧就不显示
+            self.assertIn('$7.00', o)
+            self.assertNotIn('+$', o)
             sb.render(frame(7.0, prompt_id='next'), env=live)         # 金额没变、只换了提问：立即重算
             turn_cache('0.0000', '换提问', wait=6)                     # 远短于 TOK_MIN_GAP：靠签名里的提问 ID，不是靠间隔
             self.assertNotIn('+$', strip(sb.render(frame(7.0, prompt_id='next'))), '$0.00 不显示')
@@ -1759,6 +1868,72 @@ class Semantics(unittest.TestCase):
                 self.assertIsNotNone(args, f'prompt_id={pid!r}：助手没有被调用')
                 got = [a for a in args if a.startswith('pid=')]
                 self.assertEqual(got, [f'pid={pid}'] if ok else [], f'prompt_id={pid!r}')
+
+    def test_stdin_fields_reach_the_helper_as_one_pack(self):
+        """端到端：一帧 stdin 里交给 token 助手的字段由 jq 打成「键=值」包，经 --refresh 原样转交。
+        没有的、过期的、不合格的项不出现；过期的 5h 例外，传 q5=expired。假 python3 记下助手收到的参数。"""
+        with Sandbox() as sb:
+            tp = os.path.join(sb.dir, 't.jsonl')
+            with open(tp, 'w') as f:
+                f.write('{}\n')
+            b = os.path.join(sb.dir, 'fakebin')
+            os.makedirs(b)
+            log = os.path.join(sb.dir, 'args.log')
+            with open(os.path.join(b, 'python3'), 'w') as f:
+                f.write('#!/bin/sh\n{ printf "ARGS\\n"; for a in "$@"; do printf "%s\\n" "$a"; done; '
+                        'printf "END\\n"; } >> "' + log + '"\nexit 0\n')
+            os.chmod(os.path.join(b, 'python3'), 0o755)
+            env = {'CLAUDE_SL_NO_REFRESH': '', 'PATH': b + os.pathsep + sb.env['PATH']}
+            r5, r7, rs, past = sb.now + 7200, sb.now + 3 * 86400, sb.now + 9000, sb.now - 60
+            short, week = {'used_percentage': 24, 'resets_at': r5}, {'used_percentage': 40, 'resets_at': r7}
+            gate = {'used_percentage': 30, 'resets_at': rs, 'period': 'weekly'}
+            full = {'cost': 'cost=7.5', 'q5': f'q5=24,{r5}', 'q7': f'q7=40,{r7}', 'sp': f'sp=30,{rs},weekly',
+                    'pid': 'pid=abc'}
+            env.update(frozen_at(sb, sb.now))
+
+            def frame(cost=7.5, short=short, week=week, gate=gate, pid='abc', lasted=None):
+                rl = {k: v for k, v in (('five_hour', short), ('seven_day', week), ('spend_limit', gate)) if v}
+                money = {'total_cost_usd': cost, 'total_duration_ms': lasted}
+                return {'cost': {k: v for k, v in money.items() if v is not None}, 'rate_limits': rl,
+                        **({} if pid is None else {'prompt_id': pid})}
+
+            def without(key):
+                return [v for k, v in full.items() if k != key]
+
+            cases = [
+                ('全部字段', frame(), list(full.values())),
+                ('费用为 0', frame(cost=0), ['cost=0'] + without('cost')),
+                ('费用缺失', frame(cost=None), without('cost')),
+                ('5h 窗口过期', frame(short=dict(short, resets_at=past)),
+                 [full['cost'], 'q5=expired', full['q7'], full['sp'], full['pid']]),
+                ('7d 过期', frame(week=dict(week, resets_at=past)), without('q7')),
+                ('网关过期', frame(gate=dict(gate, resets_at=past)), without('sp')),
+                ('网关没有周期', frame(gate=dict(gate, period=None)), without('sp')),
+                ('网关没有重置时刻', frame(gate={'used_percentage': 30, 'period': 'weekly'}), without('sp')),
+                ('提问 ID 不合格', frame(pid='a b'), without('pid')),
+                ('进程启动时刻由总时长倒推', frame(lasted=90999), [*full.values(), f'start={sb.now - 90}']),
+                ('总时长离谱', frame(lasted=1e300), list(full.values())),
+                ('总时长是负数', frame(lasted=-5), list(full.values())),
+                ('全部缺失', frame(cost=None, short=None, week=None, gate=None, pid=None), []),
+            ]
+            for i, (name, fields, want) in enumerate(cases):
+                with self.subTest(name):
+                    sid = f'pack{i}'
+                    d = sb.stdin(sid, transcript_path=tp)
+                    d.update(fields)
+                    sb.render(d, env=env)
+                    deadline = time.time() + 30
+                    args = None
+                    while time.time() < deadline and args is None:
+                        time.sleep(0.05)
+                        if os.path.exists(log):
+                            with open(log) as f:
+                                blocks = [x.split('\n') for x in f.read().split('ARGS\n') if x.endswith('END\n')]
+                            args = next((x[:-2] for x in blocks
+                                         if sid in x and any('statusline-tokens' in a for a in x)), None)
+                    self.assertIsNotNone(args, '助手没有被调用')
+                    start = next(n for n, a in enumerate(args) if a.startswith('data=')) + 1
+                    self.assertEqual(args[start:], want)
 
     def test_context_tokens_just_under_one_million_round_to_1m(self):
         """999600 四舍五入到千位已是 1000k：应进位显示成 1M。"""
@@ -2130,6 +2305,14 @@ class RelayDayColour(unittest.TestCase):
             self.assertEqual(self.paint(sb, '$5.00/$20.00', today='5', dlv='warn', dout='risk'), plain,
                              '低于 bad_at 时「偏快」只让 out 变黄，百分比保持原色')
 
+    def test_used_up_budget_says_so_without_waiting_for_the_cached_level(self):
+        with Sandbox(conf_extra='gauge = off') as sb:
+            crit = sb.theme()['T_CRIT']
+            sb.write_tok('d', rcost='4.20', rtoday='20', rlimit='20', dlv='ok')
+            out = sb.render(sb.stdin('d'), env=RELAY)
+            self.assertIn('$20.00/$20.00 用尽', strip(out))
+            self.assertEqual(color_of(out, '用尽'), crit)
+
     def test_percentage_is_floored_and_follows_bad_at_and_crit_at(self):
         with Sandbox(conf_extra='gauge = off\nbad_at = 50\ncrit_at = 90') as sb:
             t = sb.theme()
@@ -2149,6 +2332,8 @@ class RelayDayColour(unittest.TestCase):
                 self.assertNotIn('Traceback', out)
                 for seg in re.findall(r'\$[0-9.]+/\$[0-9.]+', strip(out)):
                     self.assertEqual(color_of(out, seg), plain, f'{today}/{limit}')
+            sb.write_tok('d', rcost='4.20', rtoday='17', rlimit='0', dlv='high')   # 没有百分比时 high 仍然算数
+            self.assertEqual(color_of(sb.render(sb.stdin('d'), env=RELAY), '$17.00/$0.00'), sb.theme()['T_BAD'])
 
     def test_red_day_limit_is_never_dropped_at_narrow_widths(self):
         with Sandbox(conf_extra='gauge = off') as sb:
@@ -2224,7 +2409,7 @@ class PriceConfigValues(unittest.TestCase):
         tp_root = os.path.join('.claude', 'projects', 'fixture')
         for key, when in (('model_price', ''), ('model_price_at', '2020-01-01T00:00:00Z,')):
             with self.subTest(key=key), Sandbox(conf_extra=(
-                f'{key} = {when}my-model[1m],3,0,0,0,0'
+                f'budget_timezone = UTC\n{key} = {when}my-model[1m],3,0,0,0,0'
             )) as sb:
                 logs = os.path.join(sb.home, tp_root)
                 os.makedirs(logs)
@@ -2789,7 +2974,7 @@ class RelayGauge(unittest.TestCase):
 
     def test_daily_budget_fills_by_amount(self):
         with Sandbox() as sb:
-            for today, pct in (('0', 0), ('0.1', 0), ('5', 25), ('17', 85), ('20', 100), ('31', 100)):
+            for today, pct in (('0', 0), ('0.1', 0), ('5', 25), ('17', 85), ('18.1234567891', 90), ('20', 100), ('31', 100)):
                 self.check(sb, self.pill(sb, '/$20.00', rtoday=today, rlimit='20', dlv='ok'), pct)
 
     def test_gateway_limit_fills_with_wide_label_in_any_locale(self):
@@ -2807,12 +2992,51 @@ class RelayGauge(unittest.TestCase):
                 self.assertIn('/$20.00', ''.join(c for c, _ in pill))
                 self.check(sb, pill, want)
 
+    def test_fuller_limit_owns_fill_and_breathing(self):
+        """日预算与网关限额同在一个胶囊：画已用% 更高的那个、呼吸也只看它，相等画预算；
+        预算是「可能超支」时整个胶囊不画，「已达预算」按 100 比。"""
+        def amount(today, lv='ok'):
+            return dict(rtoday=str(today), rlimit='100', dlv=lv)
+
+        def alert(kind):
+            return dict(rtoday='21', rpartial='day', ralert=kind)
+
+        with Sandbox(conf_extra='motion = on') as sb:
+            env = frozen_at(sb, sb.now - sb.now % 4 + 2)          # 呼吸落在 B 这一拍
+
+            def pill(sp, **tok):
+                return self.pill(sb, '本周', spend={'used_percentage': sp, 'period': 'weekly'}, env=env, **tok)
+
+            for name, tok, sp, splv, pct, fill in (
+                    ('预算高，预算强红', amount(97), 60, 'ok', 97, 'B_USD'),
+                    ('预算高，只有限额强红', amount(85), 60, 'bad', 85, 'F_USD'),
+                    ('限额高，限额强红', amount(60), 97, 'ok', 97, 'B_USD'),
+                    ('限额高，只有预算强红', amount(60, 'bad'), 85, 'ok', 85, 'F_USD'),
+                    ('相等，只有预算强红', amount(90, 'bad'), 90, 'ok', 90, 'B_USD'),
+                    ('相等，只有限额强红', amount(90), 90, 'bad', 90, 'F_USD'),
+                    ('已达预算', alert('reached'), 60, 'ok', 100, 'B_USD')):
+                with self.subTest(name):
+                    self.check(sb, pill(sp, splv=splv, **tok), pct, fill)
+            self.assertEqual({bg for _, bg in pill(97, **alert('possible'))}, {sb.theme()['P_USD']}, '可能超支')
+
+    def test_dropped_limit_no_longer_fills_the_pill(self):
+        """降级步骤丢掉其中一项后，液位只看还在场的那项（丢掉的那项原本更高）。"""
+        for step, today, sp, gone in (('drop day', '70', 60, '/$100.00'), ('drop spend', '60', 70, '本周')):
+            with self.subTest(step), Sandbox(conf_extra=f'step = {step}') as sb:
+                sb.write_tok('rg', rcost='4.20', rtoday=today, rlimit='100', dlv='ok')
+                d = sb.stdin('rg', spend={'used_percentage': sp, 'period': 'weekly'})
+                word = '/$100.00' if gone == '本周' else '本周'
+                wide, narrow = (pill_with(sb.render(d, c, env=RELAY), word) for c in (220, 40))
+                self.check(sb, wide, 70)
+                self.assertNotIn(gone, ''.join(c for c, _ in narrow))
+                self.check(sb, narrow, 60)
+
     def test_budget_alerts_without_amount(self):
         """「已达预算」按满画；「可能超支」没有可信百分比，保持纯色。"""
         with Sandbox() as sb:
             tok = dict(rsource='local', rtoday='21', rpartial='day')
             self.check(sb, self.pill(sb, '达', ralert='reached', **tok), 100)
-            pill = self.pill(sb, '能', ralert='possible', env={'daypct': '40'}, **tok)
+            pill = self.pill(sb, '能', ralert='possible', env={'daypct': '40', 'PCT': '40'}, **tok)
             self.assertEqual({bg for _, bg in pill}, {sb.theme()['P_USD']})
 
     def test_breathes_only_when_the_fuller_limit_is_critical(self):
@@ -3023,6 +3247,16 @@ class Motion(unittest.TestCase):
             out = self.frame(sb, sb.now, ctx=75, q5=60, sid='f1')
             self.assertNotIn('\x1b[1;38;2;' + th['E_CTX'], out)
             self.assertEqual(self.seen(sb, 'f1'), '1\t0\t1\t0\t-\t-\n')       # ctx 75 ≥ CTX_WARN(70)、5h 60 ≥ WARN_AT(50)；7d 没有
+
+    def test_hidden_7d_still_records_its_tier(self):
+        """7d 低于 WARN_AT 时不显示，档位照记：涨到要显示的那一帧就反显。"""
+        with Sandbox(conf_extra='motion = on') as sb:
+            th = sb.theme()
+            out = self.frame(sb, sb.now, ctx=None, q7=30, sid='h7')              # ctx、5h 都没有时也要记
+            self.assertNotIn('7d', strip(out))
+            self.assertEqual(self.seen(sb, 'h7'), '-\t-\t-\t-\t0\t0\n')
+            out = self.frame(sb, sb.now + 1, ctx=None, q7=60, sid='h7')
+            self.assertIn(self.reverse(th, 'E_Q7', 'T_NEU') + '60%', out)
 
     def test_crossing_flashes_for_six_seconds_then_stops(self):
         with Sandbox(conf_extra='motion = on') as sb:
@@ -3402,8 +3636,8 @@ class QuotaShareRender(unittest.TestCase):
         def helper(sid, q5, q7):
             d = sb.stdin(sid, q5=q5, q7=q7)
             rl = d['rate_limits']
-            r = subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, tp, sid, 'sub', '-',
-                                f"{q5},{rl['five_hour']['resets_at']}", f"{q7},{rl['seven_day']['resets_at']}"],
+            r = subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, tp, sid, 'sub',
+                                f"q5={q5},{rl['five_hour']['resets_at']}", f"q7={q7},{rl['seven_day']['resets_at']}"],
                                env=sb.env, capture_output=True, timeout=60)
             self.assertEqual((r.returncode, r.stderr), (0, b''))
             return d

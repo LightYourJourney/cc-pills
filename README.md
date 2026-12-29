@@ -36,8 +36,8 @@ highlight when a threshold is crossed, with the prompt cache about to expire; cr
   you can spot the busy session among many (`motion = off`).
   Both rely on `refreshInterval` to finish; without it the last frame stays on screen.
 - **Quota pacing, not just percentages.** Projects "will run out in…" from the window average
-  and, for the 5h window and daily gateway limit, a recent-rate EWMA; 7d and weekly/monthly
-  gateway limits use the window average only. The 5h forecast stays silent below 20% used or when it
+  and, for the 5h window and daily limits (local budget, CC Switch provider limit, gateway), a recent-rate EWMA;
+  7d and weekly/monthly gateway limits use the window average only. The 5h forecast stays silent below 20% used or when it
   lands within 30 minutes of the reset, and extrapolates the recent rate for 45 minutes at most. Colours the current state, only warns about the forecast.
   Sessions of one account share their 5h / 7d readings, so an idle session no longer shows a stale percentage.
 - **Spend of the current turn.** The cost capsule ends with `+$1.84`: what you have spent since you sent
@@ -70,12 +70,12 @@ Chinese README: [README.zh.md](README.zh.md). Design rationale and past rulings:
 |---|---|---|
 | macOS + Homebrew bash 5.x | yes | primary target |
 | macOS stock `/bin/bash` 3.2 | re-exec | jumps to a ≥4.2 build at `/opt/homebrew/bin/bash` etc.; only without one does it fall back to the minimal line |
-| Linux (GNU coreutils) | yes | full suite passes on Debian 12 (bash 5.2 / Python 3.11); CI runs the full suite (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS); built-in themes when there is no iTerm profile |
-| bash 4.2–4.4 | yes | CI runs the full suite on a source-built bash 4.2.0 on every push to main and every PR (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS); 4.3 / 4.4 are not run separately. Three 4.2-only differences were found and fixed earlier: empty-format `printf -v`, second-granularity `-nt` and unbound expansion of empty arrays under `set -u` |
+| Linux (GNU coreutils) | yes | full suite passes on Debian 12 (bash 5.2 / Python 3.11); CI runs the full suite (except the concurrent panel-write case and the system-bash-3.2 cases, which only run on macOS); built-in themes when there is no iTerm profile |
+| bash 4.2–4.4 | yes | CI runs the full suite on a source-built bash 4.2.0 on every push to main and every PR (except the concurrent panel-write case and the system-bash-3.2 cases, which only run on macOS); 4.3 / 4.4 are not run separately. Three 4.2-only differences were found and fixed earlier: empty-format `printf -v`, second-granularity `-nt` and unbound expansion of empty arrays under `set -u` |
 | BSD `stat` / `mktemp` | yes | 6-X `mktemp` templates, atomic `mv` |
 | `TMPDIR` unset / trailing slash / spaces or CJK | yes | normalised to the same private root |
-| python3 ≥ 3.9 | yes | CI runs the full suite on Python 3.9 (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS); below 3.9 the installer refuses and the diagnostic reports FAIL |
-| jq 1.6 | yes | What Debian 12 / Ubuntu 22.04 ship; CI runs the full suite on it in its own job (except the concurrent panel-write case and the five system-bash-3.2 cases, which only run on macOS). jq 1.7 relaxed object-literal syntax — 1.6 rejects `{k: $n + 1}` outright |
+| python3 ≥ 3.9 | yes | CI runs the full suite on Python 3.9 (except the concurrent panel-write case and the system-bash-3.2 cases, which only run on macOS); below 3.9 the installer refuses and the diagnostic reports FAIL |
+| jq 1.6 | yes | What Debian 12 / Ubuntu 22.04 ship; CI runs the full suite on it in its own job (except the concurrent panel-write case and the system-bash-3.2 cases, which only run on macOS). jq 1.7 relaxed object-literal syntax — 1.6 rejects `{k: $n + 1}` outright |
 
 See the [external compatibility matrix](docs/COMPATIBILITY.md#english) for Claude Code and CC Switch versions, sources and test coverage. The main status line works without CC Switch or the AgentRow plugin.
 
@@ -146,8 +146,8 @@ If a replacement fails, the installer restores prior scripts in reverse order an
 an unchanged config created by that run. Keep the reported recovery directory if rollback fails.
 Power loss and forced termination can interrupt recovery.
 `bash install.sh --check` reports drift; `--uninstall` removes the
-copies (and refuses if they differ from this checkout — edited locally, or not reinstalled after a
-pull — add `--force` to remove them anyway).
+copies. A copy that differs from this checkout (edited locally, or not reinstalled after a pull) stays, the others
+are still removed and the command exits 1; add `--force` to remove everything.
 The script and new configuration directories must support hard links.
 Install and uninstall both reject the repository’s `src/` as a destination, even via a symlink or with `--force`.
 The default installer leaves `settings.json` unchanged. To back it up and add a missing `statusLine`, run `bash install.sh --configure`. A different command or a symlinked `settings.json` stops the operation. File permissions are kept.
@@ -206,6 +206,7 @@ mods/agent-row/               AgentRow mod replacing subagentStatusLine
 .claude-plugin/               marketplace manifest for /plugin install
 config/                       example user configuration
 docs/                         DECISIONS.md (current rules), HISTORY.md (audit trail), index.html (introduction page)
+GLOSSARY.md                   the terms the code comments and docs/DECISIONS.md use (Chinese)
 tools/lib/install_files.py    installation staging and rollback
 tools/manage.py               `--manage` entry point: independent main / plugin update and rollback
 tools/release.py              CI checks and tag publication
@@ -224,7 +225,7 @@ install.sh  run_tests.sh
 
 ```bash
 bash run_tests.sh              # parallel shards; ~1 min on an 8-core machine, fully isolated (no live caches, no network)
-bash run_tests.sh tokens       # one module: render / tokens / accounting / theme / cache / subagent / freshness / install / doctor / parallel / infra / compat
+bash run_tests.sh tokens       # one module: render / tokens / accounting / theme / cache / subagent / freshness / install / doctor / parallel / infra / compat / state_files
 claude plugin test mods/agent-row          # also run by run_tests.sh when the CLI supports plugin test
 UPDATE_GOLDEN=1 bash run_tests.sh render   # after an intentional rendering change
 ```
@@ -233,7 +234,7 @@ CI runs the full suite on macOS and on `ubuntu-latest`, plus once more with a so
 bash 4.2.0 first in PATH, once on Python 3.9, and once on jq 1.6. One job checks input and ledger formats. Three jobs run the mod tests with pinned Claude Code CLIs and empty configurations. Linux, bash 4.2, Python 3.9 and jq 1.6 results are in the
 compatibility matrix above; the concurrent panel-write case is skipped on the four ubuntu
 jobs because that runner's cross-process `mkdir` visibility is not POSIX-consistent, and the
-five system-bash-3.2 cases only run on macOS (evidence in [docs/DECISIONS.md](docs/DECISIONS.md)).
+system-bash-3.2 cases only run on macOS (evidence in [docs/DECISIONS.md](docs/DECISIONS.md)).
 
 ## Benchmarks and releases
 
@@ -249,7 +250,7 @@ Use `--publish` to create and push the annotated version tag after all nine requ
 
 The `hit` percentage measures cache-read tokens as a share of total input tokens across the session and its subtasks. If at most 5% of messages lack an input-side count, they are left out and the value gets a `~` prefix. If the gap is larger or cannot be isolated, or the denominator is zero, the status line labels the process fallback `进程` (process). It hides the metric when neither source is available. An explicitly reported zero counts as a valid reading.
 
-On the first refresh after upgrading to checkpoint format v15, each session rebuilds its token totals from the transcript in the background. Large sessions can take several refreshes to catch up.
+When an upgrade changes the checkpoint format (currently v16), each session rebuilds its token totals from the transcript in the background on its first refresh. Large sessions can take several refreshes to catch up, and the current turn's spend and the forecasts start over.
 
 Token counts, costs, the current turn's spend, hit rates and quota pacing are **client-side estimates**. Subscription mode shows Claude Code's equivalent cost. Local relay costs can differ from a provider's bill. Daily estimates combine readable sessions of the same model category (Claude or third-party) in the active Claude configuration directory. Incomplete daily data disables local budget forecasts.
 

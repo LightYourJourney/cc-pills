@@ -124,12 +124,12 @@ fi
 # SQLite，以 mode=ro 打不开「WAL 模式、旁边没有 -wal 文件」的库（标准 SQLite 会自己建旁文件）。
 # CC Switch 没开着时账本多半就是这个状态，渲染拿不到账本，费用回落成 $x* 而没有任何提示。
 # 两个条件都成立才算：① 账本文件头第 18–19 字节是 02 02（WAL）且旁边没有 -wal——只读文件头，
-# 不用 SQLite 打开它，不在账本旁边留任何文件；② 用 PATH 里的 python3（渲染用的那个）在冒烟的
+# 不用 SQLite 打开它，不在账本旁边留任何文件；② 用助手会用的那个 python3（py3，见 env.sh）在冒烟的
 # 临时目录里建一个小 WAL 库、关闭并删掉旁文件，再以 mode=ro 打开——打不开说明这个 python 有此限制。
 # -I：不把当前目录放进 sys.path（项目里的同名模块不能干扰探测）。
 wal_ro_blocked() {  # wal_ro_blocked <库>：0 = 这个库此刻用 python3 只读打不开，原因就是上面这一条
   [ -n "${scratch:-}" ] && [ -d "$scratch" ] || return 1
-  [ "$(python3 -I -c '
+  [ "$(py3 -I -c '
 import os, sqlite3, sys
 db, probe = sys.argv[1], sys.argv[2]
 def is_wal(p):
@@ -176,8 +176,8 @@ elif [ ! -f "$CCSWITCH_DB" ]; then
   # 只判 -e / -r 不够：FIFO 能通过两者，随后 python 去打开它会一直阻塞到有写端出现，诊断就永远挂住
   res WARN 数据/CCSwitch库 "${CCSWITCH_DB} 不是普通文件（目录 / FIFO / 设备）：无法按 SQLite 库只读打开，中转站费用会回落为 \$x*" \
     "确认路径指向 CC Switch 的数据库文件；本工具不会打开它"
-elif [ -z "$py" ] || ! ver_ge "$pver" "$PY_MIN"; then
-  res SKIP 数据/CCSwitch库 "python3 缺失或低于 ${PY_MIN}，无法只读校验（见 环境/python3）"
+elif [ -z "$pver" ] || ! ver_ge "$pver" "$PY_MIN"; then
+  res SKIP 数据/CCSwitch库 "python3 缺失、无法运行或低于 ${PY_MIN}，无法只读校验（见 环境/python3）"
 elif [ ! -r "$CCSWITCH_DB" ]; then
   res WARN 数据/CCSwitch库 "${CCSWITCH_DB} 不可读：中转站费用会回落为 \$x*" "chmod u+r \"$CCSWITCH_DB\"（只读访问需要读权限）"
 elif wal_ro_blocked "$CCSWITCH_DB"; then
@@ -190,7 +190,7 @@ else
   cand=${FACTS_SRC%/*}/statusline-tokens.py
   if [ "$RUNTIME" = 1 ] && [ -f "$cand" ] && [ -r "$cand" ]; then tokpy=$cand; fi
   if [ -f "$tokpy" ] && [ -r "$tokpy" ]; then
-    probe=$(python3 -I "$tokpy" --provider-state "$CCSWITCH_DB" 2>/dev/null)
+    probe=$(py3 -I "$tokpy" --provider-state "$CCSWITCH_DB" 2>/dev/null)
   else
     probe=__missing_helper__
   fi

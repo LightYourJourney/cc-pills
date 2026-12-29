@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>cc-pills: status line for Claude Code</title>
-<meta name="description" content="A one-line status line for Claude Code with context, 5-hour and 7-day limits, cost and cache in pills that fill as each one is used.">
+<meta name="description" content="A one-line status line for Claude Code with context, 5-hour and 7-day limits, cost and cache in pills. Context and limits fill as you use them.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="cc-pills: status line for Claude Code">
-<meta property="og:description" content="Context, limits, cost and cache on one line, in pills that fill as each one is used.">
+<meta property="og:description" content="Context, limits, cost and cache on one line. Context and limits fill as you use them.">
 <meta property="og:url" content="https://lightyourjourney.github.io/cc-pills/">
 <meta property="og:image" content="https://lightyourjourney.github.io/cc-pills/share.jpg">
 <meta name="twitter:card" content="summary_large_image">
@@ -18,7 +18,9 @@
 <meta name="page-type" content="software">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@400..700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<!-- not render-blocking: the page shows in the fallback faces if the font server does not answer -->
+<link href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@400..700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<noscript><link href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@400..700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet"></noscript>
 <link rel="stylesheet" href="assets/system.css">
 <link rel="stylesheet" href="assets/ui/cards.css">
 <link rel="stylesheet" href="assets/motion/motion.css">
@@ -73,8 +75,8 @@
 .term--styles { padding: 28px 24px; }
 .need { margin: 16px 0 0; max-width: 44ch; } .order { margin-top: 32px; }
 code { font-family: var(--font-mono); font-size: .92em; }
-.term--wide { display: grid; grid-template-rows: auto repeat(4, minmax(0, 1fr)); } .ses { display: grid; align-content: center; }
-.close--word > .pillword { display: flex; justify-content: flex-start; margin-top: auto; min-height: 0; aspect-ratio: auto; border: 0; font-family: var(--font-display); letter-spacing: -0.045em; align-items: center; height: 240px; padding: 0 88px 14px; border-radius: 120px; font-size: 184px; line-height: 1; overflow: hidden;
+.term--wide { display: grid; grid-template-rows: auto repeat(4, minmax(max-content, 1fr)); } .ses { display: grid; align-content: center; }
+.close--word > .pillword { display: flex; justify-content: flex-start; margin-top: auto; min-height: 0; aspect-ratio: auto; border: 0; font-family: var(--font-display); letter-spacing: -0.045em; align-items: center; height: 240px; padding: 0 88px 14px; border-radius: 120px; font-size: 184px; line-height: 1; white-space: nowrap; overflow: hidden;
   color: var(--ground-surface); background: linear-gradient(90deg, var(--p-action) 62%, color-mix(in oklab, var(--p-action) 22%, var(--ground-bg)) 62%); }
 @media (min-width: 1280px) {
   .term--wide { font-size: 16px; } .term--wide .sl { line-height: 28px; } .term--wide .sl :is(i, .cp) { height: 28px; } .term--wide .cp { border-radius: 14px; }
@@ -83,13 +85,13 @@ code { font-family: var(--font-mono); font-size: .92em; }
 .codes { display: grid; gap: 24px; }
 .code { background: var(--p-inv-bg); color: var(--p-inv-ink); border-radius: var(--r-lg); overflow: hidden; }
 .code__bar { display: flex; align-items: center; justify-content: space-between; padding: 8px 8px 8px 20px; font-size: 14px; border-bottom: 1px solid #2a2c30; }
-.code__copy { min-height: 44px; padding: 0 16px; border: 0; border-radius: var(--r-sm); background: #24262a; color: inherit; font: 500 14px/1 var(--font-text); cursor: pointer; transition: background .15s; }
+.code__copy { flex: none; min-height: 44px; padding: 0 16px; border: 0; border-radius: var(--r-sm); background: #24262a; color: inherit; font: 500 14px/1 var(--font-text); cursor: pointer; transition: background .15s; }
 .code__copy:hover { background: #34373d; } .code__copy:active { background: #43474e; } .code__copy:focus-visible, .code pre:focus-visible { outline: 2px solid #eef0f3; outline-offset: -4px; }
 .code pre { margin: 0; padding: 18px 20px 20px; font: 400 16px/1.75 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .narrow { margin-top: 32px; font-size: 13px; } .narrow .talk { padding-inline: 16px; }
 .faq code { font: 400 .92em var(--font-mono); }
 @media (max-width: 1199px) { .term { font-size: 13px; } .talk, .ses { padding-inline: 16px; } .sl--w { display: none; } .sl--s { display: block; } .sty li { grid-template-columns: 130px minmax(0, 1fr); } }
-@media (max-width: 1199px) { .third, .narrow { display: none; } }
+@media (max-width: 1199px) { .narrow { display: none; } }
 @media (min-width: 640px) { .sty { height: 100%; align-content: space-evenly; } }
 @media (min-width: 640px) and (max-width: 1023px) and (min-height: 1000px) {
   main > #pills.g2 { --h: 1; } main > #pills.g2 > .wrap { display: flex; flex-direction: column; row-gap: var(--s-6); } #pills .card > p { min-height: 3lh; } #pills .card > .panel { --p-h: calc((100svh - 640px) / 2); margin-top: 16px; } #questions .narrow { display: block; }
@@ -104,11 +106,34 @@ code { font-family: var(--font-mono); font-size: .92em; }
   .code pre { font-size: 13px; line-height: 1.6; padding: 12px 16px; } .sl--one { display: flex; flex-wrap: wrap; gap: 6px; } .codes { gap: 16px; }
   .narrow { display: none; } .hero--centred .hero__window > .term { width: calc(100% - 32px); } .faq > .faq__item { padding: 10px 0; gap: 4px; } .need { margin-top: 12px; }
 }
+/* every section is at least one screen (two for --h: 2) and grows when the window cannot hold it */
+@media (min-width: 640px) {
+  main > :is(section, .section), footer.closing { height: auto; min-height: calc(var(--h, 1) * 100svh); display: flex; flex-direction: column; }
+  main > :is(section, .section) > .wrap, footer.closing > .wrap { flex: 1 0 auto; height: auto; min-height: 0; }
+}
+main > .hero > .wrap > .hero-text { flex: 1 0 auto; }
+main > .section > .wrap > .term.fill { min-height: max-content; }
+#time, #money, #cache { scroll-margin-top: calc(var(--nav) + 24px); }
+/* the hero's status line stands above the frame's fade: a least height on a wide screen; on a phone,
+   where the line wraps, the frame takes the terminal's own height and the 28px fade under it */
+.hero--centred .hero__window { min-height: 300px; }
+@media (max-width: 639px) {
+  .hero--centred .hero__window { min-height: max-content; }
+  .hero--centred .hero__window > .ly-piece { position: relative; top: 0; left: 0; width: auto; margin: var(--s-4) var(--s-4) 28px; }
+}
+/* the widths where a one-line status line is wider than its terminal */
+@media (min-width: 640px) and (max-width: 739px) { .sl--s { display: flex; flex-wrap: wrap; gap: 4px 6px; } .hero--centred .hero__window { min-height: 340px; } }
+@media (min-width: 1200px) and (max-width: 1279px) { .sl--w { display: none; } .sl--s { display: block; } .narrow { display: none; } }
+@media (min-width: 1280px) and (max-width: 1439px) { .term--wide, .term--styles { font-size: 13px; } .narrow { font-size: 11.5px; } }
+/* below 760 the closing wordmark at full size is wider than its pill */
+@media (min-width: 640px) and (max-width: 759px) { .close--word > .pillword { font-size: 136px; } }
+/* a statement not yet scrolled into view still has its letters scattered */
+@media print { .mo-la .mo-i { transform: none !important; opacity: 1 !important; } }
 </style>
 </head>
 <body>
 <!-- type: software
-     deal: palette cool-grey-cobalt (a cool ground that lets the terminal's own colours carry the page), type familjen, hero centred, nav nav-mega, close close-word, footer footer-statement, rhythm dark-band (styles), buttons arrow, mark ring, ground sky (dealt sand; the client rejects brown)
+     deal: palette cool-grey-cobalt (a cool ground that lets the terminal's own colours carry the page), type familjen, hero centred, nav nav-mega, close close-word, footer footer-statement, rhythm dark-band (styles), buttons arrow, mark ring, ground sky (dealt sand)
      moments: letters-assemble (#render). effect: none, the status line's colours are the subject -->
 <header class="nav">
   <div class="wrap nav__bar">
@@ -137,7 +162,7 @@ code { font-family: var(--font-mono); font-size: .92em; }
       <div class="hero__c">
         <a class="pill" href="https://github.com/LightYourJourney/cc-pills/tree/v1.8.0"><span>Version 1.8.0</span><span class="muted">MIT licence</span></a>
         <h1 id="hero-h">Status line for Claude Code</h1>
-        <p class="hero__lead">cc-pills puts context, the 5-hour and 7-day limits, cost and cache on one line, in pills that fill as each is used.</p>
+        <p class="hero__lead">cc-pills puts context, the 5-hour and 7-day limits, cost and cache on one line. Context and limits fill as you use them.</p>
         <div class="btn-row"><a class="btn btn--primary" href="#install">Get cc-pills</a><a class="btn btn--secondary" href="https://github.com/LightYourJourney/cc-pills">Read the source</a></div>
       </div>
       <div class="hero__window" role="img" aria-label="A terminal running Claude Code with the cc-pills status line under the prompt: context 62 percent, 5-hour limit 58 percent, 7-day limit 71 percent, cost 36 dollars 32">
@@ -200,8 +225,8 @@ code { font-family: var(--font-mono); font-size: .92em; }
       <div class="grid grid--top">
         <div class="span-5">
           <h2 id="install-h">Install from the repository</h2>
-          <p class="t-lead" style="margin-top: 24px">Three commands, then one setting in <code>~/.claude/settings.json</code>.</p>
-          <p class="need">Needs macOS or Linux, bash 4.2, jq 1.6 and Python 3.9 or later versions.</p>
+          <p class="t-lead" style="margin-top: 24px">Three commands, then one setting to merge into <code>~/.claude/settings.json</code>.</p>
+          <p class="need">Needs macOS or Linux, bash 4.2, jq 1.6 and Python 3.9 or later versions. macOS ships bash 3.2: run <code>brew install bash</code> first, then use <code>/opt/homebrew/bin/bash install.sh --with-conf</code> as the third command (<code>/usr/local/bin/bash</code> on an Intel Mac).</p>
           <div class="ui term narrow" role="img" aria-label="The status line in the cool style"><div class="term__bar" aria-hidden="true"><span class="term__dots"><i></i><i></i><i></i></span><span>pill_style = cool</span></div><div class="talk" aria-hidden="true"><p class="ask">&gt; Now update the refund flow</p><div class="sl sl--one"><span class="cp"><i style="background:#3e4662;box-shadow:1px 0 #3e4662"> </i><i style="background:#3e4662;box-shadow:1px 0 #3e4662;color:#a5b9e2;">web-shop</i><i style="background:#3e4662;box-shadow:1px 0 #3e4662;color:#797b88;"> </i><i style="background:#3e4662;box-shadow:1px 0 #3e4662;color:#ccb0ab;"><svg class="br" viewBox="0 0 10 16" aria-hidden="true"><path d="M3 2v12M7.5 3.5v3.2c0 2-4.5 1.6-4.5 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></i><i style="background:#3e4662;box-shadow:1px 0 #3e4662;color:#ccb0ab;"> main</i><i style="background:#3e4662;box-shadow:1px 0 #3e4662"> </i></span> <span class="cp"><i style="background:#45475a;box-shadow:1px 0 #45475a"> </i><i style="background:#45475a;box-shadow:1px 0 #45475a;color:#e3e5ed;">O5.5·H</i><i style="background:#45475a;box-shadow:1px 0 #45475a"> </i></span> <span class="cp"><i style="background:#025142;box-shadow:1px 0 #025142"> </i><i style="background:#025142;box-shadow:1px 0 #025142;color:#84c3c6;">ctx</i><i style="background:#025142;box-shadow:1px 0 #025142;color:#e3e5ed;font-weight:500;">62%</i><i style="background:#025142;box-shadow:1px 0 #025142;color:#797b88;"> </i><i style="background:#304047;box-shadow:1px 0 #304047;color:#b5b7c4;">620k</i><i style="background:#304047;box-shadow:1px 0 #304047"> </i></span> <span class="cp"><i style="background:#513f69;box-shadow:1px 0 #513f69"> </i><i style="background:#513f69;box-shadow:1px 0 #513f69;color:#b8b6d9;">5h</i><i class=tick style="background:#513f69;box-shadow:1px 0 #513f69;color:#e3e5ed;font-weight:500;">5</i><i style="background:#3f3b51;box-shadow:1px 0 #3f3b51;color:#e3e5ed;font-weight:500;">8%</i><i style="background:#3f3b51;box-shadow:1px 0 #3f3b51"> </i></span> <span class="cp"><i style="background:#45475a;box-shadow:1px 0 #45475a"> </i><i style="background:#45475a;box-shadow:1px 0 #45475a;color:#b5b7c4;">98%</i><i style="background:#45475a;box-shadow:1px 0 #45475a;color:#797b88;"> </i><i style="background:#45475a;box-shadow:1px 0 #45475a;color:#b5b7c4;">↑118M</i><i style="background:#45475a;box-shadow:1px 0 #45475a"> </i></span></div></div></div>
         </div>
         <div class="codes span-6 start-7">
@@ -211,7 +236,7 @@ bash install.sh --with-conf</code></pre></div>
           <div class="ui code"><div class="code__bar"><span>settings.json</span><button class="code__copy" type="button" data-copy="set">Copy setting</button></div><pre id="set" tabindex="0"><code>{
   &quot;statusLine&quot;: {
     &quot;type&quot;: &quot;command&quot;,
-    &quot;command&quot;: &quot;bash ~/.claude/statusline-command.sh&quot;,
+    &quot;command&quot;: &quot;bash \&quot;${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\&quot;&quot;,
     &quot;refreshInterval&quot;: 2
   }
 }</code></pre></div>
@@ -225,7 +250,7 @@ bash install.sh --with-conf</code></pre></div>
     <div class="wrap">
       <div class="grid grid--top">
         <div class="span-5"><h2 id="questions-h">Questions</h2><div class="ui term narrow" role="img" aria-label="The status line in a terminal 62 columns wide: the model is shortened and the cost is dropped"><div class="term__bar" aria-hidden="true"><span class="term__dots"><i></i><i></i><i></i></span><span>62 columns</span></div><div class="talk" aria-hidden="true"><p class="ask">&gt; Now update the refund flow</p><div class="sl sl--one"><span class="cp"><i style="background:#46475a;box-shadow:1px 0 #46475a"> </i><i style="background:#46475a;box-shadow:1px 0 #46475a;color:#a5b9e2;">web-shop</i><i style="background:#46475a;box-shadow:1px 0 #46475a;color:#797b88;"> </i><i style="background:#46475a;box-shadow:1px 0 #46475a;color:#ceb3ae;"><svg class="br" viewBox="0 0 10 16" aria-hidden="true"><path d="M3 2v12M7.5 3.5v3.2c0 2-4.5 1.6-4.5 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></i><i style="background:#46475a;box-shadow:1px 0 #46475a;color:#ceb3ae;"> main</i><i style="background:#46475a;box-shadow:1px 0 #46475a"> </i></span> <span class="cp"><i style="background:#45475a;box-shadow:1px 0 #45475a"> </i><i style="background:#45475a;box-shadow:1px 0 #45475a;color:#e3e5ed;">O5.5·H</i><i style="background:#45475a;box-shadow:1px 0 #45475a"> </i></span> <span class="cp"><i style="background:#364e34;box-shadow:1px 0 #364e34"> </i><i style="background:#364e34;box-shadow:1px 0 #364e34;color:#a6cdb1;">ctx</i><i style="background:#364e34;box-shadow:1px 0 #364e34;color:#e3e5ed;font-weight:500;">62%</i><i style="background:#364e34;box-shadow:1px 0 #364e34;color:#797b88;"> </i><i style="background:#3a4045;box-shadow:1px 0 #3a4045;color:#b9b6c2;">620k</i><i style="background:#3a4045;box-shadow:1px 0 #3a4045"> </i></span> <span class="cp"><i style="background:#524068;box-shadow:1px 0 #524068"> </i><i style="background:#524068;box-shadow:1px 0 #524068;color:#bab5db;">5h</i><i class=tick style="background:#524068;box-shadow:1px 0 #524068;color:#e3e5ed;font-weight:500;">5</i><i style="background:#3f3d4f;box-shadow:1px 0 #3f3d4f;color:#e3e5ed;font-weight:500;">8%</i><i style="background:#3f3d4f;box-shadow:1px 0 #3f3d4f"> </i></span> <span class="cp"><i style="background:#45475a;box-shadow:1px 0 #45475a"> </i><i style="background:#45475a;box-shadow:1px 0 #45475a;color:#b9b6c2;">98%</i><i style="background:#45475a;box-shadow:1px 0 #45475a;color:#797b88;"> </i><i style="background:#45475a;box-shadow:1px 0 #45475a;color:#b9b6c2;">↑118M</i><i style="background:#45475a;box-shadow:1px 0 #45475a"> </i></span></div></div></div><p style="margin-top: 24px"><a class="link" href="https://github.com/LightYourJourney/cc-pills/blob/main/docs/TROUBLESHOOTING.md">Read the troubleshooting guide</a></p></div>
-        <div class="faq span-6 start-7"><div class="faq__item"><h3>Does it send anything over the network?</h3><p>Not as installed. One optional request asks Anthropic’s status page about outages, and it stays off until you set <code>status_page = on</code>.</p></div><div class="faq__item"><h3>Is the cost what I will be billed?</h3><p>No. It is an estimate at list price. On a subscription it shows what the same tokens would cost through the API.</p></div><div class="faq__item"><h3>What happens in a narrow terminal?</h3><p>Items shorten first, then drop, in an order you can change. Branch, model, context, the 5-hour limit and tokens stay.</p></div><div class="faq__item"><h3>Can I undo the install?</h3><p>Yes. <code>bash install.sh --uninstall</code> removes the copied scripts. Then delete the <code>statusLine</code> setting.</p></div><div class="faq__item"><h3>Is it made by Anthropic?</h3><p>No. It is an independent project under the MIT licence. Claude is a trademark of Anthropic, PBC.</p></div></div>
+        <div class="faq span-6 start-7"><div class="faq__item"><h3>Does it send anything over the network?</h3><p>Not as installed. One optional request asks Anthropic’s status page about outages, and it stays off until you set <code>status_page = on</code>.</p></div><div class="faq__item"><h3>Is the cost what I will be billed?</h3><p>No. It is an estimate at list price. On a subscription it shows what the same tokens would cost through the API.</p></div><div class="faq__item"><h3>What happens in a narrow terminal?</h3><p>Less important items drop or shorten first, in an order you can change. Branch, model, context, the 5-hour limit and tokens stay.</p></div><div class="faq__item"><h3>Can I undo the install?</h3><p>Yes. <code>bash install.sh --uninstall</code> removes the copied scripts. Then delete the <code>statusLine</code> setting.</p></div><div class="faq__item"><h3>Is it made by Anthropic?</h3><p>No. It is an independent project under the MIT licence. Claude is a trademark of Anthropic, PBC.</p></div></div>
       </div>
     </div>
   </section>

@@ -61,6 +61,16 @@ def utf8_locale():
 LOCALE = utf8_locale()
 
 
+def multibyte_locales():
+    """本机装了的非 UTF-8 多字节 locale（macOS 自带；Linux 上多半没有，用例跳过）。"""
+    try:
+        have = subprocess.run(['locale', '-a'], capture_output=True, text=True, timeout=30).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    want = {'zh_cn.gb2312', 'zh_cn.gbk', 'zh_cn.gb18030', 'zh_tw.big5', 'ja_jp.sjis', 'ja_jp.eucjp', 'ko_kr.euckr'}
+    return [x for x in have if x.lower() in want]
+
+
 def iso_utc(t):
     """unix 秒 → transcript 的时间戳写法（UTC ISO8601，…Z）。"""
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
@@ -151,7 +161,7 @@ class Sandbox:
         self.set_status(self.status)
         self.env = {k: v for k, v in sandbox_git_env(os.environ).items()
                     if k not in ('TERM_PROGRAM', 'LC_TERMINAL', 'ITERM_PROFILE', 'ANTHROPIC_BASE_URL',
-                                 'CLAUDE_CONFIG_DIR')}
+                                 'CLAUDE_CONFIG_DIR', 'CLAUDE_SUBAGENT_SL_STATE')}
         self.env.update(CLAUDE_SL_TMP=self.tmp, CLAUDE_SL_NO_REFRESH='1', XDG_CONFIG_HOME=self.cfg,
                         HOME=self.home, COLORTERM='truecolor', TERM='xterm-256color', LC_ALL=LOCALE, LANG=LOCALE)
         subprocess.run(['git', 'init', '-q', '.'], cwd=self.repo, check=True, timeout=TIMEOUT, env=self.env)

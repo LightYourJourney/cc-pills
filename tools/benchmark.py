@@ -87,9 +87,12 @@ def local_pricing(count):
                 'local_5000_cold': measure(cold, correct, count)}
 
 
+def ccswitch(db, sid, st, now):
+    return TOKENS.ccswitch_bill(db, sid, st, TOKENS.Turn(st), now)
+
+
 def ledger(size, count):
     now = int(time.time())
-    bounds = TOKENS.day_bounds(now)
     with tempfile.TemporaryDirectory() as tmp:
         db = os.path.join(tmp, 'synthetic.db')
         conn = sqlite3.connect(db)
@@ -108,15 +111,14 @@ def ledger(size, count):
                 conn.execute('UPDATE providers SET limit_daily_usd=?', ('50' if limited else '',))
                 conn.commit()
 
-                def check(result):
-                    return (result['cost'] == result['today_global'] == expected
-                            and result['unpriced'] == 0
-                            and result['today_cur'] == (expected if limited else None)
-                            and result['limit'] == (50 if limited else None))
+                def check(bill):
+                    return (bill.total == bill.today_all == expected
+                            and bill.unpriced == 0
+                            and bill.today == (expected if limited else None)
+                            and bill.limit == (50 if limited else None))
 
                 key = f"ledger_{size}_" + ('limit' if limited else 'global')
-                scenarios[key] = measure(
-                    lambda: TOKENS.relay_ledger(db, 's', {'unl': {}}, now, *bounds), check, count)
+                scenarios[key] = measure(lambda: ccswitch(db, 's', TOKENS.new_state(), now), check, count)
             return scenarios
         finally:
             conn.close()
@@ -125,7 +127,6 @@ def ledger(size, count):
 def backlog(count):
     """5,000 messages share one usage signature. Only 2,500 have local proxy rows."""
     now = int(time.time())
-    bounds = TOKENS.day_bounds(now)
     with tempfile.TemporaryDirectory() as tmp:
         db = os.path.join(tmp, 'backlog.db')
         conn = sqlite3.connect(db)
@@ -150,14 +151,16 @@ def backlog(count):
             conn.execute("INSERT INTO usage_daily_rollups VALUES (?,'claude','A','1.25')",
                          (time.strftime('%Y-%m-%d', time.localtime(now)),))
             conn.commit()
-            st = {'unl': {str(i): ['demo', 1000, 200, 0, 0, 0, now, 0] for i in range(5000)}}
+            st = TOKENS.new_state()
+            for i in range(5000):
+                st.add(TOKENS.Usage(str(i), True, 1000, 200, 0, 0, 0, 'demo', now), True)
 
-            def check(result):
-                return (result['cost'] == 75 and result['today_global'] == Decimal('226.25')
-                        and result['today_cur'] == Decimal('51.25') and result['uncertain']
-                        and len(st['unl']) == len(st['matched']) == 2500)
+            def check(bill):
+                # 金额说明一半入账、一半自算：账本 2500 × 0.02 + 尾部 2500 × 0.01
+                return (bill.total == 75 and bill.today_all == Decimal('226.25')
+                        and bill.today == Decimal('51.25') and bill.uncertain)
 
-            return measure(lambda: TOKENS.relay_ledger(db, 'local', st, now, *bounds), check, count)
+            return measure(lambda: ccswitch(db, 'local', st, now), check, count)
         finally:
             conn.close()
 

@@ -296,7 +296,7 @@ class ContentSafety(CacheBase):
         self.assertEqual(r.stderr, '', '金额形状不对时报了错')
 
     def test_unknown_level_renders_like_no_level(self):
-        """等级读入时不单独认（见 DECISIONS），由 pl / al / risky 只认四个已知值：缓存里写未知
+        """等级读入时不单独认（见 DECISIONS），由 verdict 只认四个已知值：缓存里写未知
         等级，渲染结果与不写等级逐字节相同。另用 warn 对照，证明这三项等级确实进了渲染。"""
         lv = ('q5lv', 'q7lv', 'splv')
         with Sandbox() as sb:
@@ -308,35 +308,26 @@ class ContentSafety(CacheBase):
         self.assertEqual(outs['zzz'], outs['none'], '未知等级被当成了某个已知等级')
         self.assertNotEqual(outs['warn'], outs['none'], '对照失效：已知等级没有改变渲染')
 
-    def test_cache_owned_by_other_user_is_ignored(self):
-        """用 root 拥有的 /etc/passwd 做符号链接目标，验证 -O 跨用户拒读。"""
-        if not os.path.exists('/etc/passwd'):
-            self.skipTest('/etc/passwd 不存在')
-        if os.stat('/etc/passwd').st_uid == os.getuid():
-            self.skipTest('以 root 运行，无法构造跨用户场景')
+    def test_theme_cache_color_values(self):
+        """色板里的颜色值只收三段十进制 R;G;B，别的写法按缺这个键算；缺的键没有可退的旧键时整份色板
+        不用（无色）。收下的值前导零按十进制读，超过 255 截到 255。"""
         slt = os.path.join(self.d, 'slt')
         os.makedirs(slt, mode=0o700)
-        os.symlink('/etc/passwd', os.path.join(slt, 'claude-sl-tok-own.cache'))
-        out = self.render('own', {'CLAUDE_SL_TMP': slt})
-        self.assertIn('ctx 42%', out)
-        self.assertNotIn('↑', out, '别人拥有的同名缓存被当成 token 缓存读取了')
-
-    def test_theme_cache_rejects_non_numeric_values(self):
-        slt = os.path.join(self.d, 'slt')
-        os.makedirs(slt, mode=0o700)
-        with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-            f.write('THEME=dracula/12/tint/on/v8\n'
-                    'P_NEU=40;40;40\nP_CTX=x\x1b]0;pwn\x07\nT_NEU=230;230;230\n')
-        out = self.render('th', {'CLAUDE_SL_TMP': slt})
-        self.assertNotIn('\x1b]0;', out, '色板缓存里的非数值被拼进了 SGR')
-
-    def test_oversized_rgb_channels_saturate_before_shell_arithmetic(self):
-        slt = os.path.join(self.d, 'slt')
-        os.makedirs(slt)
-        with open(os.path.join(slt, 'claude-sl-theme-term-other.cache'), 'w') as f:
-            f.write(palette('L_CTX=18446744073709551616;000000000000000000008;31'))
-        out = self.render('rgb', {'CLAUDE_SL_TMP': slt})
-        self.assertIn('38;2;255;8;31mctx', out)
+        cache = os.path.join(slt, 'claude-sl-theme-term-other.cache')
+        for value, want in (('a;b;c', None), ('1;2\x1b]0;pwn\x07', None), ('1;2', None), ('1;2;3;4', None),
+                            ('1;;3', None), (';2;3', None), ('1;2;', None),
+                            ('008;200;031', '8;200;31'), ('300;8;31', '255;8;31'),
+                            ('18446744073709551616;000000000000000000008;31', '255;8;31')):
+            with self.subTest(value=value):
+                with open(cache, 'w') as f:
+                    f.write(re.sub(r'(?m)^L_CTX=.*$', lambda _: f'L_CTX={value}', palette()))
+                r = self.render('th', {'CLAUDE_SL_TMP': slt}, raw=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''))
+                self.assertIn('ctx 42%', strip(r.stdout))
+                if want is None:
+                    self.assertNotIn('\x1b', r.stdout)
+                else:
+                    self.assertIn(f'38;2;{want}mctx', r.stdout)
 
     def test_optional_palette_values_cannot_come_from_environment(self):
         slt = os.path.join(self.d, 'slt')
@@ -518,6 +509,10 @@ class ContentSafety(CacheBase):
             self.assertNotIn('+$1.84', o)
             sb.write_tok('rt', rcost='3.2100', rsource='local-stale', turn='1.8400')    # 口径（计价配置）对不上
             o = strip(sb.render(sb.stdin('rt'), env=relay))
+            self.assertNotIn('+$1.84', o)
+            sb.write_tok('rt', rsource='local', turn='1.8400')            # 口径对得上，只是没有账本金额
+            o = strip(sb.render(sb.stdin('rt'), env=relay))
+            self.assertIn('$17.54*', o)
             self.assertNotIn('+$1.84', o)
 
     def test_leading_zero_hit_ratio_is_decimal(self):
@@ -902,12 +897,28 @@ class Lifecycle(CacheBase):
 
 class Hardening(CacheBase):
     def test_symlinked_cache_root_is_not_used(self):
+        """缓存根是符号链接时整个不用：里面现成的新鲜缓存不读，也不往里写，--facts 的 slt_ok 是 0。"""
         target = os.path.join(self.d, 'target')
-        os.makedirs(target)
+        os.makedirs(target, mode=0o700)
+        with open(os.path.join(target, 'claude-sl-tok-cachetest.cache'), 'w') as f:
+            f.write(tok_line(**{'in': '777M'}, msgs='999'))
+        self.old_ts(target, 'cachetest')
+        files = set(os.listdir(target))
+        self.assertIn('↑777M', self.render(env={'CLAUDE_SL_TMP': target}), '对照失效：真实目录里应当显示')
+        for name in set(os.listdir(target)) - files:          # 对照那一帧写下的状态文件
+            os.unlink(os.path.join(target, name))
         os.symlink(target, self.private())
-        out = self.render()
-        self.assertNotIn('↑', out)
-        self.assertEqual(os.listdir(target), [], '把缓存写进了符号链接指向的目录')
+        self.assertNotIn('↑', self.render())
+        self.assertEqual(set(os.listdir(target)), files, '把缓存写进了符号链接指向的目录')
+        self.assertEqual(run_facts(SCRIPT, self.env)[0]['slt_ok'], '0')
+
+    def test_cache_root_owned_by_another_user_is_not_used(self):
+        """缓存根是别人的目录时不用：--facts 的 slt_ok 是 0。"""
+        other = '/usr/share'
+        if not os.path.isdir(other) or os.path.islink(other) or os.stat(other).st_uid == os.getuid():
+            self.skipTest(f'{other} 不是别人拥有的真实目录（以 root 运行时如此）')
+        facts, _ = run_facts(SCRIPT, dict(self.env, CLAUDE_SL_TMP=other))
+        self.assertEqual((facts['slt'], facts['slt_ok']), (other, '0'))
 
     def test_symlinked_token_cache_is_ignored(self):
         slt = os.path.join(self.d, 'slt')
@@ -1032,6 +1043,135 @@ class RefreshState(unittest.TestCase):
             return 0
         with open(marker) as f:
             return len(f.read().split())
+
+    # ── 交给 token 助手的参数表与跳过签名 ────────────────────────────────
+    def stub_helper(self):
+        """假 python3 只应答 token 助手：记下最近一次收到的参数、输出一份完整（以 tp= 行结尾）的结果。
+        → (环境变量, 调用次数的函数, 最近一次参数表的函数)。"""
+        log = os.path.join(self.sb.dir, 'helper-args')
+        env, _ = self.fake_python(
+            f'case "$*" in *statusline-tokens.py*) printf \'%s\\0\' "$@" > "{log}"; echo x >> "{log}.n"; '
+            'printf \'tp=/x\\n\' ;; esac')
+
+        def args():                                  # 去掉 -I 与脚本路径
+            with open(log, 'rb') as f:
+                return f.read().decode().split('\0')[2:-1]
+        return env, lambda: self.calls(log + '.n'), args
+
+    def test_every_helper_argument_is_part_of_the_skip_signature(self):
+        """跳过签名就是交给助手的参数表：包里任何一项（含助手不认识的键，只有 start 除外）、阈值、价格、定时价、日预算、
+        时区、计价来源，改了就重跑、改回来也重跑；都没变才跳过。"""
+        env, calls, _ = self.stub_helper()
+        tp = os.path.join(self.sb.dir, 't.jsonl')
+        with open(tp, 'w') as f:
+            f.write('{}\n')
+        conf = os.path.join(self.sb.cfg, 'claude-statusline.conf')
+        with open(conf) as f:
+            base_conf = f.read()
+        r5, r7 = self.now + 7200, self.now + 3 * 86400
+        pack = {'start': '1798541289', 'cost': '1.5', 'q5': f'24,{r5}', 'q7': f'40,{r7}', 'sp': f'30,{r7},daily',
+                'pid': 'p1', 'zz': '1'}
+
+        def run(pack, extra=''):
+            with open(conf, 'w') as f:
+                f.write(base_conf + extra + '\n')
+            skip = os.path.join(self.sb.tmp, 'claude-sl-skip-sig')
+            if os.path.exists(skip):                  # 时间戳续到现在：重跑只能是因为签名变了
+                with open(skip) as f:
+                    old = f.read().split('\t')[0]
+                with open(skip, 'w') as f:
+                    f.write(f'{old}\t{int(time.time())}\n')
+            before = calls()
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'sig', 'relay',
+                            *(f'{k}={v}' for k, v in pack.items())],
+                           env=env, capture_output=True, check=True, timeout=60)
+            return calls() - before
+
+        self.assertEqual(run(pack), 1)
+        self.assertEqual(run(pack), 0, '什么都没变却又跑了一次 token 助手')
+        self.assertEqual(run(dict(pack, start='1798541290')), 0, '进程启动时刻是倒推的，各帧差一秒：不进签名')
+        changes = [(k, dict(pack, **{k: v}), '') for k, v in
+                   (('cost', '1.6'), ('q5', 'expired'), ('q7', f'41,{r7}'), ('sp', f'31,{r7},daily'),
+                    ('pid', 'p2'), ('zz', '2'))]
+        changes += [(line, pack, line) for line in (
+            'warn_at = 60', 'bad_at = 70', 'model_price = custom-x,1,2,3,4,5',
+            'model_price_at = 2026-12-14T00:00:00Z,custom-x,1,2,3,4,5', 'daily_budget_usd = 20',
+            'budget_timezone = Asia/Taipei', 'cost_source = ccswitch')]
+        for name, changed, extra in changes:
+            with self.subTest(name):
+                self.assertEqual(run(changed, extra), 1, '改了却沿用旧结果')
+                self.assertEqual(run(changed, extra), 0)
+                self.assertEqual(run(pack), 1, '改回来却沿用旧结果')
+
+    def test_refresh_forwards_the_pack_untouched(self):
+        """--refresh 在 mode 之后的参数原样交给助手：逐项、按序，不认识的键也照转。"""
+        env, _, args = self.stub_helper()
+        tp = os.path.join(self.sb.dir, 't.jsonl')
+        with open(tp, 'w') as f:
+            f.write('{}\n')
+        pack = ['pid=p1', 'future_key=a b *', 'q5=expired', 'cost=0', '17.54']
+        subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'fwd', 'sub', *pack],
+                       env=env, capture_output=True, check=True, timeout=60)
+        got = args()
+        self.assertEqual(got[:2], [tp, 'fwd'])
+        self.assertEqual([a.split('=')[0] for a in got[2:5]], ['th', 'fmt', 'data'])
+        self.assertEqual(got[5:], pack)
+
+    def test_tabs_and_newlines_in_the_arguments_do_not_defeat_the_skip(self):
+        """跳过文件是一行、tab 分隔：会话 ID 或 transcript 路径里的制表符 / 换行写进签名前换成空格，
+        否则读回来永远对不上、每轮都重跑。"""
+        env, calls, _ = self.stub_helper()
+        for i, ch in enumerate('\t\n'):
+            for where in ('sid', 'path'):
+                with self.subTest(ch=ch, where=where):
+                    sid = f'ws{i}{ch}x' if where == 'sid' else f'wp{i}'
+                    tp = os.path.join(self.sb.dir, f't{i}{ch}{where}' if where == 'path' else 't.jsonl')
+                    with open(tp, 'w') as f:
+                        f.write('{}\n')
+                    old = set(os.listdir(self.sb.tmp))
+                    before = calls()
+                    for _ in range(2):
+                        subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, sid, 'sub'],
+                                       env=env, capture_output=True, check=True, timeout=60)
+                    self.assertEqual(calls() - before, 1, '输入没变却又跑了一次 token 助手')
+                    new = [n for n in set(os.listdir(self.sb.tmp)) - old if n.startswith('claude-sl-skip-')]
+                    self.assertEqual(len(new), 1, new)
+                    with open(os.path.join(self.sb.tmp, new[0]), newline='') as f:
+                        line = f.read()
+                    self.assertEqual((line.count('\n'), line.count('\t')), (1, 1), repr(line))
+
+    def test_helpers_do_not_use_the_python_a_project_pins(self):
+        """python3 可能是 pyenv / asdf / mise 的垫片，按工作目录里钉的版本选解释器。项目钉的版本没装时，
+        色板、token、历史与时区核实照常要跑。相对的 transcript 路径仍按工作目录找。"""
+        import sys
+        proj = os.path.join(self.sb.dir, 'pinned')
+        os.makedirs(proj)
+        with open(os.path.join(proj, 'log.jsonl'), 'w') as f:
+            f.write('{}\n')
+        env, _ = self.fake_python(f'case "$(pwd -P)/" in "{proj}/"*) echo "version 3.8.1 is not installed" >&2; exit 1 ;; '
+                                  f'esac\nexec "{sys.executable}" "$@"')
+        with open(os.path.join(self.sb.cfg, 'claude-statusline.conf'), 'a') as f:
+            f.write('budget_timezone = No/Where\n')
+
+        def run(*args):
+            return subprocess.run(['bash', SCRIPT, *args], cwd=proj, env=env, capture_output=True, text=True, timeout=60)
+
+        def palettes():
+            return [f for f in os.listdir(self.sb.tmp) if f.startswith('claude-sl-theme-') and f.endswith('.cache')]
+        for name in palettes():
+            os.remove(os.path.join(self.sb.tmp, name))
+        run('--refresh', proj, 'log.jsonl', 'pin', 'sub')
+        self.assertTrue(palettes(), '色板没有生成')
+        with open(os.path.join(self.sb.tmp, 'claude-sl-tok-pin.cache')) as f:
+            self.assertEqual(f.read().splitlines()[-1], f'tp={proj}/log.jsonl')
+        r = run('--history', 'prices')
+        self.assertEqual((r.returncode, r.stdout.strip(), r.stderr), (0, '{}', ''))
+        self.assertRegex(run('--facts').stdout, r'(?m)^conf_bad=.*budget_timezone')
+        today = os.path.join(self.sb.tmp, 'usage', 'today.json')
+        with open(today, 'w') as f:
+            f.write('{}')
+        run('--refresh', proj, '-', 'pin', 'sub')
+        self.assertFalse(os.path.exists(today), '过期的日汇总没有清理')
 
     # ── git 缓存 ─────────────────────────────────────────────────────────
     def test_fresh_git_cache_is_reused(self):
@@ -1232,7 +1372,7 @@ exec "$TEST_MKDIR" "$@"
                                                           'cache_creation_input_tokens': 0,
                                                           'cache_read_input_tokens': 0}}}) + '\n')
             env = dict(sb.env, CLAUDE_SL_TMP='slt')
-            r = subprocess.run(['bash', SCRIPT, '--refresh', other, tp, 'rel', 'sub', '1.5'],
+            r = subprocess.run(['bash', SCRIPT, '--refresh', other, tp, 'rel', 'sub', 'cost=1.5'],
                                cwd=base, env=env, capture_output=True, timeout=60)
             self.assertEqual(r.returncode, 0)
             files = os.listdir(slt)
@@ -1426,14 +1566,14 @@ exec "$TEST_MKDIR" "$@"
 
     def test_overflowing_skip_timestamp_does_not_freeze_helper(self):
         tp, env, marker = self._gap_fixture()
-        self.refresh_clean(tp, 'wrapskip', 'sub', '1.5', env=env)
+        self.refresh_clean(tp, 'wrapskip', 'sub', 'cost=1.5', env=env)
         self.assertEqual(self.calls(marker), 1)
         skip = os.path.join(self.sb.tmp, 'claude-sl-skip-wrapskip')
         with open(skip) as f:
             sig = f.read().split('\t')[0]
         with open(skip, 'w') as f:
             f.write(f'{sig}\t{self.wrapped()}\n')
-        self.refresh_clean(tp, 'wrapskip', 'sub', '1.5', env=env)
+        self.refresh_clean(tp, 'wrapskip', 'sub', 'cost=1.5', env=env)
         self.assertEqual(self.calls(marker), 2, '回绕的跳过时刻让 token 助手被节流')
 
     def test_overflowing_status_try_timestamp_still_fetches(self):
@@ -1634,7 +1774,7 @@ exec "$TEST_MKDIR" "$@"
         env, marker = self.fake_python(f'exec "{sys.executable}" "$@"')
 
         def run():
-            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, link, 'gap', 'sub', '1.5'],
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, link, 'gap', 'sub', 'cost=1.5'],
                            env=env, capture_output=True, timeout=60)
         run()
         self.assertEqual(self.calls(marker), 1)
@@ -1671,8 +1811,8 @@ exec "$TEST_MKDIR" "$@"
         shared = os.path.join(self.sb.tmp, f'claude-sl-quota-{r7}.cache')
 
         def run():
-            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'share', 'sub', '-',
-                            f'24,{r5}', f'40,{r7}'], env=env, capture_output=True, timeout=60)
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'share', 'sub',
+                            f'q5=24,{r5}', f'q7=40,{r7}'], env=env, capture_output=True, timeout=60)
 
         def publish(a, b):
             with open(shared, 'w') as f:
@@ -1696,16 +1836,6 @@ exec "$TEST_MKDIR" "$@"
         run()
         self.assertEqual(self.calls(marker), 3, '共享文件重建成同样的值不该重跑')
 
-    def test_no_shared_quota_leaves_the_skip_signature_alone(self):
-        """没有 7d 重置时刻（不共享）时，签名与此前逐字相同：升级后不会因此让所有会话多算一轮。"""
-        import sys
-        tp, env, marker = self._gap_fixture()
-        subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'nosh', 'sub', '1.5'],
-                       env=env, capture_output=True, timeout=60)
-        with open(os.path.join(self.sb.tmp, 'claude-sl-skip-nosh')) as f:
-            sig = f.read().split('\t')[0]
-        self.assertTrue(sig.endswith('|1.5|-|-|-|-|50,80'), sig)
-
     def _gap_fixture(self):
         """一条 transcript + 假 python（计数后转给真解释器），返回 (tp, env, marker)。"""
         import sys
@@ -1719,6 +1849,18 @@ exec "$TEST_MKDIR" "$@"
             f.write(row + '\n')
         env, marker = self.fake_python(f'exec "{sys.executable}" "$@"')
         return tp, env, marker
+
+    def test_idle_new_session_does_not_start_python_every_frame(self):
+        """日志还没建的新会话算过一次就照常节流：没提问前每帧都起 python 是白耗电。有当日留存时也不另起一个去清。"""
+        _, env, marker = self._gap_fixture()
+        usage = os.path.join(self.sb.tmp, 'usage')
+        os.mkdir(usage, 0o700)
+        with open(os.path.join(usage, 'today.json'), 'w') as f:
+            json.dump({'version': 1, 'zone': 'UTC', 'day': [self.now - 3600, self.now + 3600], 'rows': {}}, f)
+        for _ in range(3):
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, os.path.join(self.sb.dir, 'new.jsonl'), 'new', 'sub',
+                            'cost=0'], env=env, check=True, capture_output=True, timeout=60)
+        self.assertEqual(self.calls(marker), 1)
 
     def test_token_helper_output_must_end_with_tp_line(self):
         """token 助手总是最后打印 tp=…：输出不以 tp= 行结尾就是半截（非 UTF-8 locale 下打印
@@ -1736,7 +1878,7 @@ exec "$TEST_MKDIR" "$@"
                     f.write(text)
             env, marker = self.fake_python(
                 f'case "$*" in *statusline-tokens.py*) printf \'{body}\' ;; *) exit 1 ;; esac')
-            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'half', 'sub', '1.5'],
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'half', 'sub', 'cost=1.5'],
                            env=env, capture_output=True, timeout=60)
             self.assertGreaterEqual(self.calls(marker), 1, '假 token 助手没被调用，用例没测到目标')
             got = {}
@@ -1821,7 +1963,7 @@ exec "$TEST_MKDIR" "$@"
         tp, env, marker = self._gap_fixture()
 
         def run():
-            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'gap2', 'sub', '1.5'],
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'gap2', 'sub', 'cost=1.5'],
                            env=env, capture_output=True, timeout=60)
         run()
         self.assertEqual(self.calls(marker), 1)
@@ -1834,12 +1976,12 @@ exec "$TEST_MKDIR" "$@"
         self.assertEqual(self.calls(marker), 2, '未来时刻的跳过标记让 token 助手一直不跑')
 
     def test_mode_switch_reruns_token_helper_within_min_gap(self):
-        """跳过签名包含 relayarg：切到中转站时输入没变也要重算，否则最多延迟 TOK_MIN_GAP 秒
+        """跳过签名包含计价来源的参数：切到中转站时输入没变也要重算，否则最多延迟 TOK_MIN_GAP 秒
         才换成中转站口径。"""
         tp, env, marker = self._gap_fixture()
 
         def run(mode):
-            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'modegap', mode, '1.5'],
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'modegap', mode, 'cost=1.5'],
                            env=env, capture_output=True, timeout=60)
         run('sub')
         self.assertEqual(self.calls(marker), 1)
@@ -1849,8 +1991,8 @@ exec "$TEST_MKDIR" "$@"
     def test_token_refresh_uses_current_thresholds_and_restores_missing_cache(self):
         tp, env, marker = self._gap_fixture()
         cache = os.path.join(self.sb.tmp, 'claude-sl-tok-level.cache')
-        args = ['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'level', 'sub', '-',
-                f'75,{self.now + 17999}']
+        args = ['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'level', 'sub',
+                f'q5=75,{self.now + 17999}']
 
         def refresh():
             subprocess.run(args, env=env, capture_output=True, check=True, timeout=60)

@@ -53,7 +53,7 @@ caches. Palette warm-up runs with status-page requests disabled, and the alert s
 
 ## Relay pricing
 
-The defaults require no configuration. This example sets a $20 budget across local projects and prices one custom model.
+The defaults require no configuration. This example sets a $20 daily budget across local projects and prices one custom model. Claude and third-party models are totalled separately, each against the full amount.
 
 ```ini
 cost_source = local
@@ -71,7 +71,7 @@ model_price_at = 2026-12-01T00:00:00+08:00,my-model,2,15,0.30,3.75,6
 model_price_at = 2026-12-14T14:00:00+08:00,my-model,3,15,0.30,3.75,6
 ```
 
-Local pricing remembers the initial system timezone, falling back to its UTC offset if no name is available. Override it with an IANA zone. Removing a config line preserves past rates. Exported events record an explicit timestamp (`explicit`) or detection time (`observed`).
+Local pricing remembers the initial system timezone, falling back to its UTC offset if no name is available. Override it with an IANA zone. The saved zone stays in use after you remove `budget_timezone` or run `clear-prices`; to return to the system timezone, set `budget_timezone` to its IANA name. Removing a config line preserves past rates. Exported events record an explicit timestamp (`explicit`) or detection time (`observed`).
 
 ```bash
 sl="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh"
@@ -86,7 +86,7 @@ The last two commands clear daily records or price history and invalidate relate
 If an older version counted another profile's logs through a linked `projects` or session directory, amounts it already recorded can remain until the budget day ends. New scans skip those links. To rebuild immediately, run `--history clear-day` with the affected profile's `CLAUDE_CONFIG_DIR` and, if used, its `CLAUDE_SL_TMP`. This also discards charges retained for deleted logs. Wait for rollover instead if you need to keep those charges for the rest of the day.
 Each Claude configuration stores its private records in `.cc-pills/` (0700 directory, 0600 files). An explicit `CLAUDE_SL_TMP` keeps them under `$CLAUDE_SL_TMP/usage/`, or `$CLAUDE_SL_TMP/profile-<digest>/usage/` for a custom `CLAUDE_CONFIG_DIR`. The XDG settings file remains shared.
 
-To restore 1.3.0 relay accounting, change `cost_source` to `ccswitch`. Only this mode reads `~/.cc-switch/cc-switch.db` and uses its prices and provider limits. Change the value back to `local` or remove the key to return to local pricing. Source changes hide the previous amounts and rate until the background refresh completes. Subscription mode is unaffected.
+To restore 1.3.0 relay accounting, change `cost_source` to `ccswitch`. Only this mode reads `~/.cc-switch/cc-switch.db` and uses its prices and provider limits. Change the value back to `local` or remove the key to return to local pricing. A source change hides the previous amounts at once and the next background refresh shows the new ones; the spend of the current turn starts over with your next prompt. Subscription mode is unaffected.
 
 ## Cache
 

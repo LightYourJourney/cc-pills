@@ -10,15 +10,15 @@ Subscription mode keeps Claude Code's equivalent cost. Relay mode defaults to lo
 
 Session cost covers the full readable transcript and subtasks. For each unique message ID, multiply input, output, cache reads, five-minute writes and one-hour writes by their corresponding rates and divide by one million. Total cache writes include one-hour writes; the five-minute portion is total writes minus one-hour writes. Unspecified write durations use the five-minute rate. Decimal amounts are rounded to cents for display.
 
-Built-in rates come in two tables, both stored offline. Claude follows [Anthropic standard API pricing](https://platform.claude.com/docs/en/about-claude/pricing), checked on 2026-12-14; Haiku 5.5 uses its higher rate for the entire request above 100,000 input tokens including cache reads and writes. DeepSeek follows the [official pricing page](https://api-docs.deepseek.com/quick_start/pricing/), checked on 2026-12-16: Flash (`deepseek-flash`, `deepseek-v4.1-flash`, and the older names the page still lists, `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp`) and `deepseek-v4-pro`. DeepSeek has no separate cache-write price, so writes (five-minute and one-hour) cost the cache-miss rate. Custom rates take priority and are flat rates with no peak pricing; a rate set for the name without a date suffix also covers the suffixed name. Matching ignores case and a trailing `[1m]`; Claude also accepts standard date suffixes and DeepSeek a `-MMDD` suffix such as `-1214` or `-0813`. Proxy prefixes and similar names are never guessed, so any other name stays unpriced. Estimates exclude tools, batch discounts, fast mode, regional and proxy multipliers.
+Built-in rates are stored offline. Claude follows [Anthropic standard API pricing](https://platform.claude.com/docs/en/about-claude/pricing), checked on 2026-12-14 (Opus 5.6 and Sonnet 5.6 on 2026-12-29); Haiku 5.5 uses its higher rate for the entire request above 100,000 input tokens including cache reads and writes. DeepSeek follows the [official pricing page](https://api-docs.deepseek.com/quick_start/pricing/), checked on 2026-12-16: Flash (`deepseek-flash`, `deepseek-v4.1-flash`, and the older names the page still lists, `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp`) and `deepseek-v4-pro`. DeepSeek has no separate cache-write price, so writes (five-minute and one-hour) cost the cache-miss rate. Custom rates take priority and are flat rates with no peak pricing; a rate set for the name without a date suffix also covers the suffixed name. Matching ignores case and a trailing `[1m]`; Claude also accepts standard date suffixes and DeepSeek a `-MMDD` suffix such as `-1214` or `-0813`. Proxy prefixes and similar names are never guessed, so any other name stays unpriced. Estimates exclude tools, batch discounts, fast mode, regional and proxy multipliers.
 
 DeepSeek charges more at peak: Monday to Friday UTC, 01:00-04:00 and 06:00-10:00 (start inclusive, end exclusive). Everything else uses the standard rate. The message's pricing time (its first valid event) decides, and an unknown time uses the standard rate and is marked `?`. No holiday calendar is built in; DeepSeek bills Chinese statutory holidays at the standard rate all day, so peak hours on those days are overestimated at the peak rate. Amounts already carry `~`.
 
-The daily total covers the current session and readable transcripts modified since midnight in the saved budget timezone under the active Claude configuration's `projects` folder, including subtasks, and counts only messages of the session's own category. There are two: a model name containing `claude` (case-insensitive) is Claude, any other named model is third-party. The session's category comes from the latest message with a real model name in its main transcript (`<synthetic>` and empty names do not count; subtask transcripts do not vote). If there is none, the total stays unfiltered. The daily amount, its incomplete marker, unpriced usage, the budget alert and the exhaustion forecast see only that category, so a missing price or conflicting reading in the other category no longer marks this one `?`. Usage with no model name, or copies whose models disagree on category, may belong here and stay incomplete. Session cost is unchanged and covers the whole session. Today's record still stores every message and filters only when summing; the exhaustion forecast restarts when the category changes. The first valid usage event sets the date and price for the entire message, even across midnight. Copied message IDs count once. Files deleted before observation, unflushed events, imports with old modification times and other configuration roots are outside this scope. If `projects` itself is a symbolic link, it is not enumerated (it may belong to another configuration root); the daily amount then covers only the current session and is marked `?`. A message without an ID makes the daily total incomplete only if its timestamp falls today or is unknown. The daily total stays hidden while a scan catches up.
+The daily total covers the current session and readable transcripts modified since midnight in the saved budget timezone under the active Claude configuration's `projects` folder, including subtasks, and counts only messages of the session's own category. There are two: a model name containing `claude` (case-insensitive) is Claude, any other named model is third-party. The session's category comes from the latest message with a real model name in its main transcript (`<synthetic>` and empty names do not count; subtask transcripts do not vote). If there is none, the total stays unfiltered. The daily amount, its incomplete marker, unpriced usage, the budget alert and the exhaustion forecast see only that category, so a missing price or conflicting reading in the other category no longer marks this one `?`. Usage with no model name, or copies whose models disagree on category, may belong here and stay incomplete. Session cost is unchanged and covers the whole session. Today's record still stores every message and filters only when summing; the exhaustion forecast restarts when the category changes. The first valid usage event sets the date and price for the entire message, even across midnight. Copied message IDs count once. Files deleted before observation, unflushed events, imports with old modification times and other configuration roots are outside this scope. If `projects` itself is a symbolic link, it is not enumerated (it may belong to another configuration root); the daily amount then covers only sessions whose own status line refreshed today and is marked `?`. A project folder linked in from elsewhere is not read either; the amount is marked `?` if another session's transcript in it changed today. A message without an ID makes the daily total incomplete only if its timestamp falls today or is unknown. The daily total stays hidden while a scan catches up.
 
 When a final update omits a counter, the previous reading survives. An explicit zero replaces it. A zero-usage start can supply the model and timestamp for later updates, and a completed all-zero copy can replace a partial charge. Daily accounting combines file-level readings before it selects between copies, so switching active sessions does not change the result for the same set of files. Completed updates take priority, then higher output counts, then more complete billing details. Conflicting explicit readings at the same stage and output count make the daily total incomplete and suspend exhaustion forecasts.
 
-`~` marks a local estimate. If no earlier rate is known, the earliest available price for the same model is marked `?`. An unknown model remains unpriced. Each built-in price table starts at midnight in Taipei on the date it was checked (Claude 2026-12-14, DeepSeek 2026-12-16). DeepSeek is its own table in the price file, with the standard and peak (`:peak` key) rates as separate entries. An older price file gains it on upgrade, and a file written by the new version still reads in 1.6.0.
+`~` marks a local estimate. If no earlier rate is known, the earliest available price for the same model is marked `?`. An unknown model remains unpriced. Each built-in price table starts at midnight in Taipei on the date it was checked (Claude 2026-12-14, Opus 5.6 and Sonnet 5.6 2026-12-29, DeepSeek 2026-12-16). Every date has its own table in the price file; DeepSeek keeps the standard and peak (`:peak` key) rates as separate entries. An older price file gains the missing tables on upgrade, and a file written by the new version still reads in 1.6.0.
 
 Removing a price override changes the rate from the first refresh that observes the removal. It preserves prices that were already effective, and cancels a removed rate scheduled for the future. The turn spend counts added usage in the sample interval, not the earlier cost of the same message or old usage found in the same refresh.
 
@@ -26,18 +26,22 @@ If the selected source of a counted message disappears, today's record keeps mes
 
 Local budgets and UTC gateway caps are independent. Incomplete daily data disables local budget forecasts. Partial amounts carry `+` or `?`. Fully unpriced sessions show `未定价`. While the background scan catches up, `$x*` can show Claude Code's estimate. The helper never switches sources automatically.
 
-If only the uncertain portion pushes a budget over its cap, the bar shows `可能超支` (possible overrun). When reliable charges alone reach the cap, it shows `已达预算`. Changing the timezone marks the transition day incomplete.
+With complete data, a budget that reaches its cap reads `用尽` (exhausted). With incomplete daily data the bar shows no percentage: `已达预算` (reached) when reliable charges alone reach the cap, `可能超支` (possible overrun) when only the uncertain portion pushes the total over it. Changing the timezone marks the transition day incomplete.
 
 ### Spend of the current turn
 
 The `+$1.84` after the session cost is what the session cost grew by since you sent the current prompt,
 keyed on the `prompt_id` in Claude Code's status line input. A new prompt starts from the amount seen at the
-previous refresh (without `refreshInterval` the first frame of a turn already contains the first response).
-If the cost falls (recomputed after a restart), or old usage is back-filled or re-priced, the starting point
-moves with it, so neither counts as spend. Changing the cost basis (subscription / relay, price settings)
-drops the record and waits for the next prompt, as does a session picked up mid-turn. A message without a
-price, or an uncertain one, added during the current turn hides the figure (it would be too low); older ones
-do not. It is hidden when it rounds to `$0.00`, when the session cost is hidden, and when the cache is stale.
+previous refresh (without `refreshInterval` the first frame of a turn already contains the first response),
+and shows nothing until the next background refresh has priced it.
+If old usage is back-filled or re-priced, or a subscription's cost falls because a restart recomputed it, the
+starting point moves with it, so neither counts as spend. If a relay estimate turns out too high (a ledger
+entry replaces it, or the final block is cheaper than the first), the figure falls with it. Changing the cost
+basis (subscription / relay, price settings) drops the record and waits for the next prompt, as does a session
+picked up mid-turn. A message without a price, or an uncertain one, added during the current turn hides the
+figure (it would be too low); older ones do not. It is hidden when it rounds to `$0.00`, when the session cost
+is hidden, and when the cache is stale. If one session is open in two terminals (`claude -c` while the first is
+still running), each keeps its own record and only the one that refreshed last shows the figure.
 
 ### Manual CC Switch fallback
 
@@ -49,10 +53,12 @@ appear, the amount may include a duplicate as well as missing charges. A trailin
 
 The helper reads a single SQLite snapshot. It matches `session:<message.id>` in
 the current session first. Remaining successful proxy entries pair with messages
-in chronological order, at most once each, within ten minutes and with identical
-input, output, cache read and cache write counts. Another session cannot settle
-this session's usage. A plausible entry without a session ID leaves the estimate
-in place and adds `?`. Matching by time and token counts remains a heuristic.
+in chronological order, at most once each, with identical input, output, cache
+read and cache write counts. An entry may be up to ten minutes older than the
+message's first block, or up to an hour newer: it is written when the response
+ends. Another session cannot settle this session's usage. A plausible entry
+without a session ID leaves the estimate in place and adds `?`. Matching by time
+and token counts remains a heuristic.
 Totals can differ from CC Switch. Each refresh rechecks matches so a delayed or
 removed entry can change the amount. The 30-day cutoff applies to estimated
 usage with a known date. A missing timestamp cannot establish a local date.
@@ -69,8 +75,8 @@ and [status line fields](https://code.claude.com/docs/en/statusline).
 
 ## Check a forecast
 
-The helper uses UTC calendar months. Only the 5h window and the daily gateway limit use
-the recent rate; 7d and weekly / monthly gateway limits use the window average only. The recent
+The helper uses UTC calendar months. Only the 5h window and daily limits (the local budget, a CC Switch provider
+limit, the gateway's daily limit) use the recent rate; 7d and weekly / monthly gateway limits use the window average only. The recent
 rate needs warmup and at least two positive changes over the last two half-lives. It keeps the
 latest eight changes and ignores the recent rate if one exceeds 90% of their sum.
 A gap over 15 minutes restarts sampling. The window average can still supply a forecast on its own.
@@ -107,9 +113,9 @@ Misses use observations in exhausted windows. Empty denominators return `null`.
 
 ## Checkpoints
 
-The v15 checkpoint keeps message IDs and usage across the main and child logs,
-including IDs outside the 4,096-entry hot queue. Disk and memory use grow with
-distinct messages. A rotating 256 KiB checksum complements the cursor fingerprint.
+The checkpoint (format v16) keeps one record per message ID across the main and child logs.
+Disk and memory use grow with distinct messages. A checkpoint that was written by another
+version, or whose digest does not match, is discarded and rebuilt from the logs. A rotating 256 KiB checksum complements the cursor fingerprint.
 An earlier in-place edit in a large log may take several refreshes to detect.
 Each other transcript has a private `.claude-sl-day-<SHA256>.json` checkpoint keyed by its path. It stores daily counters, message metadata and the cursor without conversation text. All logs share a one-second budget for reading, parsing and saving new chunks, checked between chunks. A chunk can take longer. Reading and validating existing checkpoints and combining costs are outside that budget, so the refresh can take more than a second. Each completed chunk saves progress atomically so the next refresh can resume.
 
