@@ -24,10 +24,15 @@ unset CDPATH
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DEST=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf
+case $DEST in /*) ;; *) DEST=$PWD/$DEST; export CLAUDE_CONFIG_DIR=$DEST ;; esac
+case $CONF in /*) ;; *) CONF=$PWD/$CONF ;; esac
+# python3 可能是 pyenv / asdf / mise 的垫片，按所在目录选解释器。助手从安装目录启动，这里也从那里启动（还没建就在家目录），
+# 与运行安装器时所在的目录无关。路径因此都要是绝对的（见上两行）。它替换当前进程，还要继续的在子 shell 里调用。
+py3() { cd "$DEST" 2>/dev/null || cd 2>/dev/null || :; exec python3 "$@"; }
 FILES=(statusline-command.sh statusline-tokens.py statusline-theme.py statusline-history.py)
 if [ "${1:-}" = --manage ]; then
   shift
-  exec python3 -I "$REPO/tools/manage.py" "$BASH" "$@"
+  py3 -I "$REPO/tools/manage.py" "$BASH" "$@"
 fi
 CONFIGURE=()
 WITH_SUB=0; WITH_CONF=0; MODE=install; FORCE=0; VERBOSE=0
@@ -85,10 +90,8 @@ check_deps() {
       miss=1
     fi
   fi
-  # python3 可能是 pyenv / asdf / mise 的垫片，按所在目录选解释器：助手从安装目录启动，在那里问版本（还没建就在家目录）
-  py3() { (cd "$DEST" 2>/dev/null || cd 2>/dev/null; exec python3 "$@"); }
   if command -v python3 >/dev/null 2>&1 &&
-     ! py3 -c 'import sys; raise SystemExit(0 if sys.version_info[:2] >= tuple(map(int, sys.argv[1].split("."))) else 1)' "$py_min" 2>/dev/null; then
+     ! (py3 -c 'import sys; raise SystemExit(0 if sys.version_info[:2] >= tuple(map(int, sys.argv[1].split("."))) else 1)' "$py_min" 2>/dev/null); then
     echo "需要 python3 ≥ ${py_min}（当前 $(py3 -V 2>&1)）：后台 token / 色板助手无法运行" >&2
     miss=1
   fi
@@ -195,7 +198,7 @@ install)
     mkdir -p "$(dirname "$CONF")" || exit 1
   fi
   # -I 隔离当前目录和 PYTHONPATH。先暂存全组，失败时逆序恢复已替换的文件。
-  python3 -I "$REPO/tools/lib/install_files.py" "$REPO" "$DEST" "$config_target" "${FILES[@]}" ${CONFIGURE[@]+"${CONFIGURE[@]}"} || exit 1
+  (py3 -I "$REPO/tools/lib/install_files.py" "$REPO" "$DEST" "$config_target" "${FILES[@]}" ${CONFIGURE[@]+"${CONFIGURE[@]}"}) || exit 1
   rc=0
   echo
   [ "$SJ_BAD" = 1 ] && { echo "⚠ $SJ_BAD_MSG"; exit "$rc"; }
