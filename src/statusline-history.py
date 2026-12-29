@@ -625,8 +625,9 @@ class Books:
                     uncertain = (ts, prices[key])
         return (uncertain[1], True) if uncertain else (None, True)
 
-    def retain(self, rows, sources, quality=None):
-        """Keep deleted sources, replace corrected live files, deduplicate restored copies."""
+    def retain(self, rows, sources, quality=None, complete=True):
+        """Keep deleted sources, replace corrected live files, deduplicate restored copies.
+        complete：sources 是全部还在的日志。不全时不在里面的不等于删了，不因此清扫断点。"""
         quality = {} if quality is None else quality
         if self.previous:
             removed = set()
@@ -651,7 +652,7 @@ class Books:
                 else:
                     quality.pop(key, None)
                 removed.add(source)
-            self.sweep |= removed != set(self.previous.get('deleted', []))
+            self.sweep |= complete and not removed <= set(self.previous.get('deleted', []))
         # Optional alongside the unchanged rows: older versions can still read retained charges.
         data = dict(version=1, zone=self.zone, day=list(self.day), rows=rows, quality=quality,
                     changed_zone=self.changed_zone, deleted=sorted({v[0] for v in rows.values() if v[0] not in sources}))
@@ -683,7 +684,7 @@ class Books:
         """今天所有会话里与当前会话同类别的合计（类别取不到则全部）→ Today，并更新当日留存。
         logs 逐份给出 (来源摘要, 逐条 Usage, 没有 ID 的消息的时刻)，给 None 表示有日志还没追平：返回 pending，
         这一轮不动留存；取 logs 时抛的异常归 error。own 是当前会话主日志的 Usage，只用来定类别。
-        partial：调用方已知这批日志不全。"""
+        partial：调用方已知这批日志不全（不在里面的不当成删了）。"""
         category = session_category(own)
         try:
             amount, partial, reliable = self.summed(logs, category, partial)
@@ -702,7 +703,7 @@ class Books:
             return (category is not None and key not in undecided
                     and model_category(model) not in (None, category))
 
-        rows, sources = {}, set()
+        rows, sources, complete = {}, set(), not partial
         partial |= self.changed_zone
         for log in logs:
             if log is None:
@@ -734,7 +735,7 @@ class Books:
                 retained[key], quality[key] = [winner, list(day_row(usage)), conflict], usage.quality()
         total = reliable = Decimal(0)
         priced = False
-        self.retain(retained, sources, quality)
+        self.retain(retained, sources, quality, complete)
         for key, (_, values, conflict) in retained.items():  # retain 就地补回已删日志的留存，今日文件存全部消息
             row = Row._make(values)
             if foreign(key, row.model):

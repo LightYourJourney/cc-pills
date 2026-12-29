@@ -1458,6 +1458,21 @@ class LocalAccounting(fixtures.Base):
         self.assertNotEqual(result.get('dout'), '用尽')
         self.assertEqual(result['rpartial'], 'day', '没枚举其它会话时今日金额要标不完整')
 
+    def test_linked_project_with_other_usage_today_marks_today_incomplete(self):
+        """链接进来的项目目录不跟进去读，也不能当它不存在：里面今天还有别的日志，今日合计就标不完整。"""
+        projects = Path(self.d, 'cfg/projects')
+        other = self.write('elsewhere/p/other.jsonl', [self.row('x')])
+        (projects / 'shared').symlink_to(Path(other).parent, target_is_directory=True)
+        (projects / 'moved').symlink_to(projects / 'a', target_is_directory=True)      # 指向同一层的目录：那边已经数过
+        result = self.local()
+        self.assertEqual((result['rtoday'], result['rpartial']), ('4.0000', 'day'))
+        self.tp = str(projects / 'shared/other.jsonl')                                  # 当前会话自己的日志不算漏
+        result = self.local()
+        self.assertEqual((result['rcost'], result['rtoday'], result.get('rpartial')), ('4.0000', '8.0000', None))
+        self.tp = str(projects / 'a/main.jsonl')
+        os.utime(other, (self.start - 1,) * 2)                                          # 今天没有动过
+        self.assertNotIn('rpartial', self.local())
+
     def test_other_session_incremental_append_replacement_and_delete(self):
         other = self.write('cfg/projects/b/session.jsonl', [self.row('b')])
         self.assertEqual(self.local()['rtoday'], '8.0000')
@@ -1659,9 +1674,10 @@ class LocalAccounting(fixtures.Base):
         ghost = os.path.join(self.d, 'cfg/projects/b/ghost.jsonl')
         real_logs = self.t.project_logs
 
-        def with_ghost(root, midnight):
-            yield from real_logs(root, midnight)
-            yield ghost, os.stat(decoy)
+        def with_ghost(root, midnight, linked=False):
+            yield from real_logs(root, midnight, linked)
+            if not linked:
+                yield ghost, os.stat(decoy)
         with mock.patch.object(self.t, 'project_logs', with_ghost):
             output = self.run_in_process()
         self.assertEqual(output['rtoday'], '4.0000')
@@ -1674,9 +1690,10 @@ class LocalAccounting(fixtures.Base):
         os.mkfifo(fifo)
         real_logs = self.t.project_logs
 
-        def with_fifo(root, midnight):
-            yield from real_logs(root, midnight)
-            yield fifo, os.stat(decoy)
+        def with_fifo(root, midnight, linked=False):
+            yield from real_logs(root, midnight, linked)
+            if not linked:
+                yield fifo, os.stat(decoy)
         with mock.patch.object(self.t, 'project_logs', with_fifo):
             output = self.run_in_process()
         self.assertEqual(output['rtoday'], '4.0000')
@@ -1861,9 +1878,9 @@ class LocalBooks(unittest.TestCase):
     def books(self, now=None):
         return self.h['books'](self.d / 'usage', self.d / 'cache', now or self.now, 'UTC', 'custom-x,0,2,0,0,0')
 
-    def today(self, logs, own=(), now=None):
+    def today(self, logs, own=(), now=None, partial=False):
         with self.books(now) as book:
-            return book.today(logs, own)
+            return book.today(logs, own, partial)
 
     def record(self):
         return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in (self.d / 'usage').glob('today.*')}
@@ -1964,6 +1981,10 @@ class LocalBooks(unittest.TestCase):
         leave()
         self.today([])
         self.assertTrue(orphan.exists(), '已经记下删掉的来源不再触发')
+        self.today(live)
+        self.assertTrue(orphan.exists(), '日志又回来了：没有新删掉的，不清扫')
+        self.today([], partial=True)
+        self.assertTrue(orphan.exists(), '调用方没列全日志：不在里面的不等于删了，不清扫')
         with self.assertRaises(KeyError), self.books(self.now + 86400):
             raise KeyError('pricing')
         self.assertTrue(orphan.exists(), '中途抛异常不清扫')

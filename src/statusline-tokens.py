@@ -719,8 +719,9 @@ def save(state_path, st):
         pass
 
 
-def project_logs(root, midnight):
-    """只枚举 Claude Code 的固定目录层级，不递归用户工作区、不跟随目录链接。"""
+def project_logs(root, midnight, linked=False):
+    """只枚举 Claude Code 的固定目录层级，不递归用户工作区、不跟随目录链接。
+    linked：改为枚举因此漏掉的，即链接进来的项目目录。指向同一层别的目录的不算，那边已经枚举了。"""
     # root 是配置目录下的 projects，而非显式选定的配置目录本身。
     if os.path.islink(root):
         return
@@ -738,6 +739,12 @@ def project_logs(root, midnight):
         except OSError:
             return False
 
+    def is_foreign_link(entry):
+        try:
+            return entry.is_symlink() and os.path.dirname(os.path.realpath(entry.path)) != os.path.realpath(root)
+        except OSError:
+            return False
+
     def logs(path):
         for entry in children(path):
             try:
@@ -750,7 +757,7 @@ def project_logs(root, midnight):
                 yield entry.path, info
 
     for project in children(root):
-        if not is_dir(project):
+        if not (is_foreign_link if linked else is_dir)(project):
             continue
         yield from logs(project.path)
         for session in children(project.path):
@@ -989,8 +996,11 @@ def local_ledger(st, turn, book, source, budget, scan_budget):
         counted.add(u.mid)
         total += amount
     dated = dated_changes(turn, counted, lambda u: book.quote(u)[0])
-    # projects 本身是链接时不枚举（可能是别的配置目录的日志），今日合计因此可能偏低：标不完整，不静默少算
-    today = book.today(day_logs(st, book.day, scan_budget), st.messages(main=True), os.path.islink(projects_root()))
+    # projects 或其中的项目目录是链接时不枚举（可能是别的配置目录的日志），今日合计因此可能偏低：标不完整，不静默少算
+    root, own = projects_root(), {tuple(fs['file_id']) for fs in st['files'].values()}
+    missed = os.path.islink(root) or any(
+        (info.st_dev, info.st_ino) not in own for _, info in project_logs(root, book.day[0], linked=True))
+    today = book.today(day_logs(st, book.day, scan_budget), st.messages(main=True), missed)
     alert = None
     if today.partial:
         if budget and today.amount is not None and today.amount >= budget:
