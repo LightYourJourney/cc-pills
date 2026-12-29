@@ -306,6 +306,24 @@ class RunTestsSh(unittest.TestCase):
         self.assert_scratch_removed()
 
 
+class GuideCommands(unittest.TestCase):
+    def test_commands_can_be_pasted_into_zsh(self):
+        """macOS 默认的 zsh 在提示符里不认注释：命令后面写的说明会连同 # 一起当成参数（bash install.sh --uninstall  # …
+        报「未知参数」）。让用户照抄的命令块里不写注释，说明放在正文或表格里。"""
+        guides = ['README.md', 'README.zh.md'] + [
+            os.path.join('docs', f) for f in sorted(os.listdir(os.path.join(REPO, 'docs')))
+            if f.endswith('.md') and f not in ('DECISIONS.md', 'HISTORY.md')]
+        seen = 0
+        for guide in guides:
+            with open(os.path.join(REPO, guide), encoding='utf-8') as f:
+                for block in re.findall(r'^```bash\n(.*?)^```', f.read(), re.M | re.S):
+                    for line in block.splitlines():
+                        seen += 1
+                        with self.subTest(guide=guide, line=line):
+                            self.assertNotRegex(line, r'(^|\s)#')
+        self.assertGreater(seen, 10)
+
+
 class ReleaseGate(unittest.TestCase):
     def test_only_complete_success_for_exact_push_can_publish(self):
         import runpy

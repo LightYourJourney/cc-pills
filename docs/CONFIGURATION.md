@@ -1,6 +1,6 @@
 # Configuration and cache
 
-[Installation](../README.md#install) · [Configuration and cache](CONFIGURATION.md) · [Troubleshooting](TROUBLESHOOTING.md)
+[README](../README.md) · [Installation guide](INSTALL.md) · [Configuration and cache](CONFIGURATION.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
 `${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf` — one `key = value` per line, never sourced. Start from
 [config/claude-statusline.conf.example](../config/claude-statusline.conf.example).
@@ -25,31 +25,37 @@ Dropping a parent item also hides the values that depend on it. For example, `st
 hides the context percentage, token count and compaction count together. The renderer keeps
 all items when the terminal width is unknown.
 
+Preview styles side by side inside iTerm:
+
+```bash
+bash tools/preview.sh
+bash tools/preview.sh tint tokyo-glass
+```
+
+The first command shows five styles, the second only the ones you name. Motion is always off in the preview.
+
+Preview runs against `src/` in an isolated cache directory; it never touches a live session's
+caches. Palette warm-up runs with status-page requests disabled, and the alert scenarios use built-in data.
+
+## Periodic refresh
+
 Claude Code only re-runs the status line when something happens, so while idle the `cache`
 countdown and the `5h` / `7d` reset times freeze on the last frame. Its own `refreshInterval`
-setting (seconds, minimum 1) re-runs on a fixed cadence:
+setting (seconds, minimum 1) in `settings.json` re-runs it on a fixed cadence. `install.sh --configure` sets 2 when it
+adds `statusLine`; if yours has no `refreshInterval`, add it by hand:
 
 ```json
 {
   "statusLine": {
     "type": "command",
     "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\"",
-    "refreshInterval": 30
+    "refreshInterval": 2
   }
 }
 ```
 
-The status-page request and Python helpers run in the background refresh.
-
-Preview styles side by side inside iTerm:
-
-```bash
-bash tools/preview.sh                 # default five styles (motion is always off in the preview)
-bash tools/preview.sh tint tokyo-glass
-```
-
-Preview runs against `src/` in an isolated cache directory; it never touches a live session's
-caches. Palette warm-up runs with status-page requests disabled, and the alert scenarios use built-in data.
+Every open session then runs the script this often, even while idle. Use a larger number to save power;
+countdowns and highlights then move in bigger steps. The status-page request and Python helpers run in the background refresh.
 
 ## Relay pricing
 

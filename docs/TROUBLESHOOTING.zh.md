@@ -1,15 +1,13 @@
 # 故障排查
 
-[返回安装说明](../README.zh.md#安装) · [配置与缓存](CONFIGURATION.zh.md) · [故障排查](TROUBLESHOOTING.zh.md)
+[README](../README.zh.md) · [安装说明](INSTALL.zh.md) · [配置与缓存](CONFIGURATION.zh.md) · [故障排查](TROUBLESHOOTING.zh.md)
 
 先在仓库根目录运行以下命令。安装检查返回非零时，先确认脚本路径和调用方式。
-脚本名只出现在注释、输出或其它程序的参数中时，检查无法确认它会运行。复杂命令可先换回 README 的标准写法。
+脚本名只出现在注释、输出或其它程序的参数中时，检查无法确认它会运行。复杂命令可先换回[标准写法](INSTALL.zh.md#手工加设置)。
 
 ```bash
 bash install.sh --check
-bash tools/doctor.sh                                      # 或 bash install.sh --doctor
-bash tools/doctor.sh --transcript ~/.claude/projects/<项目>/<会话>.jsonl   # 连某个会话一起查
-bash tools/doctor.sh --dir <项目目录>                     # git 相关检查按该目录做，默认 $PWD
+bash tools/doctor.sh
 ```
 
 ## 诊断选项与隐私
@@ -18,6 +16,8 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 |---|---|
 | `bash install.sh --check` | 比较安装副本，检查配置能否明确调用目标脚本 |
 | `bash tools/doctor.sh` | 检查依赖、安装、缓存和数据来源。主栏和面板分别比对，默认通过仓库源码运行内容相同的代码 |
+| `bash tools/doctor.sh --dir <项目目录>` | git 相关检查按该目录做，默认是当前目录 |
+| `bash tools/doctor.sh --transcript <文件>` | 连某个会话的日志一起查，文件是 `~/.claude/projects/<项目>/<会话>.jsonl` |
 | `bash tools/doctor.sh --runtime` | 信任本机修改后，允许执行有差异的副本，包括已安装的 `statusline-tokens.py` 探针（该助手不支持 `--facts`）。其行为可能超出只读范围 |
 | `bash tools/doctor.sh --verbose` | 显示经过过滤的配置命令。安装器也支持此选项。它不授权执行差异副本 |
 
@@ -34,7 +34,9 @@ bash tools/doctor.sh --dir <项目目录>                     # git 相关检查
 | 症状 | 先看哪一项 |
 |---|---|
 | 整行为空 | `安装/statusLine`（`disableAllHooks` 为 `true` 时 Claude Code 不运行状态栏）、`环境/jq`、`环境/bash`、`数据/stdin`（会在临时目录里用两份夹具各跑一次，要求输出不同、不含 stdin 原文，且包含 ctxin 与模型 / ctx% / 费用 / 目录中的任一项） |
-| 只有文字、没有胶囊底色 | `缓存/色板`、`缓存/退避`、`环境/终端` |
+| 只有文字、没有胶囊底色 | 刚装好的第一帧就是这样。一直如此再看 `缓存/色板`、`缓存/退避`、`环境/终端` |
+| 胶囊两端是方块或问号 | 终端画不出这几个字形。iTerm2：在 Settings → Profiles → Text 勾选 *Use built-in Powerline glyphs*。其他终端：换用 Nerd Font 字体，或设 `glyphs = ascii` |
+| Claude Code 空闲时倒计时不走 | `statusLine` 里没有 `refreshInterval`，见[定时刷新](CONFIGURATION.zh.md#定时刷新) |
 | 少了 `+$`（本轮花费）、`hit`、`io`、`msgs`、`out` | `缓存/token`（超过 `TOK_STALE` 会丢弃派生项） |
 | 少了分支 / 目录 | `环境/git`、`缓存/git` |
 | 计算中 / 已过期 / 今日不全 | 等下一次后台刷新，检查日志是否可读、是否缺模型价格。旧缓存过期时不展示过期金额 |

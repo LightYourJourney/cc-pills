@@ -1,6 +1,6 @@
 # 配置与缓存
 
-[返回安装说明](../README.zh.md#安装) · [配置与缓存](CONFIGURATION.zh.md) · [故障排查](TROUBLESHOOTING.zh.md)
+[README](../README.zh.md) · [安装说明](INSTALL.zh.md) · [配置与缓存](CONFIGURATION.zh.md) · [故障排查](TROUBLESHOOTING.zh.md)
 
 `${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline.conf`，每行 `键 = 值`，从不 source。从
 [config/claude-statusline.conf.example](../config/claude-statusline.conf.example) 抄一份开始。
@@ -23,29 +23,34 @@
 
 窄屏下，隐藏主项会同时隐藏依赖它的数值。例如 `step = drop ctx` 会连同上下文 token 数和压缩次数一起隐藏。没有可用列宽时保留完整内容。
 
+在 iTerm 里并排预览：
+
+```bash
+bash tools/preview.sh
+bash tools/preview.sh tint tokyo-glass
+```
+
+第一条显示五种风格，第二条只显示列出的几种。预览里固定关闭动效。
+
+预览使用 `src/` 和独立缓存目录，不碰线上会话的缓存。预热时关闭状态页请求，告警场景使用内置数据。
+
+## 定时刷新
+
 状态栏只在 Claude Code 有事件时重跑，空闲时 `cache` 倒计时和 `5h` / `7d` 的重置时间会停在
-上一帧。Claude Code 自己的设置 `refreshInterval`（秒，最小 1）可以按固定间隔重跑：
+上一帧。Claude Code 在 `settings.json` 里有一项 `refreshInterval`（秒，最小 1），可以按固定间隔重跑。
+`install.sh --configure` 加 `statusLine` 时写的是 2；你的 `statusLine` 里没有这一项的话，手工加上：
 
 ```json
 {
   "statusLine": {
     "type": "command",
     "command": "bash \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-command.sh\"",
-    "refreshInterval": 30
+    "refreshInterval": 2
   }
 }
 ```
 
-状态页请求和 Python 助手都在后台刷新。
-
-在 iTerm 里并排预览：
-
-```bash
-bash tools/preview.sh                 # 默认五种（预览固定关闭动效）
-bash tools/preview.sh tint tokyo-glass
-```
-
-预览使用 `src/` 和独立缓存目录，不碰线上会话的缓存。预热时关闭状态页请求，告警场景使用内置数据。
+每个开着的会话都按这个间隔运行脚本，空闲时也一样。想省电就调大，倒计时和高亮的变化会随之变慢。状态页请求和 Python 助手都在后台刷新。
 
 ## 中转站计价
 
