@@ -49,7 +49,7 @@ bash tools/preview.sh tint tokyo-glass
 
 ## 中转站计价
 
-默认值无需写进配置。以下示例给本机所有项目合计设置 20 美元日预算，并为一个自定义模型设价。
+默认值无需写进配置。以下示例给本机所有项目设置 20 美元日预算（Claude 与第三方模型分开合计，各自对照这个数），并为一个自定义模型设价。
 
 ```ini
 cost_source = local
@@ -82,7 +82,7 @@ bash "$sl" --history clear-prices
 旧版本若通过 `projects` 或会话目录的符号链接计入了其他配置的日志，已记下的金额可能留到预算日结束；新扫描不会再次跟随这些链接。若要立刻重算，请在受影响配置的 `CLAUDE_CONFIG_DIR`（如有也带上 `CLAUDE_SL_TMP`）下运行 `--history clear-day`。它也会清除已删除日志所保留的费用；若当天还要保留这些费用，请等预算日结束。
 记录位于 `${CLAUDE_CONFIG_DIR:-~/.claude}/.cc-pills/`，目录 0700，文件 0600。显式 `CLAUDE_SL_TMP` 将数据隔离到 `$CLAUDE_SL_TMP/usage/`，自定义 `CLAUDE_CONFIG_DIR` 时是 `$CLAUDE_SL_TMP/profile-<digest>/usage/`。配置文件本身依然由 XDG 用户目录共享。
 
-要恢复 1.3.0 的中转站计费，在同一配置文件将 `cost_source` 改为 `ccswitch`。仅此模式会读取 `~/.cc-switch/cc-switch.db`，并改用该库价格和供应商限额。改回 `local` 或删除该键即可恢复本地模式。切换后等待后台刷新，旧来源的金额和速率会隐藏。订阅模式不受影响。
+要恢复 1.3.0 的中转站计费，在同一配置文件将 `cost_source` 改为 `ccswitch`。仅此模式会读取 `~/.cc-switch/cc-switch.db`，并改用该库价格和供应商限额。改回 `local` 或删除该键即可恢复本地模式。切换后旧来源的金额立即隐藏，后台刷新后显示新来源的；本轮花费从下一次提问重新开始。订阅模式不受影响。
 
 ## 缓存
 

@@ -204,7 +204,7 @@ def mix(a, b, p):
 # ── xterm 256 色量化（与 statusline-command.sh 的 c6 / sgr 逐字节一致）──
 # 色块六档 0/95/135/175/215/255（不等距）+ 灰阶 232–255（8 + 10k）：两者各取最近，
 # 再按平方距离择优，平局取色块。bash 侧是唯一在渲染时做量化的地方，这里只为「量化后
-# 复核对比度」复制一份；两边一致性由 tests/test_theme.py 的 q256_vs_bash_sgr 锁定。
+# 复核对比度」复制一份；两边一致性由 tests/test_theme.py 的 test_q256_matches_bash_sgr 锁定。
 CUBE6 = (0, 95, 135, 175, 215, 255)
 
 

@@ -29,7 +29,7 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
   本轮花费还在涨时亮起，停下约 10 秒后变灰，多开时一眼看出哪个会话在跑（`motion = off` 关闭）。
   两者的收尾依赖 `refreshInterval`，没设时会停在最后一帧。
 - **额度不只看百分比。** 用窗口均速与近期速率的 EWMA 外推「还要多久用完」（近期速率只用于
-  5h 窗口与网关日限额；7d 及网关周 / 月限额只用窗口均速；5h 已用不足 20%、或预计只比重置早不到 30 分钟时不报，近期速率最多外推 45 分钟）；颜色只反映现状，预测只用来提醒。
+  5h 窗口与按日的限额，即本地日预算、CC Switch 供应商日限额和网关日限额；7d 及网关周 / 月限额只用窗口均速；5h 已用不足 20%、或预计只比重置早不到 30 分钟时不报，近期速率最多外推 45 分钟）；颜色只反映现状，预测只用来提醒。
 - **本轮花费。** 费用胶囊末尾的 `+$1.84`：从你发出当前提问（Claude Code 的 `prompt_id`）起累计的花费，
   订阅、本地计价和 CC Switch 都适用。四舍五入后是 `$0.00`、会话费用被隐藏、或本轮新增了没有价格的消息时隐藏。
   配置里原有的 `step = drop rate` 继续有效（项名现在叫 `turn`）。
@@ -57,12 +57,12 @@ Claude Code 的单行胶囊状态栏——响应式、缓存渲染，并且对�
 |---|---|---|
 | macOS + Homebrew bash 5.x | 是 | 主目标 |
 | macOS 自带 `/bin/bash` 3.2 | 换壳 | 找 `/opt/homebrew/bin/bash` 等位置的 ≥4.2 重跑，找不到才退化成最简行 |
-| Linux（GNU coreutils） | 是 | Debian 12（bash 5.2 / Python 3.11）全量测试通过；CI 跑全量（并发写面板状态与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；无 iTerm profile 时用内置主题 |
-| bash 4.2–4.4 | 是 | CI 在每次推送 main 与每个 PR 时，用源码编译的 bash 4.2.0 跑全量（并发写面板状态与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；4.3 / 4.4 未单独跑。历史上修过 4.2 的三个差异：空格式 `printf -v`、秒级 `-nt`、`set -u` 下展开空数组 |
+| Linux（GNU coreutils） | 是 | Debian 12（bash 5.2 / Python 3.11）全量测试通过；CI 跑全量（并发写面板状态与 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；无 iTerm profile 时用内置主题 |
+| bash 4.2–4.4 | 是 | CI 在每次推送 main 与每个 PR 时，用源码编译的 bash 4.2.0 跑全量（并发写面板状态与 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；4.3 / 4.4 未单独跑。历史上修过 4.2 的三个差异：空格式 `printf -v`、秒级 `-nt`、`set -u` 下展开空数组 |
 | BSD `stat` / `mktemp` | 是 | `mktemp` 模板带 6 个 X，原子 `mv` |
 | `TMPDIR` 未设置 / 带尾斜杠 / 含空格与中文 | 是 | 归一后落到同一个私有根 |
-| python3 ≥ 3.9 | 是 | CI 在 Python 3.9 上跑全量（并发写面板用例与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；低于 3.9 安装会拒绝，doctor 报 FAIL |
-| jq 1.6 | 是 | Debian 12 / Ubuntu 22.04 自带的版本，CI 单独一个作业跑全量（并发写面板用例与 5 个 system-bash-3.2 用例除外，后者只在 macOS 上真跑）。1.7 才放宽对象字面量语法，1.6 对 `{k: $n + 1}` 直接报语法错误 |
+| python3 ≥ 3.9 | 是 | CI 在 Python 3.9 上跑全量（并发写面板用例与 system-bash-3.2 用例除外，后者只在 macOS 上真跑）；低于 3.9 安装会拒绝，doctor 报 FAIL |
+| jq 1.6 | 是 | Debian 12 / Ubuntu 22.04 自带的版本，CI 单独一个作业跑全量（并发写面板用例与 system-bash-3.2 用例除外，后者只在 macOS 上真跑）。1.7 才放宽对象字面量语法，1.6 对 `{k: $n + 1}` 直接报语法错误 |
 
 Claude Code 和 CC Switch 的版本、样本来源及验证范围见[外部依赖兼容性矩阵](docs/COMPATIBILITY.md)。主栏无需安装 CC Switch 或 AgentRow 插件。
 
@@ -126,7 +126,7 @@ Claude Code ≥ 2.1.330（更早的版本没核实过有没有 `AgentRow`）。
 替换失败时按逆序恢复全部已替换脚本，仅删除本次新建且未改动的示例配置。若回滚失败，请保留提示的恢复目录。
 断电或强制终止可能打断恢复。
 `bash install.sh --check` 检查两边是否一致；
-`--uninstall` 删除线上副本（与仓库当前版本不同时拒绝删除，加 `--force` 可删除这些副本）。
+`--uninstall` 删除线上副本。与仓库当前版本不同的那些（手改过，或 `git pull` 后没重装）保留，其余照删，退出码 1；全部删除加 `--force`。
 脚本目录和新建配置所在的文件系统需支持硬链接。安装和卸载都拒绝把仓库的 `src/` 当作安装目录，符号链接和 `--force` 也不例外。
 
 ### 更新与回滚
@@ -199,14 +199,14 @@ install.sh  run_tests.sh
 
 ```bash
 bash run_tests.sh              # 并行分片，8 核机器约 1 分钟；全隔离（不读线上缓存、不联网）
-bash run_tests.sh tokens       # 单模块：render / tokens / accounting / theme / cache / subagent / freshness / install / doctor / parallel / infra / compat
+bash run_tests.sh tokens       # 单模块：render / tokens / accounting / theme / cache / subagent / freshness / install / doctor / parallel / infra / compat / state_files
 claude plugin test mods/agent-row          # 本机 CLI 支持 plugin test 时，run_tests.sh 也会运行
 UPDATE_GOLDEN=1 bash run_tests.sh render   # 有意改变渲染结果后更新金样
 ```
 
 CI 在 macOS 与 `ubuntu-latest` 上都跑全量，另有三个作业分别把 PATH 里的 bash 换成源码编译的 4.2.0、把 python3 换成 3.9、把 jq 换成 1.6 再跑一遍。另有一项输入和账本测试，以及三项使用不同 Claude Code 版本和空配置的插件测试。Linux、bash 4.2、Python 3.9 与 jq 1.6 的实测结论见上面的兼容性矩阵；其中
 「多进程并发写面板状态」用例在四个 ubuntu 作业上跳过——该 runner 的跨进程 `mkdir`
-可见性异常，锁语义无法在那里验证；另有 5 个要求 `/bin/bash` 是 3.x 的用例也只在 macOS
+可见性异常，锁语义无法在那里验证；另有几个要求 `/bin/bash` 是 3.x 的用例也只在 macOS
 上真跑（证据见 [docs/DECISIONS.md](docs/DECISIONS.md)）。
 
 ## 性能基准与发布

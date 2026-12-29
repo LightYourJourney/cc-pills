@@ -26,7 +26,7 @@ If the selected source of a counted message disappears, today's record keeps mes
 
 Local budgets and UTC gateway caps are independent. Incomplete daily data disables local budget forecasts. Partial amounts carry `+` or `?`. Fully unpriced sessions show `未定价`. While the background scan catches up, `$x*` can show Claude Code's estimate. The helper never switches sources automatically.
 
-If only the uncertain portion pushes a budget over its cap, the bar shows `可能超支` (possible overrun). When reliable charges alone reach the cap, it shows `已达预算`. Changing the timezone marks the transition day incomplete.
+With complete data, a budget that reaches its cap reads `用尽` (exhausted). With incomplete daily data the bar shows no percentage: `已达预算` (reached) when reliable charges alone reach the cap, `可能超支` (possible overrun) when only the uncertain portion pushes the total over it. Changing the timezone marks the transition day incomplete.
 
 ### Spend of the current turn
 
@@ -70,8 +70,8 @@ and [status line fields](https://code.claude.com/docs/en/statusline).
 
 ## Check a forecast
 
-The helper uses UTC calendar months. Only the 5h window and the daily gateway limit use
-the recent rate; 7d and weekly / monthly gateway limits use the window average only. The recent
+The helper uses UTC calendar months. Only the 5h window and daily limits (the local budget, a CC Switch provider
+limit, the gateway's daily limit) use the recent rate; 7d and weekly / monthly gateway limits use the window average only. The recent
 rate needs warmup and at least two positive changes over the last two half-lives. It keeps the
 latest eight changes and ignores the recent rate if one exceeds 90% of their sum.
 A gap over 15 minutes restarts sampling. The window average can still supply a forecast on its own.

@@ -11,7 +11,7 @@
 #   bash install.sh --check          核对线上副本、settings 两个键与 disableAllHooks（不改任何文件）
 #   bash install.sh --doctor [参数]  运行诊断（别名：tools/doctor.sh，默认只读，见其文件头）；
 #                                    --doctor 必须是第一个参数，其余参数原样交给诊断脚本
-#   bash install.sh --uninstall      删除已安装的副本（线上有改动时拒绝，需 --force），
+#   bash install.sh --uninstall      删除已安装的副本（与仓库不同的那些保留，需 --force），
 #                                    并提示仍指向已删除脚本的 settings 键
 #
 # 复制安装：线上文件是独立副本，改仓库后必须重新运行本脚本才生效。
@@ -235,7 +235,7 @@ install)
     echo "  注意：subagentStatusLine 已被上游弃用（2.1.330–2.1.332 起每会话警告一次，未来版本会"
     echo "  停止调用）。替代品是本仓库的 mod，在提示符里装："
     echo "    /plugin install cc-pills-agent-row --marketplace LightYourJourney/cc-pills"
-    echo "  装好后删掉 settings.json 的 subagentStatusLine，否则两行会同时画出来。"
+    echo "  两者二选一：装好后删掉 settings.json 的 subagentStatusLine。"
   fi
   exit "$rc"
   ;;

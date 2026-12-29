@@ -71,8 +71,8 @@
 #   模式判定：stdin 有 5h / 7d 额度 → 订阅；否则设了非官方 ANTHROPIC_BASE_URL → 中转站；
 #   都没有 → 按订阅处理（订阅会话首个 API 响应之前还没有 rate_limits）。
 #   - 订阅：显示 $x——Claude Code 按标价估算的【等价价值】，订阅用户并不为它付费。
-#   - 中转站默认按 Transcript 与本地价格计算，日预算覆盖所有项目。缺价消息不猜价，
-#     今日统计不完整时隐藏预算与预测、今日金额带 ?。网关限额与本地预算独立。
+#   - 中转站默认按 Transcript 与本地价格计算；日预算对照所有项目里同类模型（Claude / 第三方）的
+#     今日合计。缺价消息不猜价，今日统计不完整时隐藏预算与预测、今日金额带 ?。网关限额与本地预算独立。
 #   - 手动回退到 ccswitch：CC Switch 账本 + 尚未入账的尾部（实时），由 statusline-tokens.py 计算。
 #     账本与尾部按会话身份一对一核对，候选归属不明时标 ?。尾部按 CC Switch 的价格表
 #     与计价规则自算。有未计价消息（模型不在价格表）时显示「$x+」下限。另显示今日
@@ -227,7 +227,7 @@ WARN_AT=50               # 额度已用 ≥ 此值才显示 5h 重置时间与 7
 BAD_AT=80                # 额度已用 ≥ 此值 → 红
 CTX_WARN=70              # ctx 已用 ≥ 此值 → 黄（与额度阈值分开）
 CTX_BAD=90               # ctx 已用 ≥ 此值 → 红
-CRIT_AT=95               # 额度已用 ≥ 此值 → 强红；ctx 还要同时 ≥ CTX_BAD（T_CRIT；只有 tokyo-glass 与红色有别）
+CRIT_AT=95               # 额度已用 ≥ 此值 → 强红；ctx 还要同时 ≥ CTX_BAD（T_CRIT，文字只有 tokyo-glass 与红色有别；MOTION=on 时液面还会呼吸）
 PILL_STYLE=tint          # 胶囊风格：tint cool jewel glass mono pastel tokyo-glass（见 statusline-theme.py STYLES）
 PILL_CHROMA=12           # tint 风格的淡染彩度（0 = 所有胶囊同一底色）
 GAUGE=on                 # on | off：ctx / 5h / 7d / 日预算与网关限额胶囊的底色按已用百分比从左填起（液位）
