@@ -486,8 +486,8 @@ if [ "$SLT_OK" != 1 ] && [ "$SLT_WHY" != 缓存根不可用 ]; then
   res SKIP 缓存/后台刷新 "${SLT_WHY}，首次后台刷新会创建它再写缓存"
 elif [ "$SLT_OK" != 1 ]; then
   res SKIP 缓存/后台刷新 "缓存根不可用，后台刷新会整轮放弃写缓存"
-elif [ -z "$py" ]; then
-  res SKIP 缓存/后台刷新 "python3 缺失：后台刷新算不了 token 与色板（见 环境/python3）"
+elif [ -z "$pver" ]; then
+  res SKIP 缓存/后台刷新 "python3 缺失或无法运行：后台刷新算不了 token 与色板（见 环境/python3）"
 elif ! ver_ge "$pver" "$PY_MIN"; then
   res SKIP 缓存/后台刷新 "python3 ${pver} 低于 ${PY_MIN}：后台刷新算不了 token 与色板（见 环境/python3）"
 elif [ -w "$SLT" ]; then

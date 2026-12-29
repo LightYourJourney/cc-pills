@@ -83,9 +83,11 @@ check_deps() {
       miss=1
     fi
   fi
+  # python3 可能是 pyenv / asdf / mise 的垫片，按所在目录选解释器：助手从安装目录启动，在那里问版本（还没建就在家目录）
+  py3() { (cd "$DEST" 2>/dev/null || cd 2>/dev/null; exec python3 "$@"); }
   if command -v python3 >/dev/null 2>&1 &&
-     ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info[:2] >= tuple(map(int, sys.argv[1].split("."))) else 1)' "$py_min" 2>/dev/null; then
-    echo "需要 python3 ≥ ${py_min}（当前 $(python3 -V 2>&1)）：后台 token / 色板助手无法运行" >&2
+     ! py3 -c 'import sys; raise SystemExit(0 if sys.version_info[:2] >= tuple(map(int, sys.argv[1].split("."))) else 1)' "$py_min" 2>/dev/null; then
+    echo "需要 python3 ≥ ${py_min}（当前 $(py3 -V 2>&1)）：后台 token / 色板助手无法运行" >&2
     miss=1
   fi
   # curl 只在 status_page = on 时用到（见 README），缺了只提示，不拦安装

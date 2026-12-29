@@ -423,6 +423,32 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.sb.status(r, '缓存/后台刷新'), 'SKIP')
         self.assertIn('3.7.9', self.sb.detail(r, '缓存/后台刷新'))
 
+    def test_python_is_asked_where_the_helpers_start(self):
+        """python3 可能是 pyenv / asdf 的垫片，按所在目录选解释器。助手从安装目录启动，所以诊断也在那里问，与运行诊断时
+        所在的目录无关。垫片说「没装」时附原话，不能从报错里抠出版本号当成装好了。"""
+        env = self.sb.healthy(relay=True)
+        self.sb.make_ccswitch([('p1', 'claude', 1, 50, '{"limitDailyUsd": 50}')])
+        b = self.sb.minimal_path()
+        proj = os.path.join(self.sb.d, 'proj')
+        os.makedirs(proj)
+
+        def run(where, answer):
+            self.sb.fake(b, 'python3', f'#!/bin/sh\ncase "$(pwd -P)/" in "{os.path.realpath(where)}/"*) {answer} ;; '
+                                       f'esac\nexec "{sys.executable}" "$@"\n')
+            return subprocess.run([BASE_BASH, DOCTOR], cwd=proj, env=dict(self.sb.env, **env, PATH=b),
+                                  capture_output=True, text=True, timeout=120)
+        missing = 'echo "version 3.12.1 is not installed" >&2; exit 1'
+        r = run(proj, missing)
+        self.assertEqual(self.sb.status(r, '环境/python3'), 'PASS', r.stdout)
+        self.assertEqual(self.sb.status(r, '数据/CCSwitch库'), 'PASS', r.stdout)
+        r = run(self.sb.dest, missing)
+        self.assertEqual(self.sb.status(r, '环境/python3'), 'FAIL', r.stdout)
+        self.assertIn('version 3.12.1 is not installed', self.sb.detail(r, '环境/python3'))
+        self.assertEqual(self.sb.status(r, '缓存/后台刷新'), 'SKIP')
+        self.assertIn('无法运行', self.sb.detail(r, '缓存/后台刷新'))
+        r = run(self.sb.dest, 'echo "Python 3.7.9"; exit 0')
+        self.assertIn('3.7.9 低于最低', self.sb.detail(r, '环境/python3'))
+
     def test_low_bash_is_reported(self):
         """PATH 里是 3.2 时必须报出来。本机若另装了 ≥4.2 的 bash，脚本的换壳守卫能接管，
         此时正确结论是 WARN；没有替代才是 FAIL——两种都算「查到了」，不能一律 FAIL。"""

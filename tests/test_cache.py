@@ -1131,6 +1131,39 @@ class RefreshState(unittest.TestCase):
                         line = f.read()
                     self.assertEqual((line.count('\n'), line.count('\t')), (1, 1), repr(line))
 
+    def test_helpers_do_not_use_the_python_a_project_pins(self):
+        """python3 可能是 pyenv / asdf / mise 的垫片，按工作目录里钉的版本选解释器。项目钉的版本没装时，
+        色板、token、历史与时区核实照常要跑。相对的 transcript 路径仍按工作目录找。"""
+        import sys
+        proj = os.path.join(self.sb.dir, 'pinned')
+        os.makedirs(proj)
+        with open(os.path.join(proj, 'log.jsonl'), 'w') as f:
+            f.write('{}\n')
+        env, _ = self.fake_python(f'case "$(pwd -P)/" in "{proj}/"*) echo "version 3.8.1 is not installed" >&2; exit 1 ;; '
+                                  f'esac\nexec "{sys.executable}" "$@"')
+        with open(os.path.join(self.sb.cfg, 'claude-statusline.conf'), 'a') as f:
+            f.write('budget_timezone = No/Where\n')
+
+        def run(*args):
+            return subprocess.run(['bash', SCRIPT, *args], cwd=proj, env=env, capture_output=True, text=True, timeout=60)
+
+        def palettes():
+            return [f for f in os.listdir(self.sb.tmp) if f.startswith('claude-sl-theme-') and f.endswith('.cache')]
+        for name in palettes():
+            os.remove(os.path.join(self.sb.tmp, name))
+        run('--refresh', proj, 'log.jsonl', 'pin', 'sub')
+        self.assertTrue(palettes(), '色板没有生成')
+        with open(os.path.join(self.sb.tmp, 'claude-sl-tok-pin.cache')) as f:
+            self.assertEqual(f.read().splitlines()[-1], f'tp={proj}/log.jsonl')
+        r = run('--history', 'prices')
+        self.assertEqual((r.returncode, r.stdout.strip(), r.stderr), (0, '{}', ''))
+        self.assertRegex(run('--facts').stdout, r'(?m)^conf_bad=.*budget_timezone')
+        today = os.path.join(self.sb.tmp, 'usage', 'today.json')
+        with open(today, 'w') as f:
+            f.write('{}')
+        run('--refresh', proj, '-', 'pin', 'sub')
+        self.assertFalse(os.path.exists(today), '过期的日汇总没有清理')
+
     # ── git 缓存 ─────────────────────────────────────────────────────────
     def test_fresh_git_cache_is_reused(self):
         """GIT_TTL 内且 HEAD / index 没动：不重算（git status 是后台刷新里最贵的一项）。"""

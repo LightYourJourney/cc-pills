@@ -1285,6 +1285,25 @@ class Install(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.dest, 'statusline-command.sh')),
                          '依赖不满足时不应安装任何副本')
 
+    def test_python_version_is_asked_in_the_install_folder(self):
+        """python3 可能是 pyenv / asdf 的垫片，按所在目录选解释器。助手从安装目录启动，版本要在那里问（还没建就在家目录）。"""
+        import sys
+        b = os.path.join(self.d, 'bin')
+        os.makedirs(b)
+        low = os.path.join(b, 'low')
+        with open(os.path.join(b, 'python3'), 'w') as f:
+            f.write(f'#!/bin/sh\nif [ "$1" != -I ] && [ "$(pwd -P)" = "$(cat "{low}")" ]; then echo "Python 3.7.9"; exit 1; fi\n'
+                    f'exec "{sys.executable}" "$@"\n')
+        os.chmod(os.path.join(b, 'python3'), 0o755)
+        env = dict(self.env, PATH=b + os.pathsep + self.env['PATH'])
+        fresh = dict(env, CLAUDE_CONFIG_DIR=os.path.join(self.d, 'not-yet'))
+        for where, e, code in ((os.getcwd(), env, 0), (self.dest, env, 1), (self.d, fresh, 1), (self.dest, fresh, 0)):
+            with self.subTest(where=where, dest=e['CLAUDE_CONFIG_DIR']):
+                with open(low, 'w') as f:
+                    f.write(os.path.realpath(where))
+                r = self.run_sh(env=e)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertEqual('当前 Python 3.7.9' in r.stderr, code == 1, r.stderr)
 
     def test_uninstall_refuses_hand_edited_copy_without_force(self):
         """线上副本与仓库不同（被手改过）时卸载拒绝删它、返回 1，别的未改动副本照删；加 --force

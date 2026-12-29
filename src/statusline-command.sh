@@ -389,6 +389,9 @@ fi
 # 绝对路径定位——不依赖 CLAUDE_CONFIG_DIR，也不怕被相对路径调用后 cd 走（后台刷新会 cd 到工作目录）
 SELF=${BASH_SOURCE[0]}; [ "${SELF#/}" = "$SELF" ] && SELF="$PWD/$SELF"
 HERE=${SELF%/*}
+# py <脚本 | -c 代码> [参数…]：跑 python3，一律从脚本所在目录启动。python3 可能是 pyenv / asdf / mise 的垫片，按工作
+# 目录里钉的版本选解释器：项目钉的版本没装或低于 PY_MIN 时，在项目目录里启动的助手一个都跑不起来。参数里的路径要是绝对路径。
+py() { (cd "$HERE" && exec python3 -I "$@"); }
 
 # PK 返回 UTF-8 字节的 FNV-1a 64 位摘要，热路径只用 bash 内建。
 fnv64() {
@@ -438,7 +441,8 @@ if [ "${1:-}" = --history ]; then
     ensure_slt_dir
     [ "$SLT_OK" = 1 ] || exit 1
   fi
-  exec python3 -I "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" "${2:-prices}"
+  py "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" "${2:-prices}"
+  exit
 fi
 
 # 常规 ID 保留原名。特殊 ID 只用小写 ASCII，避免路径分隔、大小写与 Unicode 归一化混用。
@@ -648,7 +652,7 @@ if [ "${1:-}" = --facts ]; then
   facts_line conf_readable "$CONF_READ"
   # 时区名外形合法不等于存在：只在这里核实（渲染路径不增加进程）。没有 python3 或 zoneinfo 时不判
   if [ -n "$BUDGET_ZONE" ] && [[ " $CONF_BAD " != *" budget_timezone "* ]] && command -v python3 >/dev/null 2>&1; then
-    python3 -I -c 'import sys
+    py -c 'import sys
 try:
     import zoneinfo
 except ImportError:
@@ -879,7 +883,7 @@ if [ "${1:-}" = "--refresh" ]; then
   [ -n "$fw" ] && [ "$fw" != "$THEME_WANT" ] && ft=0
   # 先检查退避。助手退出后再确认实际写出的色板可以用于当前配置。
   if [ $((now - ft)) -ge "$THEME_TTL" ] && { [ "$tage" -ge "$THEME_TTL" ] || ! palette_current; }; then
-    if python3 -I "${HERE}/statusline-theme.py" "$THEME" "$THEME_CACHE" "$PILL_CHROMA" "$PILL_STYLE" "$PALETTE_V" "$GAUGE" >/dev/null 2>&1 &&
+    if py "${HERE}/statusline-theme.py" "$THEME" "$THEME_CACHE" "$PILL_CHROMA" "$PILL_STYLE" "$PALETTE_V" "$GAUGE" >/dev/null 2>&1 &&
        palette_current; then
       rm -f "$failf" 2>/dev/null
     else put "$failf" theme-fail "$now"$'\t'"$THEME_WANT"   # 失败退避：同配置 THEME_TTL 内不再每轮重跑
@@ -907,9 +911,10 @@ if [ "${1:-}" = "--refresh" ]; then
     fi
     [ "$need" = 1 ] && put "$gc" "git-${key}" "$(git_data)"$'\t'"$now"
   fi
+  case $tp in ''|-|/*) ;; *) tp=$PWD/$tp ;; esac      # 相对的日志路径按工作目录补全：助手不在这里启动（见 py）
 
   if [ -f "$DATA_ROOT/today.json" ] && { [ -z "$tp" ] || [ "$tp" = "-" ] || [ ! -f "$tp" ] || [ -z "$sid" ] || [ "$sid" = "-" ]; }; then
-    python3 -I "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" expire 2>/dev/null
+    py "$HERE/statusline-history.py" "$DATA_ROOT" "$SLT" expire 2>/dev/null
   fi
   if [ -n "$tp" ] && [ "$tp" != "-" ] && [ -n "$sid" ] && [ "$sid" != "-" ]; then
     # 交给助手的完整参数表只在这里拼；跳过签名用的也是它
@@ -939,7 +944,7 @@ if [ "${1:-}" = "--refresh" ]; then
     case "$lts" in ''|*[!0-9]*|???????????????????*) lts=0 ;; *) lts=$((10#$lts)) ;; esac
     not_future "$lts" lts
     if [ "$sig" != "$lsig" ] || [ $((now - lts)) -ge "$TOK_MIN_GAP" ] || ! cache_ok "$tokf0"; then
-      tok=$(CLAUDE_SL_TMP=$SLT python3 -I "${HERE}/statusline-tokens.py" "${args[@]}" 2>/dev/null)
+      tok=$(CLAUDE_SL_TMP=$SLT py "${HERE}/statusline-tokens.py" "${args[@]}" 2>/dev/null)
       # 约束 10：输出为空不覆盖旧缓存。新鲜度时间戳：同步路径据此丢弃长期未更新的派生值
       # （约束 10 只防抖，不防永久陈旧）
       # 助手总是最后打印 tp=…：末行不是它就是半截输出（非 UTF-8 locale 下打印「用尽」抛异常那次，
