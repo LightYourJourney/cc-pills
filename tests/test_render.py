@@ -1870,10 +1870,12 @@ class Semantics(unittest.TestCase):
             gate = {'used_percentage': 30, 'resets_at': rs, 'period': 'weekly'}
             full = {'cost': 'cost=7.5', 'q5': f'q5=24,{r5}', 'q7': f'q7=40,{r7}', 'sp': f'sp=30,{rs},weekly',
                     'pid': 'pid=abc'}
+            env.update(frozen_at(sb, sb.now))
 
-            def frame(cost=7.5, short=short, week=week, gate=gate, pid='abc'):
+            def frame(cost=7.5, short=short, week=week, gate=gate, pid='abc', lasted=None):
                 rl = {k: v for k, v in (('five_hour', short), ('seven_day', week), ('spend_limit', gate)) if v}
-                return {'cost': {} if cost is None else {'total_cost_usd': cost}, 'rate_limits': rl,
+                money = {'total_cost_usd': cost, 'total_duration_ms': lasted}
+                return {'cost': {k: v for k, v in money.items() if v is not None}, 'rate_limits': rl,
                         **({} if pid is None else {'prompt_id': pid})}
 
             def without(key):
@@ -1890,6 +1892,9 @@ class Semantics(unittest.TestCase):
                 ('网关没有周期', frame(gate=dict(gate, period=None)), without('sp')),
                 ('网关没有重置时刻', frame(gate={'used_percentage': 30, 'period': 'weekly'}), without('sp')),
                 ('提问 ID 不合格', frame(pid='a b'), without('pid')),
+                ('进程启动时刻由总时长倒推', frame(lasted=90999), [*full.values(), f'start={sb.now - 90}']),
+                ('总时长离谱', frame(lasted=1e300), list(full.values())),
+                ('总时长是负数', frame(lasted=-5), list(full.values())),
                 ('全部缺失', frame(cost=None, short=None, week=None, gate=None, pid=None), []),
             ]
             for i, (name, fields, want) in enumerate(cases):

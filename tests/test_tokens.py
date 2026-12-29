@@ -834,6 +834,51 @@ class TurnSpend(Base):
         self.assertEqual(out['turnid'], 'p2', '本轮花费带着它属于哪一问（花费为 0 时也带）')
         self.assertEqual(self.go(tp, 'cost=20', 'pid=p2')['turn'], '6.5000')
 
+    def test_one_session_in_two_terminals(self):
+        """同一会话开在两个终端里（第一个还开着就 claude -c）：会话 ID 与日志相同，费用、提问 ID 各是各的。两边轮流出帧
+        时各记各的；混成一份的话，没有新花费时每个来回都把整个会话的钱再算一遍。"""
+        tp = self.write('t.jsonl', [line('a', 1, 1, 'end_turn')])
+        one, two = 1798541289, 1798541306
+
+        def turn(start, *args):
+            return self.go(tp, f'start={start}', *args)['turn']
+
+        turn(one, 'cost=10')
+        self.assertEqual(turn(one, 'cost=10.5', 'pid=a'), '0.5000')
+        self.assertEqual(turn(two, 'cost=0'), '0.5000', '刚恢复、还没提问：与重启相同，仍是上一问的')
+        for k in (1, 2, 3):
+            self.assertEqual(turn(one + k % 2, 'cost=10.5', 'pid=a'), '0.5000')     # 启动时刻是倒推的，各帧会差一秒
+            self.assertEqual(turn(two - k % 2, f'cost=0.{k}', 'pid=b'), f'0.{k}000')
+        self.assertEqual(turn(one, 'cost=12', 'pid=c'), '1.5000', '第一个终端的下一问从它自己上次的金额算起')
+        self.assertEqual(turn(two, 'cost=0.4', 'pid=b'), '0.4000')
+
+    def test_parked_processes_are_bounded(self):
+        """替停着的进程记账最多 15 分钟（它那份会随日志一直长）、最多记得八个。丢掉之后它再回来要从头记起：
+        接着别的进程那份算，会把两边金额的差当成花费。"""
+        st = self.t.new_state()
+        self.t.enter_process(st, 100, 1000)
+        st['turn'] = ['a']
+        self.t.enter_process(st, 200, 1010)
+        self.assertEqual(st['turn'], ['a'], '没见过的进程按重启处理：接着当前那份')
+        st['turn'].append('b')                                    # 从此各记各的
+        self.t.enter_process(st, 100, 1000 + 899)
+        self.assertEqual(st['turn'], ['a'])
+        self.t.enter_process(st, 200, 1900)
+        self.t.enter_process(st, 200, 1000 + 899 + 900)
+        self.assertEqual((st['turn'], st['parked']), (['a', 'b'], [{'start': 100, 'at': 1899}]))
+        self.t.enter_process(st, 100, 2800)
+        self.assertNotIn('turn', st)
+        self.assertEqual(st['trk'], {})
+        # 中间谁都没出过帧：没有漏记的，隔多久都接着用
+        self.t.enter_process(st, 200, 99999)
+        self.assertEqual(st['turn'], ['a', 'b'])
+        for k in range(12):
+            self.t.enter_process(st, 5000 + 10 * k, 99999 + k)
+        self.assertEqual(len(st['parked']), 8)
+        # 不知道启动时刻（旧版 Claude Code）：一律当同一个进程
+        self.t.enter_process(st, None, 100020)
+        self.assertEqual((st['turn'], len(st['parked'])), (['a', 'b'], 8))
+
     def test_invalid_prompt_ids_are_treated_as_absent(self):
         tp = self.write('t.jsonl', [line('a', 1, 1, 'end_turn')])
         self.go(tp, 'cost=10')
@@ -2357,8 +2402,8 @@ class QuotaShare(Base):
         self.r5, self.r7 = now + 2 * 3600 + 600, now + 3 * 86400 + 600
         self.tp = self.write('q.jsonl', [line('a', 1, 1, 'end_turn')])
 
-    def go(self, sid, q5=None, q7=None, r5=None, r7=None, expired5=False):
-        args = []
+    def go(self, sid, q5=None, q7=None, r5=None, r7=None, expired5=False, start=None):
+        args = [] if start is None else [f'start={start}']
         if q5 is not None:
             args.append(f'q5={q5},{r5 or self.r5}')
         elif expired5:
@@ -2391,6 +2436,19 @@ class QuotaShare(Base):
     def put_shared(self, text, r7=None):
         with open(self.path(r7), 'w') as f:
             f.write(text)
+
+    def test_two_terminals_of_one_session_are_two_readers(self):
+        """同一会话开在两个终端里，空闲的那个一直报旧读数。两边轮流刷新时旧读数不是「变小了」，新读数也不是「又涨了」：
+        否则共享值来回跳，每次回升都进追踪器，同账号所有会话都误报很快用完。"""
+        idle, busy = 1798541289, 1798541306
+        self.go('S', q5=30, q7=40, start=idle)
+        self.go('S', q5=33, q7=41, start=busy)
+        rises = [c[1] for c in self.shared_tracker()['changes']]
+        for _ in range(3):
+            for start, q5, q7 in ((idle, 30, 40), (busy, 33, 41)):
+                self.go('S', q5=q5, q7=q7, start=start)
+                self.assertEqual(self.shared(), f'{self.r5}\t33\t41\n')
+        self.assertEqual([c[1] for c in self.shared_tracker()['changes']], rises)
 
     def test_idle_session_follows_the_shared_value_without_a_big_jump(self):
         """问题证据：同窗口各会话显示 24 / 25 / 29 / 30%，空闲会话一醒来跳 17–22 个点进了自己的追踪器。

@@ -1052,7 +1052,7 @@ class RefreshState(unittest.TestCase):
         return env, lambda: self.calls(log + '.n'), args
 
     def test_every_helper_argument_is_part_of_the_skip_signature(self):
-        """跳过签名就是交给助手的整张参数表：包里任何一项（含助手不认识的键）、阈值、价格、定时价、日预算、
+        """跳过签名就是交给助手的参数表：包里任何一项（含助手不认识的键，只有 start 除外）、阈值、价格、定时价、日预算、
         时区、计价来源，改了就重跑、改回来也重跑；都没变才跳过。"""
         env, calls, _ = self.stub_helper()
         tp = os.path.join(self.sb.dir, 't.jsonl')
@@ -1062,7 +1062,8 @@ class RefreshState(unittest.TestCase):
         with open(conf) as f:
             base_conf = f.read()
         r5, r7 = self.now + 7200, self.now + 3 * 86400
-        pack = {'cost': '1.5', 'q5': f'24,{r5}', 'q7': f'40,{r7}', 'sp': f'30,{r7},daily', 'pid': 'p1', 'zz': '1'}
+        pack = {'start': '1798541289', 'cost': '1.5', 'q5': f'24,{r5}', 'q7': f'40,{r7}', 'sp': f'30,{r7},daily',
+                'pid': 'p1', 'zz': '1'}
 
         def run(pack, extra=''):
             with open(conf, 'w') as f:
@@ -1081,6 +1082,7 @@ class RefreshState(unittest.TestCase):
 
         self.assertEqual(run(pack), 1)
         self.assertEqual(run(pack), 0, '什么都没变却又跑了一次 token 助手')
+        self.assertEqual(run(dict(pack, start='1798541290')), 0, '进程启动时刻是倒推的，各帧差一秒：不进签名')
         changes = [(k, dict(pack, **{k: v}), '') for k, v in
                    (('cost', '1.6'), ('q5', 'expired'), ('q7', f'41,{r7}'), ('sp', f'31,{r7},daily'),
                     ('pid', 'p2'), ('zz', '2'))]

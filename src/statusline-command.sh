@@ -933,8 +933,8 @@ if [ "${1:-}" = "--refresh" ]; then
         args+=("local=$COST_KEY" "prices=$MODEL_PRICES" "budget=$DAILY_BUDGET" "dated=$DATED_PRICES" "zone=$BUDGET_ZONE")
       fi
     fi
-    # 输入都没变、且距上次不足 TOK_MIN_GAP 秒 → 跳过 python
-    sig="$(transcript_sig "$tp")|${args[*]}"
+    # 输入都没变、且距上次不足 TOK_MIN_GAP 秒 → 跳过 python。start 不算：它是倒推的，各帧会差一秒
+    sig="$(transcript_sig "$tp")|${args[*]/#start=*/}"
     # 共享额度的整数取整进签名：别的会话把读数推到新的整数时，空闲会话要重算预测；小数波动不算，
     # 所以每个会话最多随显示值变化多跑几十次（而不是每 2 秒一次）。不共享时签名不变。
     quota_shared
@@ -1075,7 +1075,7 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
       input: (.context_window | obj | .total_input_tokens | nn),
       short: ($limits.five_hour | quota_input), week: ($limits.seven_day | quota_input),
       gateway: (($limits.spend_limit | gateway_input) // {}),
-      cost: ($cost.total_cost_usd | nn), api_ms: ($cost.total_api_duration_ms | nn),
+      cost: ($cost.total_cost_usd | nn), api_ms: ($cost.total_api_duration_ms | nn), lasted: ($cost.total_duration_ms | nn),
       cache: {observed: ($cache.caching_observed == true), warm: ($cache.warm == true),
               expires: ($cache.expires_at | num), ttl: (if $cache.ttl == "1h" then 3600 else 300 end),
               recache: ($cache.recache_tokens_if_cold | nn), hit: ($cache.hit_ratio | nn),
@@ -1140,9 +1140,11 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
     (if $p.observed != true or $p.miss_at == null or $p.expired or $p.miss_at > $now + 60 or $now - $p.miss_at >= $misslive then "-"
      else "\([($p.misses // 1 | floor), 999] | min) \(if $p.rewritten == null then "-" else ($p.rewritten | hfmt) end)" end),
     # pack：交给 token 助手的 stdin 字段，空格分隔的「键=值」，没有的不写。派生后台时不加引号展开：值只有
-    # 数字写法与逗号、expired、三个周期名和 [A-Za-z0-9_-]（提问 ID），不含空白与通配符
+    # 数字写法与逗号、expired、三个周期名和 [A-Za-z0-9_-]（提问 ID），不含空白与通配符。
+    # start 是这个 Claude Code 进程的启动时刻，由总时长倒推：同一会话可以同时开在两个终端里，助手靠它分辨读数是谁的
     ([ "cost=\($cost)", "q5=\(if $q5[0] == "expired" then "expired" else $q5[2] end)",
-       "q7=\($q7[2])", "sp=\($sp)", "pid=\($in.prompt)" ]
+       "q7=\($q7[2])", "sp=\($sp)", "pid=\($in.prompt)",
+       "start=\(if $in.lasted == null then "-" else $now - ($in.lasted / 1000 | floor) | if . > 0 then . else "-" end end)" ]
      | map(select(endswith("=-") | not)) | join(" "))
   ] | map(tostring | gsub("[\t\n]"; " ") | gsub("\\p{Cc}"; "")   # 约束 16：按 Unicode 剔除控制字符（含 C1，
          | if . == "" then "-" else . end)                         # C locale 下 bash 的 [[:cntrl:]] 认不出）；空串也占位

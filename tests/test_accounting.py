@@ -1201,6 +1201,18 @@ class LocalAccounting(fixtures.Base):
         self.assertEqual(self.local('pid=b')['turn'], '8.0000')
         self.assertEqual(self.local('pid=c')['turn'], '0.0000')
 
+    def test_two_terminals_writing_one_log(self):
+        """同一会话开在两个终端里、写同一份日志：会话金额是合起来的，各自的本轮花费是它自己那一问起会话金额涨了多少。"""
+        one, two = 'start=1798541289', 'start=1798541306'
+        self.local(one)
+        for mid, frames in (('m2', ((one, 'pid=a', '4.0000'), (two, 'pid=', '4.0000'))),
+                            ('m3', ((two, 'pid=b', '4.0000'), (one, 'pid=a', '8.0000'))),
+                            ('m4', ((one, 'pid=a', '12.0000'), (two, 'pid=b', '8.0000')))):
+            self.append_row(mid)
+            for start, pid, want in frames:
+                with self.subTest(mid, pid=pid):
+                    self.assertEqual(self.local(start, pid)['turn'], want)
+
     def test_a_line_written_just_after_the_last_read_still_counts(self):
         """日志行的时间戳早于落盘：响应夹在上次读日志与上次采样之间时，下一轮要算进本轮，不能当成历史补记。"""
         self.local('pid=a')

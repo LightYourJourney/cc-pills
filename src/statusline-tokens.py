@@ -22,8 +22,8 @@
      总输入 = input + cache 读 + cache 写。
   2. 本轮花费 turn（12-16，取代 $/h）：从用户发出当前提问起累计的花费 = 当前会话金额 − 本轮起点金额。
      起点按 pid（stdin 的 prompt_id）切换；规则、采样区间与记录都在 Turn。记录（含区间里还没结算的消息变动）
-     存在断点的可选键 st['turn']。订阅用 stdin 费用（口径 stdin），中转站用账本（口径 ccswitch）/ 本地计价
-     （口径是计价键）的会话金额。
+     存在断点的可选键 st['turn']，同一会话开在几个终端里时各进程各记各的（enter_process）。订阅用 stdin 费用
+     （口径 stdin），中转站用账本（口径 ccswitch）/ 本地计价（口径是计价键）的会话金额。
      缓存里随 turn 写出 turnid：换提问后、下一次刷新前，渲染侧发现它与 stdin 的 prompt_id 不符就不显示。
   3. 主对话 compact 次数（主 transcript 的 system/compact_boundary 且非 sidechain）。
   4. 默认对本会话去重用量按模型逐笔估价，本地自然日合计跨项目按消息 ID 去重，只合计与当前会话同类别
@@ -73,7 +73,7 @@
      本会话的 raw 先与共享文件 claude-sl-quota-<7d 重置时刻>.cache 合并（quota_effective，持 flock；规则见其文档与
      docs/DECISIONS.md），追踪器与 forecast / window_pace 一律用合并后的有效值与有效重置时刻。没有合法的未过期
      7d 重置时刻、拿不到锁、读写失败时静默用 raw。输出另带本轮见到的 raw（q5raw / q7raw，原文「已用,重置时刻」），
-     渲染侧据此判断 stdin 是否比缓存新。断点里的可选键 qraw 记着本会话上一次见到的 raw。
+     渲染侧据此判断 stdin 是否比缓存新。断点里的可选键 qraw 记着本进程上一次见到的 raw。
      共享文件的第二行（可选，JSON）存 5h 追踪器：quota_effective 持锁时读它、用有效值 track、写回并复制进 st['trk']['q5']，
      各会话的近期速率因此一致。第一行格式不变；第二行坏了（形状 / 数值 / 长度）按没有。
 
@@ -166,6 +166,11 @@ TAIL_AGE = 30 * 86400         # 仅约束自算尾部。已入账的明细照常
 
 # 各追踪器：(EWMA 半衰期秒, 预热秒)
 TRACK = {'q5': (900, 300), 'day': (600, 120), 'sp': (900, 300)}
+# 同一会话开在几个终端里时，各进程来自 stdin 的状态分开记（见 enter_process）
+PROC_KEYS = ('trk', 'turn', 'qraw')
+PROC_SKEW = 5                 # 同一个进程各帧倒推出的启动时刻至多差这么多秒（整秒取整、出帧到运行的延迟）
+PROC_KEEP = 900               # 替停着的进程记多久（秒）：它那份会随日志一直长（主栏 TOK_STALE 同值，那时缓存也已过期）
+PROC_MAX = 8                  # 记得住几个停着的进程
 # 额度窗口：(窗口秒数, 窗口均速至少需已过的秒数, 是否并用近期速率)
 WINDOW = {'q5': (18000, 1800, True), 'q7': (604800, 86400, False)}
 # 网关花费限额按 period 取窗口（月按 UTC 自然月）；日限额并用近期速率，周 / 月同 7d 只用窗口均速
@@ -512,7 +517,8 @@ def scan_chunk(path, fs, st, main, priced, day=None):
     raw = raw[:nl + 1] if nl >= 0 else b''
     record_blocks(fs, raw)
 
-    turn = Turn(st) if day is None else None   # 本会话的日志：变动交给本轮花费；日统计的外部日志不交
+    # 本会话的日志：变动交给每个进程的本轮花费；日统计的外部日志不交
+    turns = [Turn(p) for p in (st, *st.get('parked', ()))] if day is None else ()
     for line in raw.split(b'\n'):
         # 只丢坏行。解析完成前不修改状态，否则异常会卡住持久化游标。
         try:
@@ -526,7 +532,7 @@ def scan_chunk(path, fs, st, main, priced, day=None):
                 st['comp'] += 1
             continue
         change = st.add(event, main)
-        if change and turn is not None:
+        for turn in turns if change else ():
             turn.saw(event.mid, event.stamp, *change)
     return caught_up
 
@@ -538,12 +544,12 @@ def charged(u):
 
 
 # 断点分两份落盘：大文件（游标、累计量、逐条消息的记录等，动一次才重写）与小文件 claude-sl-vol-<会话键>.json
-# （每轮都在变的追踪器 trk、本轮花费 turn、额度原始读数 qraw、日校验轮次 day_verify、各日志的 verify 指针）。
+# （每轮都在变的追踪器 trk、本轮花费 turn、额度原始读数 qraw，以及它们属于哪个进程；日校验轮次 day_verify、各日志的 verify 指针）。
 # 两份都带内容摘要（statusline-history.py 的 seal：紧凑 JSON 末尾多一项 "sum"，仍是合法 JSON）。
 # 大文件只认摘要相符（本程序写出后没被动过）、版本与必备键都对的，其余从头重扫；不做逐字段校验。
 # 小文件另带 "of" = 大文件的摘要，对不上（大文件被重建 / 删除 / 别的版本改写过）就整份不用小文件——追踪器
 # 重新预热、本轮花费等下一次提问，宁缺勿假。大文件里仍有空的 trk：它是必备键，不靠小文件补。
-VOLATILE = ('trk', 'turn', 'qraw', 'day_verify')
+VOLATILE = (*PROC_KEYS, 'start', 'at', 'parked', 'day_verify')
 
 
 class State(dict):
@@ -762,6 +768,28 @@ def project_logs(root, midnight):
 
 def new_state():
     return State({k: v.copy() if isinstance(v, (dict, list)) else v for k, v in EMPTY.items()})
+
+
+def enter_process(st, start, now):
+    """把来自 stdin 的状态（PROC_KEYS）换成本帧所属进程的，别的进程的停在 st['parked'] 里。同一会话可以同时开在两个
+    终端里（第一个还开着就 claude -c）：会话 ID 与日志相同，费用、提问 ID、额度读数却各是各的，混成一份会把两边
+    来回切换当成花费和用量。
+    start 是进程的启动时刻，同一个进程恒定；None（旧版 Claude Code 不给总时长）一律当同一个进程。
+    没见过的进程按重启或恢复会话算，接着当前那份记。停太久的只留「见过」这件事：它再回来时从头记起，接着别人那份
+    会把两边金额的差当成花费。"""
+    here, parked = st.get('start'), list(st.get('parked', ()))
+    if None not in (here, start) and abs(start - here) > PROC_SKEW:
+        left = {k: st.pop(k) for k in PROC_KEYS if k in st}
+        mine = next((p for p in parked if abs(p['start'] - start) <= PROC_SKEW), None)
+        if mine:
+            parked.remove(mine)
+        else:
+            mine = json.loads(json.dumps(left))        # 两份从此各记各的，不能共用里面的列表
+        st.update({'trk': {}}, **{k: mine[k] for k in PROC_KEYS if k in mine})
+        parked.append(dict(left, start=here, at=st['at']))
+        here = start
+    st.update(start=start if here is None else here, at=now, parked=[
+        p if now - p['at'] < PROC_KEEP else {'start': p['start'], 'at': p['at']} for p in parked[-PROC_MAX:]])
 
 
 def checkpoint_matches(path, info, fs, rotation=None):
@@ -1848,7 +1876,7 @@ def quota_merge(st, kv, now):
       q5：重置时刻更晚的窗口胜出（本会话的 5h 窗口已过期、别的会话已进入新窗口时，本会话也跟到新窗口；
           此时 bash 侧传 q5=expired）；同一窗口内按 quota_merge_pct。
       q7：同一把钥匙（文件名里的重置时刻）下，同样按 quota_merge_pct。
-    断点里的 st['qraw'] 记着本会话上一次见到的 raw（[重置原文, 百分比原文]），只在合并成功后更新。"""
+    断点里的 st['qraw'] 记着本进程上一次见到的 raw（[重置原文, 百分比原文]），只在合并成功后更新。"""
     raw = {k: quota_pair(kv.get(k)) for k in ('q5', 'q7')}
     out = {k: list(v) for k, v in raw.items() if v}
     r7 = quota_reset(raw['q7'][2], now) if raw['q7'] else None
@@ -2008,6 +2036,8 @@ def main():
         st['sid'] = sid
     st['ledger_db'] = ledger_key
 
+    start = nums('start')
+    enter_process(st, start[0] if start else None, time.time())
     scan_budget = ScanBudget()
     caught_up = True
     for p, info in file_stats.items():

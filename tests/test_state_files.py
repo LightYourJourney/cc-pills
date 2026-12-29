@@ -519,9 +519,9 @@ class StateFiles(fixtures.Base):
         self.write('cfg/projects/a/s1/subagents/agent-x.jsonl', [row('child')])
         args = ('local=local', 'budget=100', 'data=' + os.path.join(self.d, 'usage'),
                 f'q5=30,{now + 3600}', f'q7=10,{now + 86400}')
-        self.run_sub(*args)
+        self.run_sub(*args, f'start={now - 900}')
         self.append(row('later', stamp=now + 3600), row('streaming', stamp=now + 3600))
-        self.run_sub(*args)
+        self.run_sub(*args, f'start={now - 60}')                       # 第二个终端：前一个的那份停在 parked 里
         big = json.loads(Path(self.big()).read_text())
         vol = json.loads(Path(self.vol()).read_text())
         why = '断点的形状变了：改任何键或记录的形状都必须升 STATE_V，再改本用例'
@@ -532,7 +532,8 @@ class StateFiles(fixtures.Base):
         self.assertEqual(self.t.STATE_V, 16, why)
         self.assertEqual(set(big), {'v', 'files', 'in', 'out', 'cw', 'cr', 'unknown_reads', 'comp', 'msgs', 'nameless',
                                     'trk', 'ledger_db', 'sum'}, why)
-        self.assertEqual(set(vol), {'of', 'trk', 'turn', 'qraw', 'day_verify', 'verify', 'sum'}, why)
+        self.assertEqual(set(vol), {'of', 'trk', 'turn', 'qraw', 'start', 'at', 'parked', 'day_verify', 'verify', 'sum'}, why)
+        self.assertEqual([set(p) for p in vol['parked']], [{'trk', 'turn', 'qraw', 'start', 'at'}], why)
         self.assertEqual({frozenset(fs) for fs in big['files'].values()},
                          {frozenset({'off', 'fp', 'file_id', 'blocks', 'end_mtime_ns'})}, why)
         self.assertEqual({mid: kinds(record) for mid, record in big['msgs'].items()}, {
