@@ -50,10 +50,12 @@ appear, the amount may include a duplicate as well as missing charges. A trailin
 
 The helper reads a single SQLite snapshot. It matches `session:<message.id>` in
 the current session first. Remaining successful proxy entries pair with messages
-in chronological order, at most once each, within ten minutes and with identical
-input, output, cache read and cache write counts. Another session cannot settle
-this session's usage. A plausible entry without a session ID leaves the estimate
-in place and adds `?`. Matching by time and token counts remains a heuristic.
+in chronological order, at most once each, with identical input, output, cache
+read and cache write counts. An entry may be up to ten minutes older than the
+message's first block, or up to an hour newer: it is written when the response
+ends. Another session cannot settle this session's usage. A plausible entry
+without a session ID leaves the estimate in place and adds `?`. Matching by time
+and token counts remains a heuristic.
 Totals can differ from CC Switch. Each refresh rechecks matches so a delayed or
 removed entry can change the amount. The 30-day cutoff applies to estimated
 usage with a known date. A missing timestamp cannot establish a local date.

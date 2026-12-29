@@ -269,6 +269,16 @@ class Accounting(fixtures.Base):
         out = self.read_turn('b')
         self.assertGreater(float(out['turn']), 5)                       # 补全的 400000 输出 ≈ $10
 
+    def test_long_stream_matches_the_bill_written_at_its_end(self):
+        """一条响应可以流十几分钟：消息的时刻是首块的，账本行写在结束时。同一笔不能各算一次；晚一小时以上的不认。"""
+        for late, cost in ((1400, '0.5000'), (3500, '0.5000'), (3700, '0.5100')):
+            with self.subTest(late=late):
+                self.write('a.jsonl', [self.row('m', age=4000)])
+                self.query('delete from proxy_request_logs')
+                self.proxy('r', age=4000 - late, amount='0.5')
+                out = self.read()
+                self.assertEqual((out['rcost'], 'runcertain' in out), (cost, False))
+
     def test_estimate_replaced_by_a_cheaper_bill_lowers_the_turn(self):
         """账本行取代尾部估算时会话金额会回落（供应商倍率小于 1）：改的是本轮的账，本轮花费跟着降，不能比整个会话还贵。"""
         self.read_turn('a')                                                 # 空会话：从 0 起算

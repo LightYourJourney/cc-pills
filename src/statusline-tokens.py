@@ -31,7 +31,7 @@
      本脚本只给它用量：当前会话的，和当天各份日志的。
      仅在手动回退模式，中转站会话花费 =【CC Switch 账本】+【尚未入账的尾部】。
      只读取本会话 Claude 账单。先按 session:<message.id> 匹配，再将成功代理请求与
-     四种 token 相同且时间相差不超过 10 分钟的消息按时间顺序一对一匹配。
+     四种 token 相同、时间比消息首块早不超过 10 分钟且晚不超过 1 小时的消息按时间顺序一对一匹配。
      缺少会话归属的候选不抵扣，标 ?。每轮重放最近 30 天的候选，允许迟到账单和删除。
      未入账尾部用 Decimal 按价格表自算（1h 写入按 5m 价格 ×1.6）。与上游用量页可有差异。
      今日分三个口径（2026-10-29 与 CC Switch 4.0.21 check_provider_limits 对齐）：
@@ -162,6 +162,7 @@ MODEL_MAX = 1024              # 限制查价候选展开和 SQLite LIKE 模式�
 FP_BYTES = 64                 # 尾部指纹字节数（约束 6）
 STATE_V = 16                  # 断点的形状版本。读入不逐字段校验：改任何键或记录的形状都必须升它
 PROXY_DEDUP_WINDOW = 600      # 与 CC Switch SESSION_PROXY_DEDUP_WINDOW_SECONDS 一致
+PROXY_STREAM_MAX = 3600       # 账本行写在响应结束时，消息的时刻是首块的：一条响应流多久还认得出是同一笔
 TAIL_AGE = 30 * 86400         # 仅约束自算尾部。已入账的明细照常计入。
 
 # 各追踪器：(EWMA 半衰期秒, 预热秒)
@@ -1342,7 +1343,7 @@ def reconcile(ledger, sid, usages):
         for ts, mid in sorted(messages):
             if mid in exact:
                 continue
-            low, high = ts - PROXY_DEDUP_WINDOW, ts + PROXY_DEDUP_WINDOW
+            low, high = ts - PROXY_DEDUP_WINDOW, ts + PROXY_STREAM_MAX
             for queue in (known, loose):
                 while queue and queue[0] < low:
                     queue.popleft()
