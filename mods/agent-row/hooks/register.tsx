@@ -10,12 +10,13 @@
 // 先把各段（文字, 样式）算好，最后才 paint 成转义序列，dw / cut 从不看到转义。
 //
 // 宽度按显示宽度算（1、2 字节 UTF-8 字符各占 1 列，3/4 字节占 2 列，已知按 1 列显示的
-// 3 字节符号除外）——与 statusline-command.sh 的 dw() 同一模型。`columns` 由面板实测。
+// 3 字节符号除外）——与 statusline-command.sh 的 dw() 同一模型。`columns` 是引擎量出的顶层行宽度，
+// 嵌套行的连接符每层再占 2 列，要自己减掉。
 //
 // 速率不用 tokenSamples：文档只说「约五秒一次」，换算成每秒要假设间隔，违背「不显示
 // 推算值」的原则。改为本模块自己记 tokenCount 上次「变化」的（时刻, 读数），两个变化点
 // 之间求差。基线不能按「上次被问到的时刻」推进：引擎约 5 秒才读一次 tokenCount，而同一行
-// 会因 label / rowIds / 状态变化被多次询问，读数没变就挪基线，下一次读数到来时 5 秒的
+// 会因 label / rowIds / 状态变化与定时重画被多次询问，读数没变就挪基线，下一次读数到来时 5 秒的
 // 增量会被算进 1–3 秒里（实测偏高 2–5 倍）。
 
 import { adaptAgentInfo } from './agent-info.ts'
@@ -100,6 +101,14 @@ export function dfmt(sec: number): string {
 
 const RATE_HOLD = 10_000   // 读数不再变化后，上一段速率最多再显示这么久（毫秒）
 
+// 有行在显示时长时，隔这么久要求宿主重画一次：宿主只在行的属性变化时重新询问，读数停住后时长与
+// 过期的速率都会停在旧画面上。与宿主读 tokenCount 的间隔一样取 5 秒：时长最多落后这么久，重画也
+// 不比宿主自己的刷新更密。
+const REPAINT_MS = 5000
+
+const INDENT = 2        // 嵌套行的连接符每层占的列数
+const MAX_DEPTH = 16    // 沿 parentId 数层数的上限：坏数据成环时也数得完
+
 const STALE_MS = 3_600_000   // 条目超过这么久没更新就在扫描时删掉
 const SWEEP_EVERY = 60_000   // 距上次扫描满这么久才再扫一次，免得每次渲染都遍历
 
@@ -118,8 +127,15 @@ export const register: Register = on => {
   // 每行的速率基线：tokenCount 上次变化的（时刻, 读数）与那一段算出的速率。
   // 模块变量随重载清零，最多丢一段速率。
   const seen = new Map<string, { t: number; k: number; r: number | null }>()
+  // 每行由哪一行派生（主循环派生的为 null）：hook 只拿得到本行的 parentId，数层数要靠别的行记下的。
+  const parents = new Map<string, { t: number; up: string | null }>()
 
   let lastSweep = -Infinity
+  let repaintPending = false   // 已经排了一次重画、还没到点：全部行共用这一个
+
+  // 一行上面有几层：从它的 parentId 往上数，祖先行还没画过时会少算，下一次重画补上。
+  const depthOf = (up: string | null, room: number): number =>
+    up === null || room === 0 ? 0 : 1 + depthOf(parents.get(up)?.up ?? null, room - 1)
 
   on('ui.render', { component: 'AgentRow' }, async ($, e, next) => {
     const p = e.props
@@ -129,8 +145,12 @@ export const register: Register = on => {
     if (now - lastSweep >= SWEEP_EVERY || now < lastSweep) {
       lastSweep = now
       sweepStale(seen, now)
+      sweepStale(parents, now)
     }
-    const { id, st, live, tokens, windowSize, started, model, effort, desc, cols } = adaptAgentInfo(p)
+    const { id, parentId, st, live, tokens, windowSize, started, model, effort, desc, cols: topCols } = adaptAgentInfo(p)
+
+    if (id !== null) parents.set(id, { t: now, up: parentId })
+    const cols = Math.max(1, topCols - INDENT * depthOf(parentId, MAX_DEPTH))
 
     // ── 速率：两个读数变化点之间求差（间隔 ≥1 s 且 <600 s、读数增加、≥1 tok/s 才显示）──
     let rate: number | null = null
@@ -178,6 +198,13 @@ export const register: Register = on => {
       ctx = [['ctx ', 'green'], [`剩${left}%${left < 20 ? '⚠' : ''}`, left < 10 ? 'redBold' : left < 30 ? 'yellow' : 'sub']]
     }
     const duration: Span[] = live && started !== null && started > 1e12 ? [[dfmt((now - started) / 1000), 'sub']] : []
+    if (duration.length && !repaintPending) {
+      repaintPending = true
+      $.clock.after(REPAINT_MS, () => {
+        repaintPending = false
+        $.ui.invalidate('ui.render')
+      })
+    }
 
     // 只有 running / 空状态不加标签，pending / waiting 仍为活跃态但带状态。
     let tagText = st !== '' && st !== 'running' ? `[${st}]` : ''
@@ -225,7 +252,8 @@ export const register: Register = on => {
     // body 为空串等于「隐藏该行」：什么都没有可显示时原样放行，让引擎画自己的行
     if (!body) return next(e)
 
-    // label 交给正文：否则引擎会在行首再画一遍同名摘要
-    return next({ ...e, props: { ...p, body, label: '' } })
+    // label 交给正文：否则引擎会在行首再画一遍同名摘要。手机端例外：它保留自己的行、把 body 画在
+    // 下面，改过的 label 会显示在那一行里，清空就没了名字（按类型声明，未在真机上看过）。
+    return next({ ...e, props: e.surface === 'mobile' ? { ...p, body } : { ...p, body, label: '' } })
   })
 }
