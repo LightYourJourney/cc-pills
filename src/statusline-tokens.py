@@ -5,6 +5,8 @@
       statusline-tokens.py --provider-state <cc-switch.db>   诊断探针，见 provider_probe
   cost=<美元>            stdin cost.total_cost_usd（订阅模式的等价价值；中转站无账本时的回落）
   pid=<提问 ID>          stdin prompt_id（只收 [A-Za-z0-9_-]{1,64}，否则按没有；本轮花费的切换依据，见 2）
+  start=<时刻>           Claude Code 进程的启动时刻（epoch 秒，由 stdin cost.total_duration_ms 倒推）；同一会话开在几个终端里
+                         时靠它分辨读数是谁的（见 enter_process），没有就一律当同一个进程
   q5=<已用%>,<resets_at>  5 小时额度（rate_limits.five_hour）；本会话的 5h 窗口已过期时传 q5=expired（见 7）
   q7=<已用%>,<resets_at>  7 天额度（rate_limits.seven_day）
   sp=<已用%>,<resets_at>,<period>  网关花费限额（rate_limits.spend_limit；period = daily|weekly|monthly）
