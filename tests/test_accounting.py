@@ -269,6 +269,17 @@ class Accounting(fixtures.Base):
         out = self.read_turn('b')
         self.assertGreater(float(out['turn']), 5)                       # 补全的 400000 输出 ≈ $10
 
+    def test_estimate_replaced_by_a_cheaper_bill_lowers_the_turn(self):
+        """账本行取代尾部估算时会话金额会回落（供应商倍率小于 1）：改的是本轮的账，本轮花费跟着降，不能比整个会话还贵。"""
+        self.read_turn('a')                                                 # 空会话：从 0 起算
+        self.append(self.row())
+        out = self.read_turn('a')
+        self.assertEqual(out['turn'], out['rcost'])
+        self.assertGreater(float(out['turn']), 0.004)
+        self.proxy('r', amount='0.002')
+        out = self.read_turn('a')
+        self.assertEqual((out['turn'], out['rcost']), ('0.0020', '0.0020'))
+
     def test_overlapping_samples_do_not_count_a_billed_row_twice(self):
         """相邻采样区间重叠 TURN_LAG 秒：上次已计入的账本行不能再算新发生，否则同一轮里的历史补记会漏进本轮花费。"""
         self.append(self.row(age=1600))
@@ -1182,6 +1193,18 @@ class LocalAccounting(fixtures.Base):
             result = self.run_in_process('pid=b')
         self.assertEqual(result.get('rcost'), '8.1000')
         self.assertEqual(result.get('turn'), '0.1000')  # 只有新发生的 $0.10；两笔 $4 在采样区间之前，补记的那笔不算本轮
+
+    def test_completion_cheaper_than_its_first_block_lowers_the_turn(self):
+        """完成块的用量比首块少：首块已经计进本轮的金额跟着改低。"""
+        first, last = self.streaming_pair(int(time.time()), int(time.time()))
+        self.local()
+        with open(self.tp, 'a') as f:
+            f.write(last.replace('"end_turn"', 'null') + '\n')                  # 未完成，却报了 400000 输出
+        self.assertEqual(self.local('pid=a')['turn'], '8.0000')
+        with open(self.tp, 'a') as f:
+            f.write(first.replace('null', '"end_turn"') + '\n')
+        out = self.local('pid=a')
+        self.assertEqual((out['turn'], out['rcost']), ('0.00002', '4.00002'))
 
     def test_late_backfill_of_an_old_message_is_still_not_spend(self):
         first, last = self.streaming_pair(self.now - 4000, self.now - 3900)

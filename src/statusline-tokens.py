@@ -1461,7 +1461,8 @@ class Turn:
         第一帧已含首个响应的花费）。
       - 没有旧记录（金额口径变了也一样，旧记录作废）：当前没有提问 ID 就记下金额；有提问 ID 时只有当前金额
         为 0 才能以 0 为起点，否则本轮不显示、等下一次提问（中途接手的会话无法归属）。
-      - 金额回落（重启后重算）：起点随之平移，已算出的本轮花费不变。
+      - 金额回落：只有总额的来源（stdin，重启后重算）起点随之平移，已算出的本轮花费不变；带明细的来源（估算
+        被改低）起点不动，本轮花费跟着降。
       - 历史补记、调价（总额 − 本区间内新发生的，高于上次金额的部分）：平移起点，不算进本轮。
     本区间 = 上次采样时刻（取整秒）再往前 TURN_LAG 秒 → 现在，两端都含；第一次采样是现在往前 TURN_LAG 秒。
     日志行的时间戳早于落盘：不留余量，夹在上次读日志与上次采样之间的响应会被当成历史补记、漏出本轮。
@@ -1547,9 +1548,11 @@ class Turn:
         else:
             last = Decimal(rec['last'])
             base = None if rec['base'] is None else Decimal(rec['base'])
-            if total < last:                         # 重启后重算：起点跟着掉
+            if total < last:
                 if base is not None:
-                    base -= last - total
+                    # 只有总额（stdin）：重启后重算，起点跟着掉。带明细的：已计入的估算被改低（账本行取代了它、
+                    # 完成块比首块便宜），几乎总是本轮自己的消息，起点不动、本轮花费跟着降
+                    base = base - (last - total) if dated is None else min(base, total)
                 last = total
             if fresh is not None and (total - fresh) > last:       # 历史补记 / 调价
                 bump = (total - fresh) - last
