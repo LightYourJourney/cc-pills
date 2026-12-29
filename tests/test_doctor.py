@@ -660,7 +660,7 @@ class Doctor(unittest.TestCase):
     def test_subagent_installed_but_unconfigured_offers_both_routes(self):
         """面板脚本已装、settings 没配：修复建议要给两条路——已改用 mod（cc-pills-agent-row）的删掉
         $DEST/subagent-statusline.sh，继续用 bash 面板的才写 subagentStatusLine。只让人写键的话，
-        已装 mod 的人照做会画两行（README / DECISIONS 要求装 mod 后删脚本）。两条路都要真能变好。"""
+        已装 mod 的人照做就两个面板都启用了（README / DECISIONS 要求二选一）。两条路都要真能变好。"""
         self.sb.install(subagent=True, settings=False)
         main = {'type': 'command', 'command': f'bash {self.sb.dest}/statusline-command.sh'}
         self.sb.write_settings({'statusLine': main})
