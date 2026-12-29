@@ -72,7 +72,7 @@
 #   都没有 → 按订阅处理（订阅会话首个 API 响应之前还没有 rate_limits）。
 #   - 订阅：显示 $x——Claude Code 按标价估算的【等价价值】，订阅用户并不为它付费。
 #   - 中转站默认按 Transcript 与本地价格计算，日预算覆盖所有项目。缺价消息不猜价，
-#     今日统计不完整时隐藏预算与预测。网关限额与本地预算独立。
+#     今日统计不完整时隐藏预算与预测、今日金额带 ?。网关限额与本地预算独立。
 #   - 手动回退到 ccswitch：CC Switch 账本 + 尚未入账的尾部（实时），由 statusline-tokens.py 计算。
 #     账本与尾部按会话身份一对一核对，候选归属不明时标 ?。尾部按 CC Switch 的价格表
 #     与计价规则自算。有未计价消息（模型不在价格表）时显示「$x+」下限。另显示今日
@@ -82,8 +82,9 @@
 #     rollup），不含 '_session' 的会话日志与未入账尾部；供应商无法唯一确定时整项隐藏。
 #   - 拿不到 CC Switch 数据（未装 / 读库失败）：回落「$x*」（Claude Code 标价估算）。
 #   - 网关花费限额（rate_limits.spend_limit）：显示「今日 / 本周 / 本月 $已用/$限额」
-#     （无美元时显示百分比），按节奏告警；存在时优先于 CC Switch 的日限额。
-#   本地估算使用 ~ 前缀，含有尾部估算的合计单独标记。
+#     （无美元时显示百分比），按节奏告警；存在时优先于 CC Switch 的日限额：日限额的网关连今日金额一起
+#     替掉，周 / 月 / 周期不明时今日仍按「全库」显示。本地日预算与网关限额各自显示。
+#   本地估算使用 ~ 前缀；CC Switch 含有尾部估算的金额标「含估」。
 #
 # ⚠️ 估算值声明
 # -------------
@@ -1315,7 +1316,8 @@ tok_window 5 q5 "$q5" "$q5win" "${TK[q5reset]-}"
 tok_window 7 q7 "$q7" "${q7arg#*,}" "${TK[q7reset]-}"
 tok_window g sp "$sp" "${sparg#*,}" "${TK[spwindow]-}"
 tok_window b d "" "" ""                          # 日预算没有窗口标识，只看预测时刻
-# 日合计只属于采样那天：本地计价写 rend（当日结束时刻），CC Switch 只写 rdate；两个都没有按没过期
+# 日合计只属于采样那天：两个中转站来源都写 rend（当日结束时刻）；只有 rdate 的是还没写 rend 的版本
+# 留下的缓存。两个都没有按没过期
 if [[ ${TK[rend]-} =~ ^[0-9]{1,12}$ ]]; then
   (( now < 10#${TK[rend]} )) || STALE+=d
 elif [ -n "${TK[rdate]-}" ]; then
@@ -1924,6 +1926,20 @@ if [ "$MOTION" = on ] && [[ $p_turnat =~ ^[1-9][0-9]{0,11}$ ]]; then
   [ $((now - p_turnat)) -lt "$TURN_LIVE" ] && turnrole=LIVE
 fi
 if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
+  # 两个中转站来源给的是同一种账单（statusline-tokens.py 的 Bill），展示上的差别只在这个 case 里：
+  #   day_off 今日整项不显示    day_lim 对照它画日胶囊的限额（空 = 不对照）
+  #   cap_pre 日胶囊金额的前缀  day_pre / day_q 今日单独显示时的前缀与问号
+  day_off=0; day_lim=""; cap_pre=""; day_pre=""; day_q=""
+  case $r_source in
+    local*)   # 本地计价：估算带 ~；日预算与网关限额各管各的；今日不完整标 ?
+      day_lim=$r_limit
+      [ "$r_gest" = estimate ] && { cap_pre="~"; day_pre="~"; }
+      case $r_partial in day|both) day_q="?" ;; esac ;;
+    *)        # CC Switch：网关限额优先于供应商日限额，日网关连今日金额一起替掉；不对照限额时标「全库」
+      if [ -z "$sp" ]; then day_lim=$r_limit; elif [ "$spper" = daily ]; then day_off=1; fi
+      day_pre="全库 "; [ "$r_gest" = estimate ] && day_pre+="含估"
+      [ "$r_uncertain" = 1 ] && day_q="?" ;;
+  esac
   money "$r_cost"; c=$MONEY; [ -n "$c" ] && [ "${r_unpriced:-0}" -gt 0 ] 2>/dev/null && c="${c}+"
   [ -n "$c" ] && [ "$r_uncertain" = 1 ] && c="${c}?"
   if [ -n "$c" ]; then
@@ -1932,28 +1948,18 @@ if [ "$mode" = relay ] && [ -n "$r_cost" ]; then
   if [ "$r_partial" = unknown ] || [ "$r_partial" = both ]; then c=未定价; fi
   item cost usd ACC "$c"
   item turn usd "$turnrole" "${c:+$p_turn}"
-  # 网关与本地预算独立。手动回退时网关优先于供应商限额，日网关还会隐藏供应商今日金额。
-  if [ -n "$sp" ] && [ "$spper" = daily ] && [ "$COST_SOURCE" = ccswitch ]; then
+  if [ "$day_off" = 1 ]; then
     :
   elif [ -n "$r_today" ]; then
     if [ -n "$sp" ] && [ -n "$r_global" ]; then money "$r_global"; else money "$r_today"; fi
-    t1=$MONEY; money "$r_limit"
-    if [ -n "$t1" ] && [ "$r_gest" = estimate ] && [[ $r_source == local* ]]; then t1="~$t1"; fi
-    if [ -n "$t1" ] && [ -n "$MONEY" ] && { [ -z "$sp" ] || [[ $r_source == local* ]]; }; then
-      day_pct "$r_today" "$r_limit"
+    t1=$MONEY; money "$day_lim"
+    if [ -n "$t1" ] && [ -n "$MONEY" ]; then
+      day_pct "$r_today" "$day_lim"
       verdict day day "$DPCT" "$dlv" "$dout"
-      item day day "$PR" "${t1}/${MONEY}"
+      item day day "$PR" "${cap_pre}${t1}/${MONEY}"
       item dout day "$OR" "$OT" "!"
     else
-      if [[ $r_source == local* ]]; then
-        [ -n "$t1" ] && { [ "$r_partial" = day ] || [ "$r_partial" = both ]; } && t1="$t1?"
-      else
-        if [ -n "$t1" ]; then
-          [ "$r_uncertain" = 1 ] && t1="$t1?"
-          [ "$r_gest" = estimate ] && t1="含估$t1"
-          t1="全库 $t1"
-        fi
-      fi
+      [ -n "$t1" ] && t1="$day_pre$t1$day_q"
       item today usd SEC "$t1"
       case $r_alert in
         possible) item day day WARN "可能超支"; meter day day ""; NODROP[day]=1 ;;

@@ -43,8 +43,10 @@
      '_session' 是 CC Switch 给会话日志的哨兵（session_usage.rs），无法可靠归属供应商；
      上游的日限额检查同样不把它算进任何供应商。没有 / 多个 is_current 或限额值无效时
      隐藏日限额项与预测——未知不能当 0。供应商切换时 day 追踪器按 provider_id 重置。
-     本轮花费的记录按口径（ccswitch / stdin / 本地计价键，与 rsource 同一个词）分 ep；中转站模式下没追平或
-     读库失败时不再改喂 stdin 费用——两种口径的金额不能相减，口径一变就丢记录、等下一次提问。
+     三个计费来源（stdin 费用、本地计价、CC Switch 账本）对一次刷新各给一份同样形状的账单（Bill）：本轮花费、
+     日限额追踪器与缓存里中转站那组键只读账单，只有选哪个账单函数按来源分支。
+     本轮花费的记录按口径（账单的 source：ccswitch / stdin / 本地计价键，中转站的与 rsource 同一个词）分 ep；
+     中转站模式下没追平或读库失败时不改喂 stdin 费用——两种口径的金额不能相减，口径一变就丢记录、等下一次提问。
   5. 额度节奏（5h / 7d / 中转站日限额 / 网关花费限额）：速率取「窗口均速 = 已用 ÷ 窗口已过
      时长」与「近期速率 = 已用量的 EWMA 斜率」中的较大者（偏保守），得预计用完倒计时
      eta = 剩余额度 ÷ 速率；eta 超过距重置时长 left（重置前用不完）时视为没有 eta。
@@ -84,7 +86,8 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
   q5lv q5out / q7lv q7out / dlv dout / splv spout   5h、7d、中转站日限额、网关花费限额的等级与用完倒计时
   rcost 中转站会话花费    runpriced 未计价消息数    rtoday 中转站今日    rlimit 日限额
   rsource 计价来源与配置指纹    rpartial 当日不完整（day）、会话完全缺价（unknown）或两者（both）
-  rend 本地计价当日结束时刻（epoch）    ralert 本地预算告警（possible / reached）
+  rend 今日合计所属那天的结束时刻（epoch；本地计价按预算时区，CC Switch 按本机时区）
+  ralert 本地预算告警（possible / reached）
   rest 会话费用口径（estimate / ledger / mixed）    rgest 今日合计口径（estimate / ledger）
   rstate 本地计价状态（pending 计算中 / incomplete 今日不全 / error 计价异常）
   q5reset / q7reset 重置时刻（有效值：用了共享的 5h 窗口时是共享的）    spwindow 网关重置时刻/周期    rdate 今日费用所属的本地日期
@@ -882,11 +885,57 @@ def day_logs(st, day, scan_budget):
         yield source, state.messages(), state['nameless']
 
 
-def dated_changes(st, mids, quote):
+# ── 账单：一个计费来源对这次刷新的完整回答 ──────────────────────────────────
+# 拿不到的是 None；没有这个概念的来源也给 None / 0。
+#   source       'stdin' / 'ccswitch' / 本地计价键        total 会话花费（None = 没算成）
+#   unpriced     未定价的消息数                           uncertain 存疑的消息数
+#   basis        'estimate' / 'ledger' / 'mixed'；stdin 为 None（订阅不写中转站那组键）
+#   dated        带时间的花费，交给 Turn.settle（stdin 为 None）
+#   today_all    今日合计（本地：同类别；CC Switch：全库）   today / limit 与限额对照的分子与限额，两个同时有或同时没有
+#   today_basis  'estimate' / 'ledger'                     partial 今日不完整   unknown 会话里没有一条能计价
+#   alert        None / 'possible' / 'reached'             state None / 'pending' / 'incomplete' / 'error'
+#   day          (今天开始, 明天开始)                      tracker 日追踪器的 epoch（有 limit 时）
+Bill = namedtuple('Bill', 'source total unpriced uncertain basis dated today_all today limit today_basis '
+                          'partial unknown alert state day tracker',
+                  defaults=(None, 0, 0, None, None, None, None, None, None, False, False, None, None, None, None))
+
+
+def stdin_bill(cost):
+    """订阅：Claude Code 按标价估算的会话费用（stdin），只有总额。"""
+    return Bill('stdin', Decimal(str(cost)))
+
+
+def bill_fields(bill, now):
+    """账单 → 缓存里中转站那组键（见文件头「各键」）。订阅的账单一个都不写：渲染侧靠没有 rcost / rsource
+    认订阅写的缓存。"""
+    if bill.total is None:                     # 本地计价出错：只交代来源与状态
+        return {'rsource': bill.source, 'rstate': bill.state}
+    if bill.basis is None:
+        return {}
+    d = {'rsource': bill.source, 'rcost': ledger_amount(bill.total), 'runpriced': str(bill.unpriced),
+         'rest': bill.basis, 'rgest': bill.today_basis,
+         'rdate': time.strftime('%Y%m%d', time.localtime(now)), 'rend': str(int(bill.day[1]))}
+    # rtoday：有限额时是与它对照的分子，否则是今日合计
+    for key, amount in (('rtoday', bill.today if bill.limit is not None else bill.today_all),
+                        ('rglobal', bill.today_all), ('rlimit', bill.limit)):
+        if amount is not None:
+            d[key] = ledger_amount(amount)
+    if bill.uncertain:
+        d['runcertain'] = '1'
+    if bill.partial or bill.unknown:
+        d['rpartial'] = 'both' if bill.partial and bill.unknown else 'unknown' if bill.unknown else 'day'
+    if bill.state:
+        d['rstate'] = bill.state
+    if bill.alert:
+        d['ralert'] = bill.alert
+    return d
+
+
+def dated_changes(turn, mids, quote):
     """本轮记录里 mids（计进了总额的消息）的变动按 quote 计价 → Turn.settle 的 dated。
     改前、改后有一个查不到价格的变动跳过；没有记录、没有用量按 0：零用量块多半没有模型名、查不到价，不能因此丢掉这笔。"""
     dated = []
-    for mid, stamp, before, after in Turn(st).changes():
+    for mid, stamp, before, after in turn.changes():
         if mid in mids:
             old, new = (Decimal(0) if u is None or not u.used else quote(u) for u in (before, after))
             if old is not None and new is not None:
@@ -894,7 +943,7 @@ def dated_changes(st, mids, quote):
     return dated
 
 
-def local_ledger(st, book, budget, scan_budget):
+def local_ledger(st, turn, book, source, budget, scan_budget):
     total = Decimal(0)
     unpriced, counted = len(st['nameless']), set()
     uncertain = 0
@@ -910,7 +959,7 @@ def local_ledger(st, book, budget, scan_budget):
         uncertain += unsure or estimated_price
         counted.add(u.mid)
         total += amount
-    dated = dated_changes(st, counted, lambda u: book.quote(u)[0])
+    dated = dated_changes(turn, counted, lambda u: book.quote(u)[0])
     # projects 本身是链接时不枚举（可能是别的配置目录的日志），今日合计因此可能偏低：标不完整，不静默少算
     today = book.today(day_logs(st, book.day, scan_budget), st.messages(main=True), os.path.islink(projects_root()))
     alert = None
@@ -918,21 +967,29 @@ def local_ledger(st, book, budget, scan_budget):
         if budget and today.amount is not None and today.amount >= budget:
             alert = 'reached' if today.reliable >= budget else 'possible'
         budget = None
-    return dict(cost=total, dated=dated, uncertain=bool(uncertain), uncertain_n=uncertain, unpriced=unpriced,
-                today_global=today.amount, today_cur=today.amount if budget else None, limit=budget,
-                provider_id='local', unknown=bool(unpriced and not counted), partial=today.partial, alert=alert,
-                state=today.state, category=today.category)
+    # 今日按类别汇总时，类别变了就是另一个总体：epoch 带上类别，不把两类的差额当增速
+    tracker = f'{int(book.day[0])}:{source}' + (f':{today.category}' if today.category else '')
+    return Bill(source, total, unpriced=unpriced, uncertain=uncertain, basis='estimate', dated=dated,
+                today_all=today.amount, today=today.amount if budget else None, limit=budget,
+                today_basis='estimate', partial=today.partial, unknown=bool(unpriced and not counted),
+                alert=alert, state=today.state, day=book.day, tracker=tracker if budget else None)
 
 
 def history_module():
     return runpy.run_path(os.path.join(os.path.dirname(__file__), 'statusline-history.py'))
 
 
-def local_accounting(st, now, kv, scan_budget):
-    root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
-    with history_module()['books'](root, Path(TMP), now, kv.get('zone'), kv.get('prices', ''),
-                                   kv.get('dated', '')) as book:
-        return local_ledger(st, book, _limit_usd(kv.get('budget')), scan_budget), book.day
+def local_bill(st, turn, now, kv, scan_budget):
+    """本地计价的账单。本地账读写出错也是一份账单：没有总额，state='error'。"""
+    source = kv['local']
+    try:
+        root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
+        with history_module()['books'](root, Path(TMP), now, kv.get('zone'), kv.get('prices', ''),
+                                       kv.get('dated', '')) as book:
+            return local_ledger(st, turn, book, source, _limit_usd(kv.get('budget')), scan_budget)
+    except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError,
+            ImportError, AttributeError, RecursionError):
+        return Bill(source, state='error')
 
 
 # ── CC Switch 查价（移植自 usage_stats.rs find_model_pricing_row）──────────
@@ -974,7 +1031,7 @@ def pricing_candidates(model):
             queue.append(c[:-11])
         base, _, suf = c.rpartition('-')
         # isascii 必须在 int() 之前判：² / ① 的 isdigit() 也为真，int('²²') 抛 ValueError，
-        # 整轮 relay_ledger 被吞、账本字段全消失（且每轮复发）
+        # 整份账单被吞、账本字段全消失（且每轮复发）
         if base and suf.isascii() and suf.isdigit() \
                 and (len(suf) == 8 or (len(suf) == 6 and 1 <= int(suf[2:4]) <= 12
                                        and 1 <= int(suf[4:6]) <= 31)):
@@ -1258,14 +1315,18 @@ def reconcile(ledger, sid, usages):
     return tail, uncertain
 
 
-def relay_ledger(db, sid, st, now, midnight, next_midnight):
-    """只读快照内计算会话和本地今日金额。"""
-    with CCSwitchLedger.open(db) as ledger:
-        return aggregate_ledger(ledger, sid, st, now, midnight, next_midnight)
+def ccswitch_bill(db, sid, st, turn, now):
+    """CC Switch 账本的账单，在一个只读快照里算；读不了库时没有账单。"""
+    try:
+        with CCSwitchLedger.open(db) as ledger:
+            return aggregate_ledger(ledger, sid, st, turn, now)
+    except Exception:
+        return None
 
 
-def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
+def aggregate_ledger(ledger, sid, st, turn, now):
     """账本提供候选、会话明细、估价、当前限额和当日合计。对账结果不存盘，每轮重放。"""
+    midnight, next_midnight = day_bounds(now)
     horizon = now - TAIL_AGE
     usages = {u.mid: u for u in st.messages() if u.used and (u.stamp is None or u.stamp >= horizon)}
     tail, uncertain = reconcile(ledger, sid, usages)
@@ -1288,27 +1349,18 @@ def aggregate_ledger(ledger, sid, st, now, midnight, next_midnight):
         counted.add(mid)
         if u.stamp is not None and midnight <= u.stamp < next_midnight:
             tail_today += c
-    dated += dated_changes(st, counted, ledger.estimate)
+    dated += dated_changes(turn, counted, ledger.estimate)
     day = time.strftime('%Y-%m-%d', time.localtime(now))
     pid, lim = ledger.current_provider()
     today_global, cur = ledger.today_totals(pid if lim is not None else None,
                                             midnight, next_midnight, day, tail_today)
     if lim is not None and cur is None:
         pid, lim = None, None
-    total = _ledger_sum(cost)
-    return {
-        'cost': total,
-        'estimate': bool(counted),
-        'estimated_today': bool(tail_today),
-        'dated': dated,
-        'uncertain': bool(uncertain),
-        'uncertain_n': uncertain,
-        'unpriced': int(unpriced),
-        'today_global': today_global,
-        'today_cur': cur,
-        'limit': lim,
-        'provider_id': pid,
-    }
+    # 供应商切换 = 新窗口：epoch 带上 provider_id，避免把两家的速率混在一起
+    return Bill('ccswitch', _ledger_sum(cost), unpriced=unpriced, uncertain=uncertain,
+                basis='mixed' if counted else 'ledger', dated=dated, today_all=today_global, today=cur, limit=lim,
+                today_basis='estimate' if tail_today else 'ledger', day=(midnight, next_midnight),
+                tracker=None if lim is None else f'{int(midnight)}:{pid}')
 
 
 def track(st, key, value, now, epoch=None):
@@ -1947,41 +1999,31 @@ def main():
             break
 
     now = time.time()
-    midnight, next_midnight = day_bounds(now)
-    relay = None
     data_root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
-    if (not local or not caught_up) and (data_root / 'today.json').exists():
-        try:
-            history_module()['manage'](data_root, Path(TMP), 'expire')
-        except (OSError, ValueError, KeyError, TypeError, IndexError, ImportError, RecursionError):
-            pass
+    turn, spent, bill = Turn(st), None, None
+    # 按来源分支的只有这一处：挑账单函数。本地计价与 CC Switch 要等日志追平；订阅没追平也给账单，本轮花费
+    # 照常记下金额（下一问的起点才对）。设了中转站而拿不到账单时不回落到 stdin 费用——口径不同。
     if local and caught_up:
-        try:
-            relay, (midnight, next_midnight) = local_accounting(st, now, kv, scan_budget)
-        except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError,
-                ImportError, AttributeError, RecursionError):
-            relay = None
-    elif db and caught_up:
-        try:
-            relay = relay_ledger(db, sid, st, now, midnight, next_midnight)
-        except Exception:
-            relay = None
+        bill = local_bill(st, turn, now, kv, scan_budget)
+    else:
+        if (data_root / 'today.json').exists():      # 这一轮不开本地账：过期的当日留存在这里清
+            try:
+                history_module()['manage'](data_root, Path(TMP), 'expire')
+            except (OSError, ValueError, KeyError, TypeError, IndexError, ImportError, RecursionError):
+                pass
+        if db and caught_up:
+            bill = ccswitch_bill(db, sid, st, turn, now)
+        elif not (relay_path or local) and cost is not None:
+            bill = stdin_bill(cost)
     pid = kv.get('pid')
     pid = pid if pid and TURN_ID.fullmatch(pid) else None
-    turn, spent = Turn(st), None               # 本轮花费；没有可信的差额就不输出
-    if relay:
-        source = local or 'ccswitch'           # 金额口径：本轮花费与 rsource 用同一个词
-        spent = turn.settle(pid, source, now, relay['cost'], relay['dated'], relay['unpriced'], relay['uncertain_n'])
-        if local and relay['partial']:
+    if bill:
+        if bill.total is not None:                   # 本轮花费：没有可信的差额就不输出
+            spent = turn.settle(pid, bill.source, now, bill.total, bill.dated, bill.unpriced, bill.uncertain)
+        if bill.partial:
             st['trk'].pop('day', None)
-        if relay['limit'] is not None and relay['today_cur'] is not None:
-            # 供应商切换 = 新窗口：epoch 带上 provider_id，避免把两家的速率混在一起
-            # 今日按类别汇总时，类别变了就是另一个总体：epoch 带上类别，不把两类的差额当增速
-            track(st, 'day', float(relay['today_cur']), now,
-                  epoch=f"{int(midnight)}:{local or relay['provider_id']}"
-                        + (f":{relay['category']}" if relay.get('category') else ''))
-    elif cost is not None and not (relay_path or local):          # 中转站模式下不改喂 stdin 费用（口径不同）
-        spent = turn.settle(pid, 'stdin', now, Decimal(str(cost)))
+        if bill.limit is not None:
+            track(st, 'day', float(bill.today), now, epoch=bill.tracker)
     spv = kv.get('sp', '').split(',')
     sp = None
     if len(spv) == 3 and spv[2] in SP_WINDOW:
@@ -2012,41 +2054,14 @@ def main():
     for k in ('q5', 'q7'):                       # 本会话本轮见到的 raw：渲染侧据此判断 stdin 是否比缓存新
         if quota_pair(kv.get(k)) and QUOTA_RAW.fullmatch(kv[k].strip()):
             d[k + 'raw'] = kv[k].strip()
-    if relay and relay['limit'] is not None and relay['today_cur'] is not None:
-        used, cap = relay['today_cur'], relay['limit']
+    if bill and bill.limit is not None:
+        midnight, next_midnight = bill.day
         # 窗口均速 = 供应商今日已用 ÷ 自零点以来时长（文档 5）。近期速率只用 day 追踪器，不并会话费用：
         # 它可能来自其它供应商或 '_session'，与当前供应商限额不是同一总体
-        d['dlv'], d['dout'] = window_pace(st, 'day', used, cap, next_midnight - now, now - midnight,
+        d['dlv'], d['dout'] = window_pace(st, 'day', bill.today, bill.limit, next_midnight - now, now - midnight,
                                           1800, True, now, th, d)
-    else:
-        d['dlv'] = d['dout'] = '-'
-    d['rdate'] = time.strftime('%Y%m%d', time.localtime(now)) if relay else '-'
-    d['rglobal'] = ledger_amount(relay['today_global']) if relay and relay['today_global'] is not None else '-'
-    d['runcertain'] = '1' if relay and relay['uncertain'] else '-'
-    if relay:
-        d['rsource'] = source
-        d['rest'] = 'estimate' if local else ('mixed' if relay['estimate'] else 'ledger')
-        d['rgest'] = 'estimate' if local or relay['estimated_today'] else 'ledger'
-        if local:
-            if relay['state']:
-                d['rstate'] = relay['state']
-            d['rend'] = str(int(next_midnight))
-            if relay.get('alert'):
-                d['ralert'] = relay['alert']
-        if relay.get('partial'):
-            d['rpartial'] = 'day'
-        if relay.get('unknown'):
-            d['rpartial'] = 'both' if relay.get('partial') else 'unknown'
-        d['rcost'], d['runpriced'] = ledger_amount(relay['cost']), str(relay['unpriced'])
-        cur_ok = relay['limit'] is not None and relay['today_cur'] is not None
-        shown = relay['today_cur'] if cur_ok else relay['today_global']
-        d['rtoday'] = ledger_amount(shown) if shown is not None else '-'
-        d['rlimit'] = ledger_amount(relay['limit']) if relay['limit'] is not None else '-'
-    else:
-        d['rcost'] = d['runpriced'] = d['rtoday'] = d['rlimit'] = '-'
-        if local:
-            d['rstate'] = 'error'
-            d['rsource'] = local
+    if bill:
+        d.update(bill_fields(bill, now))
     tin = st['in'] + st['cw'] + st['cr']
     read, known, partial = hit_totals(st)
     if known:

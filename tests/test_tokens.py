@@ -757,7 +757,7 @@ class TurnSpend(Base):
         turn.saw('m', 1001, usage(7, 'priced'), usage(10, 'priced'))
         turn.saw('other', 1001, None, usage(50, 'priced'))     # 没计进总额的消息不交
         quote = lambda u: Decimal(u.out) if u.model == 'priced' else None
-        self.assertEqual(sum(d[2] for d in self.t.dated_changes(st, {'m'}, quote)), 6)
+        self.assertEqual(sum(d[2] for d in self.t.dated_changes(turn, {'m'}, quote)), 6)
 
     def test_rule9_unpriced_and_uncertain_messages_new_in_the_turn_hide_it(self):
         """本轮内新增的未定价 / 不确定消息：差额偏低，隐藏；会话里以前就有的不影响。"""
@@ -1336,7 +1336,7 @@ class Relay(Base):
 
     def test_model_ending_with_unicode_digits_does_not_break_ledger(self):
         """模型名以 Unicode 数字结尾（²、① 的 isdigit() 也为真）时不能走日期后缀分支：
-        随后 int('²²') 抛 ValueError，整轮 relay_ledger 被吞，rcost / rtoday / $h 全消失。"""
+        随后 int('²²') 抛 ValueError，整份账单被吞，rcost / rtoday / $h 全消失。"""
         now = int(time.time())
         db = self.make_db(now)
         o = json.loads(line('m1', 1000, 100, 'end_turn', ts=iso_utc(now - 60)))
@@ -1660,7 +1660,7 @@ class Relay(Base):
         self.t.sqlite3 = Shim()
         st = self.t.new_state()
         st.add(self.t.Usage('m1', True, 1, 1, 0, 0, 0, 'claude-opus-5-5', now - 60), True)
-        self.t.relay_ledger(db, 'r1', st, now, *self.t.day_bounds(now))
+        self.assertIsNotNone(self.t.ccswitch_bill(db, 'r1', st, self.t.Turn(st), now))
         selects = [i for i, q in enumerate(seen) if q.lstrip().upper().startswith('SELECT')]
         self.assertTrue(selects)
         self.assertTrue(seen[0].strip().upper().startswith('BEGIN'), seen[:2])
@@ -1929,9 +1929,10 @@ class DailyLimit(Base):
             c.set_trace_callback(queries.append)
             return c
 
+        st = self.t.new_state()
         with mock.patch.object(self.t.sqlite3, 'connect', trace):
-            result = self.t.relay_ledger(db, 'sess', self.t.new_state(), now, *self.t.day_bounds(now))
-        self.assertEqual((result['today_cur'], result['today_global']), (Decimal('5.005'), Decimal('42.005')))
+            bill = self.t.ccswitch_bill(db, 'sess', st, self.t.Turn(st), now)
+        self.assertEqual((bill.today, bill.today_all), (Decimal('5.005'), Decimal('42.005')))
         self.assertEqual(sum('created_at >=' in q for q in queries), 1, queries)
         self.assertEqual(sum('FROM usage_daily_rollups' in q for q in queries), 1, queries)
 
@@ -2082,25 +2083,26 @@ class DailyLimit(Base):
     def test_next_midnight_charges_do_not_consume_todays_budget(self):
         now = int(time.time())
         db = self.provider_db(now)
-        midnight, tomorrow = self.t.day_bounds(now)
+        tomorrow = self.t.day_bounds(now)[1]
         with contextlib.closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("insert into proxy_request_logs values('next','sess','B','claude','proxy',"
                          "200,?,0,0,0,0,'19')", (tomorrow,))
         st = self.t.new_state()
         st.add(self.t.Usage('pending', True, 1000, 100, 0, 0, 0, 'claude-opus-5-5', tomorrow), True)
-        result = self.t.relay_ledger(db, 'sess', st, now, midnight, tomorrow)
-        self.assertEqual(result['cost'], Decimal('24.0075'))
-        self.assertEqual(result['today_cur'], 5)
-        self.assertEqual(result['today_global'], 42)
+        bill = self.t.ccswitch_bill(db, 'sess', st, self.t.Turn(st), now)
+        self.assertEqual(bill.total, Decimal('24.0075'))
+        self.assertEqual(bill.today, 5)
+        self.assertEqual(bill.today_all, 42)
 
     def test_ledger_distinguishes_global_cur_unattr(self):
         """返回值必须同时保留三个口径，供展示层选择；unattr 不能悄悄并进 cur。"""
         now = int(time.time())
         db = self.provider_db(now)
-        r = self.t.relay_ledger(db, 'nobody', self.t.new_state(), now, *self.t.day_bounds(now))
-        self.assertAlmostEqual(r['today_global'], 42.0, places=6)
-        self.assertAlmostEqual(r['today_cur'], 5.0, places=6)
-        self.assertAlmostEqual(r['today_global'] - r['today_cur'], 37.0, places=6,
+        st = self.t.new_state()
+        bill = self.t.ccswitch_bill(db, 'nobody', st, self.t.Turn(st), now)
+        self.assertAlmostEqual(bill.today_all, 42, places=6)
+        self.assertAlmostEqual(bill.today, 5, places=6)
+        self.assertAlmostEqual(bill.today_all - bill.today, 37, places=6,
                                msg='不可归属 = 全局 - 当前供应商（其它供应商 + _session + 尾部）')
 
     def test_today_global_includes_daily_rollups(self):
@@ -2158,6 +2160,98 @@ class DailyLimit(Base):
             self.assertTrue(n.isdigit() and int(n) > 0, out)
             self.assertEqual(rest, want, kw)
         self.assertEqual(self.probe(os.path.join(self.d, 'nope.db')), '', '打不开的库应当无输出')
+
+
+class Bills(Base):
+    """三个计费来源对一次刷新给同一种账单（Bill）；本轮花费、日限额追踪器与缓存只认账单。"""
+
+    def test_every_source_answers_with_the_same_bill(self):
+        now = int(time.time())
+        midnight, tomorrow = self.t.day_bounds(now)
+        st = self.t.new_state()
+        st.add(self.t.Usage('m', True, 1000, 100, 0, 0, 0, 'claude-opus-5-5', now), True)
+        turn = self.t.Turn(st)
+
+        def local(**kv):
+            with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': os.path.join(self.d, 'cfg')}):
+                return self.t.local_bill(st, turn, now, dict(local='local', **kv), self.t.ScanBudget())
+
+        def ccswitch(**db):
+            return self.t.ccswitch_bill(DailyLimit.provider_db(self, now, **db), 'sess', st, turn, now)
+
+        bills = {'stdin': self.t.stdin_bill(12.5), 'local': local(), 'local+limit': local(budget='9.50'),
+                 'ccswitch': ccswitch(b_meta='{}'), 'ccswitch+limit': ccswitch()}
+        for name, bill in bills.items():
+            with self.subTest(name):
+                source, limited = name.split('+')[0], name.endswith('+limit')
+                self.assertIsInstance(bill, self.t.Bill)
+                self.assertEqual(bill.source, source)
+                self.assertIsInstance(bill.total, Decimal)
+                self.assertEqual((bill.limit is not None, bill.today is not None, bill.tracker is not None),
+                                 (limited,) * 3)
+                fields = self.t.bill_fields(bill, now)
+                if source == 'stdin':
+                    self.assertEqual((bill.basis, bill.dated, fields), (None, None, {}))
+                    continue
+                self.assertIn(bill.basis, ('estimate', 'ledger', 'mixed'))
+                self.assertIn(bill.today_basis, ('estimate', 'ledger'))
+                self.assertEqual(bill.day, (midnight, tomorrow))
+                self.assertTrue(all(len(entry) == 3 for entry in bill.dated))
+                shown = bill.today if limited else bill.today_all
+                self.assertEqual((fields['rsource'], fields['rend'], fields['rtoday']),
+                                 (source, str(int(tomorrow)), self.t.ledger_amount(shown)))
+        self.assertEqual((bills['ccswitch+limit'].today, bills['ccswitch+limit'].today_all, bills['ccswitch+limit'].limit),
+                         (5, Decimal('42.0075'), 50))
+        # 口径：本地计价都是估算；账本加上没入账的尾部是 mixed / estimate，只有账本行是 ledger
+        empty = self.t.new_state()
+        booked = self.t.ccswitch_bill(DailyLimit.provider_db(self, now), 'sess', empty, self.t.Turn(empty), now)
+        self.assertEqual([(b.basis, b.today_basis) for b in (bills['local'], bills['ccswitch'], booked)],
+                         [('estimate', 'estimate'), ('mixed', 'estimate'), ('ledger', 'ledger')])
+        # 读不了账本：本地计价仍给一份出错的账单，CC Switch 没有账单
+        broken = local(data=self.write('not-a-folder', ['x']))
+        self.assertEqual((broken.source, broken.total, broken.limit, broken.partial), ('local', None, None, False))
+        self.assertEqual(self.t.bill_fields(broken, now), {'rsource': 'local', 'rstate': 'error'})
+        self.assertIsNone(self.t.ccswitch_bill(self.write('not-a-db', ['x']), 'sess', st, turn, now))
+
+    def test_bill_fields(self):
+        now = int(time.time())
+        bill = self.t.Bill('local', Decimal('1.5'), basis='estimate', dated=[], today_all=Decimal(7),
+                           today_basis='estimate', day=(0, 86400.0))
+        base = dict(rsource='local', rcost='1.5000', runpriced='0', rtoday='7.0000', rglobal='7.0000',
+                    rest='estimate', rgest='estimate', rend='86400',
+                    rdate=time.strftime('%Y%m%d', time.localtime(now)))
+        cases = (
+            (dict(), dict()),
+            (dict(limit=Decimal(20), today=Decimal(5)), dict(rtoday='5.0000', rlimit='20.0000')),
+            (dict(limit=Decimal(20), today=Decimal(0)), dict(rtoday='0.0000', rlimit='20.0000')),
+            (dict(source='ccswitch', basis='mixed', today_basis='ledger'),
+             dict(rsource='ccswitch', rest='mixed', rgest='ledger')),
+            (dict(basis='ledger'), dict(rest='ledger')),
+            (dict(unpriced=2, uncertain=3), dict(runpriced='2', runcertain='1')),
+            (dict(partial=True), dict(rpartial='day')),
+            (dict(unknown=True), dict(rpartial='unknown')),
+            (dict(partial=True, unknown=True), dict(rpartial='both')),
+            (dict(alert='possible', state='pending'), dict(ralert='possible', rstate='pending')),
+            (dict(today_all=Decimal(0)), dict(rtoday='0.0000', rglobal='0.0000')),
+            (dict(today_all=None), dict(rtoday=None, rglobal=None)),
+        )
+        for change, expected in cases:
+            with self.subTest(change=change):
+                want = {k: v for k, v in dict(base, **expected).items() if v is not None}
+                self.assertEqual(self.t.bill_fields(bill._replace(**change), now), want)
+
+    def test_unfinished_scan_records_the_stdin_spend_but_never_for_a_relay(self):
+        """订阅的金额来自 stdin，日志没追平也记下（下一问的起点才对）；设了中转站时不拿它结算——口径不同。"""
+        tp = self.write('slow.jsonl', [line(f'm{i}', 1, 1, 'end_turn') for i in range(6)])
+        for sid, extra, recorded in (('sub', (), True), ('rel', ('relay=' + os.path.join(self.d, 'no.db'),), False),
+                                     ('loc', ('local=local',), False)):
+            with self.subTest(sid), mock.patch.object(self.t, 'MAX_CHUNK', 100), \
+                    mock.patch.object(self.t, 'TIME_BUDGET', 1e-9), mock.patch.object(self.t, 'emit') as emit, \
+                    mock.patch.object(sys, 'argv', ['tok', tp, sid, 'cost=3', 'pid=a', *extra]):
+                self.t.main()
+                emit.assert_not_called()
+                turn = self.state(sid).get('turn')
+                self.assertEqual(turn and (turn['ep'], Decimal(turn['last'])), ('stdin', 3) if recorded else None)
 
 
 class RawOut:

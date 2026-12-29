@@ -74,13 +74,13 @@ class SwitchSchema(test_tokens.Base):
                 state = self.t.new_state()
                 state.add(self.t.Usage('direct', True, 5, 6, 8, 7, 0, 'model', now), True)
                 state.add(self.t.Usage('tail', True, 100, 0, 0, 0, 0, 'model', now), True)
-                result = self.t.relay_ledger(db, 's', state, now, *self.t.day_bounds(now))
+                bill = self.t.ccswitch_bill(db, 's', state, self.t.Turn(state), now)
                 amount = Decimal('0.3001' if case['schema'] >= 23 else '0.2501')
                 rollup = Decimal('0.50' if case['schema'] >= 6 else '0')
-                self.assertEqual(result['cost'], amount)
-                self.assertEqual(result['today_global'], amount + rollup)
-                self.assertEqual(result['today_cur'], Decimal('0.25') + rollup)
-                self.assertEqual(result['limit'], Decimal(12))
+                self.assertEqual(bill.total, amount)
+                self.assertEqual(bill.today_all, amount + rollup)
+                self.assertEqual(bill.today, Decimal('0.25') + rollup)
+                self.assertEqual(bill.limit, Decimal(12))
                 self.assertEqual(Path(db).read_bytes(), before)
 
     def test_metadata_only_and_missing_pricing(self):
@@ -115,6 +115,6 @@ class AlternativeLedger(unittest.TestCase):
         state = t.new_state()
         for mid in ('a', 'b'):
             state.add(t.Usage(mid, True, 1, 2, 0, 0, 0, 'm', 100), True)
-        result = t.aggregate_ledger(Ledger(), 's', state, 100, 0, 86400)
-        self.assertEqual(result['cost'], Decimal('2.25'))
-        self.assertEqual(result['today_global'], Decimal('4.25'))
+        bill = t.aggregate_ledger(Ledger(), 's', state, t.Turn(state), 100)
+        self.assertEqual(bill.total, Decimal('2.25'))
+        self.assertEqual(bill.today_all, Decimal('4.25'))

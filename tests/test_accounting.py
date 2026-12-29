@@ -321,9 +321,10 @@ class Accounting(fixtures.Base):
                     local += amount
                     if pid == 'A':
                         provider += amount
-        result = self.t.relay_ledger(self.db, 'sess', self.t.new_state(), self.now, midnight, tomorrow)
-        for key, value in [('cost', session), ('today_global', local), ('today_cur', provider)]:
-            self.assertEqual(result[key], Decimal(value) / 10000)
+        st = self.t.new_state()
+        bill = self.t.ccswitch_bill(self.db, 'sess', st, self.t.Turn(st), self.now)
+        self.assertEqual((bill.total, bill.today_all, bill.today),
+                         tuple(Decimal(value) / 10000 for value in (session, local, provider)))
 
 
 class LocalAccounting(fixtures.Base):
@@ -387,6 +388,14 @@ class LocalAccounting(fixtures.Base):
                 self.assertEqual(result.get('ralert'), 'possible')
                 self.assertNotIn('rlimit', result)
                 self.assertNotIn('dout', result)
+
+    def test_partial_day_drops_the_day_rate_tracker(self):
+        """今日不完整时合计偏低：丢掉日限额的追踪器，补齐后的差额不当成增速。"""
+        self.local()
+        self.assertIn('day', self.state('test')['trk'])
+        self.write('cfg/projects/b/other.jsonl', [self.row('u', 'claude-unknown')])
+        self.assertEqual(self.local()['rpartial'], 'day')
+        self.assertNotIn('day', self.state('test')['trk'])
 
     def test_zero_completion_in_another_file_replaces_billable_partial_usage(self):
         self.write('cfg/projects/a/main.jsonl',

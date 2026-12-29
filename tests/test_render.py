@@ -1348,6 +1348,52 @@ class Semantics(unittest.TestCase):
                     self.assertIn('$8.00', o, f'{tok} {per}：今日金额被网关限额盖掉了')
                     self.assertNotIn('$8.00/$20.00', o, f'{tok} {per}：日限额项不该与网关限额并排')
 
+    def test_today_display_by_source_and_gateway(self):
+        """今日怎么显示只看来源与网关限额。期望值是费用那几个胶囊的全部文字（按屏幕次序）。"""
+        def spend(period):
+            return {'used_percentage': 47, 'used_usd': 23.4, 'limit_usd': 50, 'period': period}
+
+        def gate(label):
+            return f'{label} $23.40/$50.00'
+
+        def check(sb, period, label, tok, *want):
+            sb.write_tok('t1', rcost='4.20', **tok)
+            data = sb.stdin(spend=spend(period) if label else None)
+            out = strip(sb.render(data, 300, env={'ANTHROPIC_BASE_URL': 'https://gw.example'}))
+            pills = [p.strip() for p in re.findall('\ue0b6(.*?)\ue0b4', out)]
+            self.assertEqual(pills[3:-1], list(want), f'{period if label else "无网关限额"} {tok}')
+
+        gates = (('daily', 'UTC 今日'), ('weekly', '本周'), ('monthly', '本月'), (None, '限额'))
+        estimate = dict(rgest='estimate', runcertain='1')
+        with Sandbox() as sb:                                   # 本地计价：任何网关限额下写法都一样
+            for period, label in ((None, None),) + gates:
+                day = [gate(label)] if label else []
+                budget = dict(estimate, rtoday='17', rlimit='50', rpartial='day')
+                check(sb, period, label, budget, '$4.20?', ' '.join(['~$17.00/$50.00'] + day))
+                for partial, cost, mark in (('day', '$4.20', '?'), ('both', '未定价', '?'), ('unknown', '未定价', ''),
+                                            (None, '$4.20', '')):
+                    tok = dict(rtoday='21', rgest='estimate', **({'rpartial': partial} if partial else {}))
+                    check(sb, period, label, tok, f'{cost} ~$21.00{mark}', *day)
+                check(sb, period, label, dict(rtoday='21', rgest='ledger', runcertain='1'), '$4.20? $21.00', *day)
+                check(sb, period, label, dict(rtoday='21', rpartial='day', ralert='reached'),
+                      '$4.20 $21.00?', ' '.join(['已达预算'] + day))
+        with Sandbox(conf_extra='cost_source = ccswitch') as sb:
+            src = dict(rsource='ccswitch')
+            limit = dict(src, **estimate, rtoday='8', rglobal='33', rlimit='20', rpartial='day')
+            plain = dict(src, rtoday='8', rglobal='8', rgest='ledger', rpartial='day')
+            # 没有网关限额：有日限额时不带任何标记，否则「全库」
+            check(sb, None, None, limit, '$4.20?', '$8.00/$20.00')
+            check(sb, None, None, plain, '$4.20 全库 $8.00')
+            check(sb, None, None, dict(plain, **estimate), '$4.20? 全库 含估$8.00?')
+            # 日网关限额：今日整项不显示，状态文字也不显示
+            for tok in (limit, plain, dict(src, rstate='pending'), dict(src, rstate='incomplete'),
+                        dict(src, rstate='error')):
+                check(sb, 'daily', 'UTC 今日', tok, '$4.20?' if tok is limit else '$4.20', gate('UTC 今日'))
+            # 周 / 月 / 周期不明：全库金额（没有 rglobal 时用 rtoday），不对照供应商日限额
+            for period, label in gates[1:]:
+                check(sb, period, label, limit, '$4.20? 全库 含估$33.00?', gate(label))
+                check(sb, period, label, dict(src, rtoday='8', rlimit='20'), '$4.20 全库 $8.00', gate(label))
+
     def test_mode_detection(self):
         with Sandbox() as sb:
             o = strip(sb.render(sb.stdin()))
