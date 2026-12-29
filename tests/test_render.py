@@ -194,6 +194,18 @@ class WidthProperty(unittest.TestCase):
             self.assertIn('Claude Opus 5.5 (1M context)', o)
             self.assertIn('5h60%', o)
 
+    def test_backfill_tries_the_main_item_dropped_by_the_last_step(self):
+        """最后一步把主项连同附属项一起丢掉时，主项单独放得下就要回来：窄 1 到 7 列只该少一段「 +$1.84」。"""
+        with Sandbox(conf_extra='step = drop cost') as sb:
+            sb.write_tok('bl', turn='1.8400')
+            d = sb.stdin('bl')
+            full = width(sb.render(d, 400)) + SAFE
+            self.assertIn('$17.54 +$1.84', strip(sb.render(d, full)))
+            for c in (full - 1, full - len(' +$1.84')):
+                o = strip(sb.render(d, c))
+                self.assertIn('$17.54', o, f'C={c}')
+                self.assertNotIn('+$1.84', o, f'C={c}')
+
     # 附属项的文字自己不带标签（↺12m、out 3h、+$1.84、+275k）：主项不在时看不出它属于谁
     # （DECISIONS「信息项与降级」）。所以任何胶囊的第一项都不该是这种写法。
     DEPENDENT = re.compile(r'↺|out |!|用尽|\+')
