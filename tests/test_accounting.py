@@ -703,6 +703,58 @@ class LocalAccounting(fixtures.Base):
         row = ['claude-opus-5-5', 0, 0, 0, 1000000, 3000000, self.now, 0]
         self.assertEqual(self.quote(row), Decimal('8'))     # 按 1h 价算写入总数，5 分钟部分不能是负数
 
+    # 官方价目表逐行照抄（2026-12-29），不引用生产代码：输入、5 分钟写入、1 小时写入、缓存读取、输出，美元 / 百万 token
+    # https://platform.claude.com/docs/en/about-claude/pricing
+    OFFICIAL = '''
+        claude-fable-5-2    8     10     16    0.20  40
+        claude-mythos-5-2   8     10     16    0.20  40
+        claude-fable-5-1    10    12.50  20    0.25  50
+        claude-mythos-5-1   10    12.50  20    0.25  50
+        claude-fable-5      10    12.50  20    1     50
+        claude-mythos-5     10    12.50  20    1     50
+        claude-opus-5-6     4     5      8     0.20  20
+        claude-opus-5-5     4     5      8     0.20  20
+        claude-opus-5       5     6.25   10    0.50  25
+        claude-opus-4-8     5     6.25   10    0.50  25
+        claude-opus-4-7     5     6.25   10    0.50  25
+        claude-opus-4-6     5     6.25   10    0.50  25
+        claude-opus-4-5     5     6.25   10    0.50  25
+        claude-opus-4-1     15    18.75  30    1.50  75
+        claude-opus-4       15    18.75  30    1.50  75
+        claude-sonnet-5-6   2     2.50   4     0.10  10
+        claude-sonnet-5-5   2     2.50   4     0.10  10
+        claude-sonnet-5     2     2.50   4     0.20  10
+        claude-sonnet-4-6   3     3.75   6     0.30  15
+        claude-sonnet-4-5   3     3.75   6     0.30  15
+        claude-sonnet-4     3     3.75   6     0.30  15
+        claude-haiku-5-5    0.10  0.125  0.20  0.01  0.50
+        claude-haiku-4-5    1     1.25   2     0.10  5'''
+
+    def test_builtin_claude_prices_match_the_official_table(self):
+        module = runpy.run_path(HISTORY)
+        root = Path(tempfile.mkdtemp(dir=self.d))
+        n = 100000                                           # Haiku 5.5 超过它才按长上下文价
+        with module['books'](root, root / 'cache', self.now, 'UTC') as book:
+            def quote(model, *counts):                       # 输入、输出、缓存读、缓存写、其中 1 小时写
+                return book.quote(module['Row'](model, *counts, self.now, 0))
+
+            for line in self.OFFICIAL.strip().splitlines():
+                model, *prices = line.split()
+                with self.subTest(model):
+                    got = [quote(model, *counts) for counts in
+                           ((n, 0, 0, 0, 0), (0, 0, 0, n, 0), (0, 0, 0, n, n), (0, 0, n, 0, 0), (0, n, 0, 0, 0))]
+                    self.assertEqual(got, [(Decimal(price) / 10, False) for price in prices])
+            # Haiku 5.5 长上下文：0.50 + 2.50 + 0.05 + 0.625 + 1
+            self.assertEqual(quote('claude-haiku-5-5', *(10*n, 10*n, 10*n, 20*n, 10*n)), (Decimal('4.675'), False))
+
+    def test_each_builtin_table_counts_from_its_own_check_date(self):
+        """新型号单独成表：它在自己的核对日之前标存疑，早就核对过的型号不受影响。"""
+        before, after = calendar.timegm((2026, 12, 28, 15, 59, 59)), calendar.timegm((2026, 12, 28, 16, 0, 0))
+        for model, stamp, uncertain in (('claude-opus-5-6', before, True), ('claude-opus-5-6', after, False),
+                                        ('claude-opus-5-5', before, False)):
+            with self.subTest(model=model, stamp=stamp):
+                self.assertEqual(self.quote_full([model, 1000000, 0, 0, 0, 0, stamp, 0]), (Decimal(4), uncertain))
+
     def utc(self, day, clock):
         return calendar.timegm(time.strptime(f'2026-12-{day} {clock}', '%Y-%m-%d %H:%M:%S'))
 

@@ -15,9 +15,9 @@ incomplete，不导入那个脚本。
   prices 打印价格记录    clear-prices 清价格记录（保留预算时区）    clear-day 清当日留存    expire 清过了日界的当日留存
 
 价格与今日合计（裁定与沿革见 docs/DECISIONS.md，算法见 docs/ACCOUNTING.zh.md）：
-  内置价两张表：Claude（2026-12-14 核对）与 DeepSeek 官方价（2026-12-16 核对，UTC 工作日高峰 / 平时分价，见
-  DEEPSEEK_PRICES），各记各的核对日。自定义价优先，按首次检测到的时刻生效；找不到适用价时用最早可查的价并
-  标存疑，认不出模型名不猜。
+  内置价三张表：Claude（2026-12-14 核对）、之后的新型号（Opus 5.6 与 Sonnet 5.6，2026-12-29 核对）与 DeepSeek 官方价
+  （2026-12-16 核对，UTC 工作日高峰 / 平时分价，见 DEEPSEEK_PRICES），各记各的核对日。自定义价优先，按首次检测到的
+  时刻生效；找不到适用价时用最早可查的价并标存疑，认不出模型名不猜。
   今日只合计与当前会话同类别（Claude / 第三方）的消息，类别取主日志里最近一条有真实模型名的消息，取不到则
   全部合计；today.json 仍存全部消息（12-16 用户裁定）。同一消息的多份副本合并后只算一次，归首个事件那天；
   日志删掉后当天仍按留存计。
@@ -127,7 +127,11 @@ LOCAL_PRICES = {
     ) for model in models.split()
 }
 HAIKU_LONG = standard_price('0.50', '0.05')
-LOCAL_PRICES_DATE = '2026-12-14'   # 上表的核对日期，随表一起改
+LOCAL_PRICES_DATE = '2026-12-14'   # 上表的核对日期
+# 以后的新型号与改价各加一张表、记自己的核对日，不改旧表：旧消息仍按当时的价，不会变成存疑。
+# 下面两个型号 2026-12-29 核对；同日复核，上表各价没变。
+NEWER_PRICES = {'claude-opus-5-6': standard_price('4', '0.20'), 'claude-sonnet-5-6': standard_price('2', '0.10')}
+NEWER_PRICES_DATE = '2026-12-29'
 
 # DeepSeek 官方价，美元/百万 token，2026-12-16 核对：https://api-docs.deepseek.com/quick_start/pricing/
 # 单独成表、单独记核对日：Claude 价格没有重新核对，不能跟着改日期。官方没有单独的缓存写入价，
@@ -144,7 +148,7 @@ DEEPSEEK_PRICES = {
     'deepseek-v4-pro:peak': deepseek_price('1.32', '3.96', '0.044'),
 }
 DEEPSEEK_PRICES_DATE = '2026-12-16'
-EXTRA_CATALOG = ((DEEPSEEK_PRICES_DATE, DEEPSEEK_PRICES),)
+EXTRA_CATALOG = (DEEPSEEK_PRICES_DATE, DEEPSEEK_PRICES), (NEWER_PRICES_DATE, NEWER_PRICES)
 # 只认官方页列出的名字：Flash 的旧名（官方称由 V4.1 Flash 承接并按 Flash 价计费）与 Pro；
 # 末尾 [1m] 与 DeepSeek 的 -MMDD 日期后缀（-1214、-0813）之外不猜，不猜代理前缀与相似名称。
 DEEPSEEK_NAMES = {'deepseek-flash': 'deepseek-flash', 'deepseek-v4.1-flash': 'deepseek-flash',
