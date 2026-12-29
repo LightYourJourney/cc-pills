@@ -172,7 +172,7 @@ class Freshness(unittest.TestCase):
                 'splv': ('g', sub(splv='bad'), crit('61%')),
                 'spout': ('g', sub(spout='3h33m'), text('out 3h33m')),
                 'turn': ('sp', sub(turn='1.8400'), text('+$1.84')),
-                'turnat': ('sp', sub(box=moving, turn='1.8400', turnat=int(time.time())),
+                'turnat': ('sp', sub(box=moving, turn='1.8400', turnat=lambda: int(time.time())),   # 只亮几秒，写缓存时现取
                            lambda out, th: color_of(out, '+$1.84') == th['L_USD']),
                 'dlv': ('sdb', relay(**day), crit('$21.00/$50.00')),
                 'dout': ('sdb', relay(**day), text('out ')),          # 过期后旧的倒计时也不能留下
@@ -204,7 +204,8 @@ class Freshness(unittest.TestCase):
                 box = scene['box']
 
                 def frame(change):
-                    box.write_tok('own', **dict(identity, **dict(scene['cache'], **change)))
+                    cache = dict(identity, **dict(scene['cache'], **change))
+                    box.write_tok('own', **{k: v() if callable(v) else v for k, v in cache.items()})
                     out = box.render(box.stdin('own', **scene['stdin']), scene['cols'], env=scene['env'])
                     return out, shown(out, box.theme())
 

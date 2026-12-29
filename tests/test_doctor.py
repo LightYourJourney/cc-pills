@@ -1034,6 +1034,7 @@ class Doctor(unittest.TestCase):
         os.makedirs(b)
         self.sb.fake(b, 'stat', GNU_STAT.format(py=sys.executable))
         env = {'OSTYPE': 'linux-gnu', 'PATH': b + os.pathsep + BASE_PATH}
+        os.chown(self.sb.cache, -1, os.getgid())                 # macOS 的 /tmp 下新目录属 wheel 组，设不上 setgid 位
         for mode, want, shown in ((0o2700, 'PASS', '0700'), (0o2750, 'WARN', '目录权限 750，')):
             with self.subTest(mode=oct(mode)):
                 os.chmod(self.sb.cache, mode)
