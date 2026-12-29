@@ -810,8 +810,11 @@ class TurnSpend(Base):
         turn.saw('m', None, None, row)
         turn.saw('m', 1000, row, row._replace(stop=True))         # 计价内容没变
         self.assertEqual(list(turn.changes()), [])
-        turn.saw('m', 995, row, row._replace(out=2))
-        self.assertEqual(list(turn.changes()), [('m', 995, row, row._replace(out=2))])
+        # 计数没变、只补上模型名或首见时刻的也要记：单价取决于这两样
+        later = [row._replace(out=2), row._replace(model='y'), row._replace(stamp=999)]
+        for after in later:
+            turn.saw('m', 995, row, after)
+        self.assertEqual(list(turn.changes()), [('m', 995, row, after) for after in later])
 
     # ── 端到端：助手的命令行 ────────────────────────────────────────────────
 
@@ -1472,7 +1475,7 @@ class Relay(Base):
             self.assertEqual(out[IDX[key]], '1.23496')
 
     def test_large_per_million_price_has_finite_message_cost(self):
-        row = self.t.Row('m', 10**9, 0, 0, 0, 0, 0, 0)
+        row = self.t.Usage('m', True, 10**9, 0, 0, 0, 0, 'm', 0)
         self.assertAlmostEqual(self.t.msg_cost([1e300, 0, 0, 0], row) / Decimal('1e303'), 1)
 
     def test_nonfinite_tail_cost_hides_ledger_fields(self):
@@ -1744,7 +1747,7 @@ class Relay(Base):
         算成负花费，会话花费凭空变少。"""
         p = [5.0, 25.0, 0.5, 6.25]
         priced = lambda inp, out, cr, cw, cw1: self.t.msg_cost(
-            p, self.t.Row('claude-opus-5-5', inp, out, cr, cw, cw1, 0, 0))
+            p, self.t.Usage('m', True, inp, out, cw, cr, cw1, 'claude-opus-5-5', 0))
         self.assertAlmostEqual(priced(0, 0, 0, 1000000, 1000000), 10.0, places=6,
                                msg='1h 缓存写入应按 6.25 × 1.6 = $10/M')
         self.assertAlmostEqual(priced(0, 0, 0, 0, 0), 0.0, places=9)

@@ -26,10 +26,9 @@
      （口径是计价键）的会话金额。
      缓存里随 turn 写出 turnid：换提问后、下一次刷新前，渲染侧发现它与 stdin 的 prompt_id 不符就不显示。
   3. 主对话 compact 次数（主 transcript 的 system/compact_boundary 且非 sidechain）。
-  4. 默认对本会话去重用量按模型逐笔估价，本地自然日合计跨项目按消息 ID 去重。
-     内置价：Claude（2026-12-14 核对）与 DeepSeek 官方价（2026-12-16 核对，UTC 工作日高峰 / 平时分价，
-     见 DEEPSEEK_PRICES）。本地今日只合计与当前会话同类别（Claude / 第三方）的消息，类别取主日志里最近
-     一条有真实模型名的消息，取不到则全部合计；today.json 仍存全部消息（12-16 用户裁定，docs/DECISIONS.md）。
+  4. 默认对本会话去重用量按模型逐笔估价，本地自然日合计跨项目按消息 ID 去重，只合计与当前会话同类别
+     （Claude / 第三方）的消息。价格、名字规则、类别判断与当日留存都在 statusline-history.py（见其文件头），
+     本脚本只给它用量：当前会话的，和当天各份日志的。
      仅在手动回退模式，中转站会话花费 =【CC Switch 账本】+【尚未入账的尾部】。
      只读取本会话 Claude 账单。先按 session:<message.id> 匹配，再将成功代理请求与
      四种 token 相同且时间相差不超过 10 分钟的消息按时间顺序一对一匹配。
@@ -124,7 +123,6 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
      已缓冲的前几行照常刷出，bash 侧就拿半截输出覆盖了完整的旧缓存（12-10）。
 """
 from collections import defaultdict, deque, namedtuple
-from functools import lru_cache
 from itertools import chain
 from contextlib import contextmanager
 from datetime import datetime
@@ -397,10 +395,6 @@ def parse_ts(s):
 
 # Claude Code Transcript 适配层。字段缺失与明确为 0 必须保留到完整性判断。
 COMPACT = object()
-# today.json 里一条消息的 8 列，次序就是这个；从磁盘读回的行用 Row(*row) 取名字
-Row = namedtuple('Row', 'model inp out read write hour stamp incomplete')
-
-
 class Usage(namedtuple('Usage', 'mid stop inp out write read hour model stamp')):
     """一条消息的用量。没上报的计数是 None，明确上报的 0 是 0：完整性判断全靠这个区别。
     stamp 是 UTC 秒，未知为 None；model 未知为空串。"""
@@ -457,10 +451,6 @@ class Usage(namedtuple('Usage', 'mid stop inp out write read hour model stamp'))
         删掉日志以后也能与剩余副本比较。"""
         return [int(self.stop), self.out or 0, int(not self.incomplete), int(bool(self.model)),
                 int(not (self.write and self.hour is None))]
-
-    def row(self):
-        return Row(self.model, self.inp or 0, self.out or 0, self.read or 0, self.write or 0, self.hour or 0,
-                   -1 if self.stamp is None else self.stamp, int(self.incomplete))
 
 
 def transcript_event(line, priced):
@@ -538,9 +528,10 @@ def scan_chunk(path, fs, st, main, priced, day=None):
     return caught_up
 
 
-def charged_row(u):
-    """要计价的内容；没有记录或没有用量返回 None。"""
-    return u.row() if u is not None and u.used else None
+def charged(u):
+    """决定金额的内容；没有记录或没有用量返回 None。"""
+    if u is not None and u.used:
+        return u.model, tuple(n or 0 for n in u.counts), u.hour or 0, u.stamp, u.incomplete
 
 
 # 断点分两份落盘：大文件（游标、累计量、逐条消息的记录等，动一次才重写）与小文件 claude-sl-vol-<会话键>.json
@@ -718,104 +709,6 @@ def save(state_path, st):
         pass
 
 
-# ── 本地计价。标准 API 美元/百万 token，2026-12-14 核对 ─────────────────
-# https://platform.claude.com/docs/en/about-claude/pricing
-# 每个模型显式指定缓存读取价。写入为输入价的 1.25 倍（5m）和 2 倍（1h）。
-def standard_price(base, read):
-    base = Decimal(base)
-    return base, 5 * base, Decimal(read), Decimal('1.25') * base, 2 * base
-
-
-LOCAL_PRICES = {
-    'claude-' + model: standard_price(base, read)
-    for models, base, read in (
-        ('opus-4 opus-4-1', '15', '1.50'),
-        ('opus-4-5 opus-4-6 opus-4-7 opus-4-8 opus-5', '5', '0.50'),
-        ('opus-5-5', '4', '0.20'),
-        ('sonnet-4 sonnet-4-5 sonnet-4-6', '3', '0.30'),
-        ('sonnet-5', '2', '0.20'),
-        ('sonnet-5-5', '2', '0.10'),
-        ('haiku-4-5', '1', '0.10'),
-        ('haiku-5-5', '0.10', '0.01'),
-        ('fable-5 mythos-5', '10', '1'),
-        ('fable-5-1 mythos-5-1', '10', '0.25'),
-        ('fable-5-2 mythos-5-2', '8', '0.20'),
-    ) for model in models.split()
-}
-HAIKU_LONG = standard_price('0.50', '0.05')
-LOCAL_PRICES_DATE = '2026-12-14'   # 上表的核对日期，随表一起改
-
-# DeepSeek 官方价，美元/百万 token，2026-12-16 核对：https://api-docs.deepseek.com/quick_start/pricing/
-# 单独成表、单独记核对日：Claude 价格没有重新核对，不能跟着改日期。官方没有单独的缓存写入价，
-# 写入（5 分钟 / 1 小时）按未命中价；高峰价存在同表的 ':peak' 键（每项仍是五个价，旧版读到不报错）。
-def deepseek_price(miss, out, hit):
-    miss = Decimal(miss)
-    return miss, Decimal(out), Decimal(hit), miss, miss
-
-
-DEEPSEEK_PRICES = {
-    'deepseek-flash': deepseek_price('0.15', '0.60', '0.003'),
-    'deepseek-flash:peak': deepseek_price('0.30', '1.20', '0.006'),
-    'deepseek-v4-pro': deepseek_price('0.66', '1.98', '0.022'),
-    'deepseek-v4-pro:peak': deepseek_price('1.32', '3.96', '0.044'),
-}
-DEEPSEEK_PRICES_DATE = '2026-12-16'
-EXTRA_CATALOG = ((DEEPSEEK_PRICES_DATE, DEEPSEEK_PRICES),)
-# 只认官方页列出的名字：Flash 的旧名（官方称由 V4.1 Flash 承接并按 Flash 价计费）与 Pro；
-# 末尾 [1m] 与 DeepSeek 的 -MMDD 日期后缀（-1214、-0813）之外不猜，不猜代理前缀与相似名称。
-DEEPSEEK_NAMES = {'deepseek-flash': 'deepseek-flash', 'deepseek-v4.1-flash': 'deepseek-flash',
-                  'deepseek-v4-flash': 'deepseek-flash', 'deepseek-v4-flash-vision-exp': 'deepseek-flash',
-                  'deepseek-v4-pro': 'deepseek-v4-pro'}
-
-
-@lru_cache(maxsize=None)
-def deepseek_table(model):
-    """小写并去掉 [1m] 的模型名 → DEEPSEEK_PRICES 的平时价键；认不出返回 None。"""
-    dated = re.fullmatch(r'(.*)-(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])', model)
-    return DEEPSEEK_NAMES.get(dated.group(1) if dated and dated.group(1) in DEEPSEEK_NAMES else model)
-
-
-def deepseek_peak(stamp):
-    """高峰 = UTC 周一到周五 01:00–04:00 与 06:00–10:00（左闭右开）。时间未知按平时价；
-    中国法定节假日不内置日历，节假日的高峰时段会按高峰价多算。"""
-    if stamp < 0:
-        return False
-    day, second = divmod(stamp, 86400)
-    return (day + 3) % 7 < 5 and second // 3600 in (1, 2, 3, 6, 7, 8, 9)   # 1970-01-01 是周四
-
-
-def custom_prices(spec):
-    prices = {}
-    for record in spec.split(';'):
-        if not record:
-            continue
-        model, *values = record.split(',')
-        if model and len(values) == 5 and all(re.fullmatch(r'[0-9]{1,6}(?:\.[0-9]{1,9})?', x) for x in values):
-            prices[model.lower()] = tuple(map(Decimal, values))
-    return prices
-
-
-def local_quote(u, prices):
-    """u 是 Usage 或 Row → (金额 | None, 是否存疑)。"""
-    model = u.model.lower().removesuffix('[1m]')
-    # 只处理正式日期后缀，不推断代理前缀、相似名称或未知版本。
-    base = re.sub(r'-20[0-9]{6}$', '', model)
-    inp, out, read, write, hour = u.inp or 0, u.out or 0, u.read or 0, u.write or 0, u.hour or 0
-    stamp = -1 if u.stamp is None else u.stamp
-    long_context = base == 'claude-haiku-5-5' and inp + read + write > 100000
-    table = deepseek_table(model)
-    if table and model not in DEEPSEEK_NAMES:     # 带 -MMDD：配给无后缀名的自定义价同样适用（与 Claude 日期后缀一致）
-        base = model[:-5]
-    if table and deepseek_peak(stamp):
-        table += ':peak'
-    rates, uncertain = prices.rates(model, base, stamp, long_context, table)
-    if rates is None:
-        return None, True
-    pi, po, pr, pw, ph = rates
-    hour = min(hour, write)
-    return (inp*pi + out*po + read*pr + (write-hour)*pw + hour*ph) / 1_000_000, uncertain
-
-
 def project_logs(root, midnight):
     """只枚举 Claude Code 的固定目录层级，不递归用户工作区、不跟随目录链接。"""
     # root 是配置目录下的 projects，而非显式选定的配置目录本身。
@@ -939,73 +832,17 @@ def daily_file(path, info, day, scan_budget, rotation):
     return state if done else None
 
 
-def fork_usage(copies):
-    """按稳定顺序合并各分叉的同一消息，平级优先选计费细节完整的副本。copies 是 [(Usage, 来源摘要), …]
-    → (合并后的 Usage, 是否冲突, 提供读数的来源)。"""
-    def priority(copy):
-        u, source = copy
-        # 缺了哪些字段也参与排序：前两项相同的副本仍有确定的先后
-        lacks = bool(u.write and u.hour is None), u.out is None, u.write is None, u.inp is None, u.read is None
-        return u.quality(), list(u.row()), lacks, source
-
-    copies = sorted(copies, key=priority)
-    event = peer = level = None
-    conflict = False
-    for candidate, _ in copies:
-        current = candidate.stop, candidate.out or 0
-        if current != level:
-            peer, level = candidate, current
-        else:
-            # Compare explicit fields within this stage only. A value inherited from a less
-            # complete copy isn't evidence of a conflict between these two copies.
-            if (peer.conflicts(candidate)
-                    or (peer.model and candidate.model and peer.model != candidate.model)
-                    or (peer.hour is not None and candidate.hour is not None and peer.hour != candidate.hour)):
-                conflict = True
-            peer = peer.merged(candidate, prefer_copy=True)
-        event = candidate if event is None else event.merged(candidate, prefer_copy=True)
-    return event, conflict, copies[-1][1]
+def projects_root():
+    return os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'), 'projects')
 
 
-@lru_cache(maxsize=None)
-def model_category(model):
-    """今日按模型类别分开算：名字含 claude 的是 Claude，其余有名字的是第三方（'other'）。
-    空名与 <synthetic>（Claude Code 自造的占位消息）没有类别。"""
-    name = model.strip().lower()
-    if not name or name == '<synthetic>':
-        return None
-    return 'claude' if 'claude' in name else 'other'
-
-
-def session_category(st):
-    """当前会话的类别 = 它自己主日志里最近一条有用量、有真实模型名的消息（按首个有效事件时间，同时间取后写入的）；
-    取不到返回 None，今日保持全部合计。子任务日志的模型不参与。"""
-    best = None
-    for u in st.messages(main=True):
-        category = model_category(u.model)
-        if category and u.used:
-            stamp = -1 if u.stamp is None else u.stamp
-            if best is None or stamp >= best[0]:
-                best = stamp, category
-    return best and best[1]
-
-
-def local_today(st, day, prices, scan_budget, category=None):
-    """按本地自然日汇总当前 Claude 配置目录中的会话，只计与当前会话同类别的消息（category 为 None 时全部）。
-    今日文件仍保存全部消息，不同会话类别不同，过滤只在汇总时做。未追平时隐藏合计。"""
-    undecided = set()                          # 各副本的模型类别互相矛盾的消息，可能属于任何一类，不排除
-
-    def foreign(key, model):
-        # 没有模型名的用量可能属于本类，不排除（沿用不完整口径）
-        return (category is not None and key not in undecided
-                and model_category(model) not in (None, category))
-
-    root = os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'), 'projects')
+def day_logs(st, day, scan_budget):
+    """今日合计要读的日志，逐份给出 history 的 Books.today 要的 (来源摘要, 逐条 Usage, 没有 ID 的消息的时刻)：
+    当前会话的日志加上当前配置目录当天修改过的日志。身份相同的日志只给来源、不给用量；读不了的跳过；
+    有日志没追平给 None 后结束。"""
     rotation = st.get('day_verify', 0)
     st['day_verify'] = rotation + 1
     seen_files = set()
-    rows, sources = {}, set()
-    partial = prices.changed_zone
 
     def path_digest(path):
         return hashlib.sha256(os.fsencode(path)).hexdigest()
@@ -1020,76 +857,29 @@ def local_today(st, day, prices, scan_budget, category=None):
                 continue
             yield path, info
 
-    def collect(state, source):
-        nonlocal partial
-        partial |= any(t is None or day[0] <= t < day[1] for t in state['nameless'])
-        sources.add(source)
-        # 全零消息也收：它可能给出更早的首见时刻，或用完成的零块替换别处的中间计费，合并之后才跳过
-        for u in state.messages():
-            rows.setdefault(u.mid, []).append((u, source))
-
-    # projects 本身是链接时不枚举（可能是别的配置目录的日志），今日合计因此可能偏低：标不完整，不静默少算
-    partial |= os.path.islink(root)
     active = active_logs()
     if len(st['files']) == 1:
         # Reuse the main checkpoint only when it still represents exactly one source.
         path, fs = next(iter(st['files'].items()))
         effective = os.path.realpath(path) if os.path.islink(path) else path
-        collect(st, path_digest(effective))
+        yield path_digest(effective), st.messages(), st['nameless']
         seen_files.add(tuple(fs['file_id']))
         active = ()
-    for path, info in chain(active, sorted(project_logs(root, day[0]))):
+    for path, info in chain(active, sorted(project_logs(projects_root(), day[0]))):
         identity = info.st_dev, info.st_ino
         source = path_digest(path)
         if identity in seen_files:
-            sources.add(source)
+            yield source, (), ()
             continue
         try:
             state = daily_file(path, info, day, scan_budget, rotation)
         except (OSError, ValueError):
             continue                               # 扫描期间消失 / 不可读 / 被替换成非常规文件的日志不拖垮整日合计
         if state is None:
-            return None, True, None
+            yield None
+            return
         seen_files.add(identity)
-        collect(state, source)
-    retained, quality = {}, {}
-    for mid, copies in rows.items():
-        if len(copies) == 1:
-            (usage, winner), conflict = copies[0], False
-        else:
-            usage, conflict, winner = fork_usage(copies)
-        key = hashlib.sha256(mid.encode()).hexdigest()
-        if len(copies) > 1 and len({model_category(u.model) for u, _ in copies} - {None}) > 1:
-            undecided.add(key)
-        stamps = [u.stamp for u, _ in copies if u.stamp is not None]
-        if not stamps:
-            partial |= not foreign(key, usage.model) and (conflict or usage.used)
-            continue
-        first = min(stamps)
-        if day[0] <= first < day[1]:
-            if usage.stamp != first:
-                usage = usage._replace(stamp=first)
-            # 行必须是 list：与 today.json 读回的内容比较，元组会让每轮都重写
-            retained[key], quality[key] = [winner, list(usage.row()), conflict], usage.quality()
-    total = reliable = Decimal(0)
-    priced = False
-    prices.retain(retained, sources, quality)
-    for key, (_, values, conflict) in retained.items():  # retain 就地补回已删日志的留存，今日文件存全部消息
-        row = Row._make(values)
-        if foreign(key, row.model):
-            continue
-        if not (row.inp or row.out or row.read or row.write):
-            partial |= conflict
-            continue
-        amount, estimated_price = local_quote(row, prices)
-        unsure = estimated_price or conflict or bool(row.incomplete)
-        partial |= unsure
-        if amount is not None:
-            total += amount
-            priced = True
-            if not unsure:
-                reliable += amount
-    return (None if partial and not priced else total), partial, reliable
+        yield source, state.messages(), state['nameless']
 
 
 def dated_changes(st, mids, quote):
@@ -1104,18 +894,14 @@ def dated_changes(st, mids, quote):
     return dated
 
 
-def local_ledger(st, day, prices, budget, scan_budget, category=None):
+def local_ledger(st, book, budget, scan_budget):
     total = Decimal(0)
     unpriced, counted = len(st['nameless']), set()
     uncertain = 0
-
-    def quote(u):
-        return local_quote(u, prices)[0]
-
     for u in st.messages():
         if not u.used:
             continue
-        amount, estimated_price = local_quote(u, prices)
+        amount, estimated_price = book.quote(u)
         unsure = u.incomplete or u.stamp is None
         if amount is None:
             unpriced += 1
@@ -1124,21 +910,18 @@ def local_ledger(st, day, prices, budget, scan_budget, category=None):
         uncertain += unsure or estimated_price
         counted.add(u.mid)
         total += amount
-    dated = dated_changes(st, counted, quote)
-    try:
-        today, partial, reliable = local_today(st, day, prices, scan_budget, category)
-        state = 'pending' if reliable is None else 'incomplete' if today is None else None
-    except (OSError, ValueError, KeyError, TypeError, IndexError, ArithmeticError):
-        today, partial, reliable, state = None, True, None, 'error'
+    dated = dated_changes(st, counted, lambda u: book.quote(u)[0])
+    # projects 本身是链接时不枚举（可能是别的配置目录的日志），今日合计因此可能偏低：标不完整，不静默少算
+    today = book.today(day_logs(st, book.day, scan_budget), st.messages(main=True), os.path.islink(projects_root()))
     alert = None
-    if partial:
-        if budget and today is not None and today >= budget:
-            alert = 'reached' if reliable >= budget else 'possible'
+    if today.partial:
+        if budget and today.amount is not None and today.amount >= budget:
+            alert = 'reached' if today.reliable >= budget else 'possible'
         budget = None
     return dict(cost=total, dated=dated, uncertain=bool(uncertain), uncertain_n=uncertain, unpriced=unpriced,
-                today_global=today, today_cur=today if budget else None, limit=budget,
-                provider_id='local', unknown=bool(unpriced and not counted), partial=partial, alert=alert, state=state,
-                category=category)
+                today_global=today.amount, today_cur=today.amount if budget else None, limit=budget,
+                provider_id='local', unknown=bool(unpriced and not counted), partial=today.partial, alert=alert,
+                state=today.state, category=today.category)
 
 
 def history_module():
@@ -1146,17 +929,10 @@ def history_module():
 
 
 def local_accounting(st, now, kv, scan_budget):
-    module = history_module()
     root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
-    with module['exclusive'](root):
-        prices = module['History'](root, now, kv.get('zone'), custom_prices(kv.get('prices', '')),
-                                   kv.get('dated', ''), {**LOCAL_PRICES, 'claude-haiku-5-5:long': HAIKU_LONG},
-                                   LOCAL_PRICES_DATE, EXTRA_CATALOG)
-        result = local_ledger(st, prices.day, prices, _limit_usd(kv.get('budget')), scan_budget,
-                              session_category(st))
-        if prices.sweep:
-            module['purge_checkpoints'](Path(TMP), prices.day)
-        return result, prices.day
+    with history_module()['books'](root, Path(TMP), now, kv.get('zone'), kv.get('prices', ''),
+                                   kv.get('dated', '')) as book:
+        return local_ledger(st, book, _limit_usd(kv.get('budget')), scan_budget), book.day
 
 
 # ── CC Switch 查价（移植自 usage_stats.rs find_model_pricing_row）──────────
@@ -1219,7 +995,7 @@ def prefix_ok(c):
 
 
 def msg_cost(p, u):
-    """calculator.rs 的 Claude 语义：input 不含缓存；1h 缓存写入按 5m 单价 ×1.6；倍率 1。u 是 Usage 或 Row。"""
+    """calculator.rs 的 Claude 语义：input 不含缓存；1h 缓存写入按 5m 单价 ×1.6；倍率 1。u 是 Usage。"""
     inp, out, cr, cw, cw1 = u.inp or 0, u.out or 0, u.read or 0, u.write or 0, u.hour or 0
     cw1 = min(cw1, cw)
     pi, po, pr, pw = (x if isinstance(x, Decimal) else Decimal(str(x)) for x in p)
@@ -1630,7 +1406,7 @@ class Turn:
         没有 ID 或时刻、早于本区间、计价内容没变的不记。"""
         record = self.st.get('turn')
         if (record is None or not mid or stamp is None or stamp < self._since(record['t'])
-                or charged_row(before) == charged_row(after)):
+                or charged(before) == charged(after)):
             return
         # 记每次变动的改前、改后，而不是消息的总额：追平扫描会把旧变动和新变动混在一起，同一条消息也是如此
         record['changes'].setdefault(mid, []).append(
@@ -2176,9 +1952,7 @@ def main():
     data_root = Path(kv.get('data') or os.path.join(TMP, 'usage'))
     if (not local or not caught_up) and (data_root / 'today.json').exists():
         try:
-            module = history_module()
-            with module['exclusive'](data_root):
-                module['expire'](data_root, Path(TMP), now)
+            history_module()['manage'](data_root, Path(TMP), 'expire')
         except (OSError, ValueError, KeyError, TypeError, IndexError, ImportError, RecursionError):
             pass
     if local and caught_up:

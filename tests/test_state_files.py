@@ -57,7 +57,6 @@ class DailyLog(unittest.TestCase):
         self.d = tempfile.mkdtemp(prefix='ccpills-hist-')
         self.root = Path(self.d) / 'usage'
         self.mod = runpy.run_path(HISTORY)
-        self.t = fixtures.load()
         self.now = int(time.time())
 
     def tearDown(self):
@@ -65,7 +64,7 @@ class DailyLog(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def history(self, now=None, zone='UTC'):
-        return self.mod['History'](self.root, now or self.now, zone, {}, '', self.t.LOCAL_PRICES, self.t.LOCAL_PRICES_DATE)
+        return self.mod['Books'](self.root, now or self.now, zone, {}, '')
 
     def item(self, n, out=10, source='s'):
         """一条日汇总行（key, 记录, 排序信息）。key / 来源是 64 位十六进制摘要。"""
@@ -73,7 +72,7 @@ class DailyLog(unittest.TestCase):
         return key, [src, ['claude-opus-5-5', 5, out, 0, 0, 0, self.now, 0], False], [1, out, 1, 1, 1]
 
     def retain(self, items, sources, now=None, zone='UTC'):
-        """一次完整的 History 周期：按 items（[(key, 记录, 排序)]）与仍在的来源 sources（来源名）收口。"""
+        """一次完整的 Books 周期：按 items（[(key, 记录, 排序)]）与仍在的来源 sources（来源名）收口。"""
         h = self.history(now, zone)
         rows = {k: r for k, r, _ in items}
         quality = {k: q for k, _, q in items}
@@ -220,7 +219,7 @@ class DailyLog(unittest.TestCase):
     def test_oversized_log_is_merged_into_a_new_base(self):
         with self.mod['exclusive'](self.root), mock.patch.dict(self.mod, LOG_MAX=1500):
             # LOG_MAX 是模块全局：run_path 得到的是副本，函数用自己的 globals，所以直接改它的 globals
-            self.mod['History'].store.__globals__['LOG_MAX'] = 1500
+            self.mod['Books'].store.__globals__['LOG_MAX'] = 1500
             try:
                 items = [self.item(i) for i in range(10)]
                 self.retain(items, ['s'])
@@ -233,7 +232,7 @@ class DailyLog(unittest.TestCase):
                 self.assertGreater(len(bases), 2, '日志超过阈值要并回基准（换新 lid）')
                 self.assertEqual({k: r for k, r, _ in items}, self.disk()['rows'])
             finally:
-                self.mod['History'].store.__globals__['LOG_MAX'] = 256 * 1024
+                self.mod['Books'].store.__globals__['LOG_MAX'] = 256 * 1024
 
     def test_new_day_and_zone_change_rewrite_the_base_and_drop_the_log(self):
         with self.mod['exclusive'](self.root):
@@ -275,13 +274,17 @@ class DailyLog(unittest.TestCase):
 
     def test_broken_old_format_base_is_dropped_by_the_full_validation(self):
         with self.mod['exclusive'](self.root):
-            self.retain([self.item(1)], ['s'])
-            data = self.disk()
-            data['rows'][next(iter(data['rows']))][1][2] = 'x'
-            (self.root / 'today.json').write_text(json.dumps(data))
-            h = self.history()
-            self.assertIsNone(h.previous)
-            self.assertTrue(h.sweep)
+            # 8 列依次是模型名、四个用量与 1h 明细、时刻、不完整标志；坏掉任何一条规则都整份不认
+            for column, bad in ((0, 7), (2, 'x'), (2, -1), (6, self.now - 3 * 86400), (7, 2)):
+                with self.subTest(column=column, bad=bad):
+                    self.retain([self.item(1)], ['s'])
+                    data = self.disk()
+                    data.pop('quality')
+                    data['rows'][next(iter(data['rows']))][1][column] = bad
+                    (self.root / 'today.json').write_text(json.dumps(data))
+                    h = self.history()
+                    self.assertIsNone(h.previous)
+                    self.assertTrue(h.sweep)
 
     def test_digest_mismatch_falls_back_to_full_validation(self):
         with self.mod['exclusive'](self.root):
