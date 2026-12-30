@@ -106,11 +106,11 @@ class Freshness(unittest.TestCase):
             self.assertIn('5h 100%', o)
 
     def test_first_frame_of_a_new_prompt_hides_the_previous_spend(self):
-        """换提问后后台还没刷新：缓存里的本轮花费属于上一问，第一帧就要隐藏。stdin 没有 prompt_id
-        （旧版 Claude Code、首次提问前）时无从核对，照旧显示。"""
+        """换提问后后台还没刷新：缓存里的本轮花费属于上一问，第一帧就要隐藏。stdin 没有 prompt_id（这个进程还没提过问：
+        刚重启，或同一会话的第二个终端刚打开）时没有本轮，也不显示。"""
         with Sandbox() as sb:
             sb.write_tok('np', turn='1.8400', turnid='a-1_B')
-            for pid, shown in (('a-1_B', True), ('b', False), (None, True)):
+            for pid, shown in (('a-1_B', True), ('b', False), (None, False)):
                 extra = {} if pid is None else {'prompt_id': pid}
                 o = strip(sb.render(sb.stdin('np', **extra)))
                 self.assertEqual('+$1.84' in o, shown, (pid, o))

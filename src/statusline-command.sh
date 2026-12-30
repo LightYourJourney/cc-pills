@@ -1351,8 +1351,8 @@ else
   cost_key
   [ "${TK[rsource]-}" = "$COST_KEY" ] || STALE+=s
 fi
-# 本轮花费属于某一问：换了提问而后台还没刷新时，缓存里是上一问的。stdin 没有 prompt_id 时无从核对
-[ -z "$promptid" ] || [ "${TK[turnid]-}" = "$promptid" ] || STALE+=p
+# 本轮花费属于某一问：换了提问而后台还没刷新时，缓存里是上一问的；进程还没提过问时（没有 prompt_id）没有本轮
+[ "${TK[turnid]-}" = "$promptid" ] || STALE+=p
 for m in $TOK_MAP; do                            # 失效的与没读到的一律清空
   [[ $m == *:: ]] && continue                    # 只用于核对的键不落变量
   v=${m#*:}

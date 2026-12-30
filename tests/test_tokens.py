@@ -891,7 +891,7 @@ class TurnSpend(Base):
 
         turn(one, 'cost=10')
         self.assertEqual(turn(one, 'cost=10.5', 'pid=a'), '0.5000')
-        self.assertEqual(turn(two, 'cost=0'), '0.5000', '刚恢复、还没提问：与重启相同，仍是上一问的')
+        turn(two, 'cost=0')
         for k in (1, 2, 3):
             self.assertEqual(turn(one + k % 2, 'cost=10.5', 'pid=a'), '0.5000')     # 启动时刻是倒推的，各帧会差一秒
             self.assertEqual(turn(two - k % 2, f'cost=0.{k}', 'pid=b'), f'0.{k}000')
@@ -911,30 +911,35 @@ class TurnSpend(Base):
 
         turns(one, 'cost=10')
         self.assertEqual(turns(one, 'cost=10.5', 'pid=a'), [('a', '0.5000')])
-        turns(two, 'cost=0')
-        self.assertEqual(turns(two, 'cost=0.3', 'pid=b'), [('a', '0.5000'), ('b', '0.3000')])
-        self.assertEqual(turns(one, 'cost=11', 'pid=a'), [('b', '0.3000'), ('a', '1.0000')])
-        self.assertEqual(turns(one, 'cost=11', 'pid=c'), [('b', '0.3000'), ('c', '0.0000')])
+        for cost, spent in ((11, '1.0000'), (17, '7.0000')):
+            self.assertEqual(turns(two, 'cost=0')[1:], [], '刚打开、还没提问：接着记金额，但那一问不是它的')
+            self.assertEqual(turns(one, f'cost={cost}', 'pid=a'), [('a', spent)])
+        self.assertEqual(turns(two, 'cost=0'), [('a', '7.0000')])
+        self.assertEqual(turns(two, 'cost=0.3', 'pid=b'), [('a', '7.0000'), ('b', '0.3000')])
+        self.assertEqual(turns(one, 'cost=18', 'pid=a'), [('b', '0.3000'), ('a', '8.0000')])
+        self.assertEqual(turns(one, 'cost=18', 'pid=c'), [('b', '0.3000'), ('c', '0.0000')])
+        turns(two, 'cost=0.4', 'pid=b')
+        self.assertEqual(turns(two + 60, 'cost=0.5', 'pid=b')[-1], ('b', '0.5000'), '启动时刻倒推得不准：同一问接着算')
 
     def test_parked_processes_are_bounded(self):
         """最多记得八个停着的进程。停多久都留着自己那份，回来接着用：接着别的进程那份算，会把两边金额的差当成花费。"""
         st = self.t.new_state()
-        self.t.enter_process(st, 100, 1000)
+        self.t.enter_process(st, 100, 1000, 'p')
         st['turn'] = ['a']
-        self.t.enter_process(st, 200, 1010)
+        self.t.enter_process(st, 200, 1010, 'p')
         self.assertEqual(st['turn'], ['a'], '没见过的进程按重启处理：接着当前那份')
         st['turn'].append('b')                                    # 从此各记各的
         for now in (1020, 50000):
-            self.t.enter_process(st, 200, now)
-        self.t.enter_process(st, 100, 99000)
+            self.t.enter_process(st, 200, now, 'p')
+        self.t.enter_process(st, 100, 99000, 'p')
         self.assertEqual(st.get('turn'), ['a'], '另一个进程一直在用，停了一天的回来仍是自己那份')
-        self.t.enter_process(st, 200, 99999)
+        self.t.enter_process(st, 200, 99999, 'p')
         self.assertEqual(st['turn'], ['a', 'b'])
         for k in range(12):
-            self.t.enter_process(st, 5000 + 10 * k, 99999 + k)
+            self.t.enter_process(st, 5000 + 10 * k, 99999 + k, 'p')
         self.assertEqual(len(st['parked']), 8)
         # 不知道启动时刻（旧版 Claude Code）：一律当同一个进程
-        self.t.enter_process(st, None, 100020)
+        self.t.enter_process(st, None, 100020, 'p')
         self.assertEqual((st['turn'], len(st['parked'])), (['a', 'b'], 8))
 
     def test_invalid_prompt_ids_are_treated_as_absent(self):
@@ -2523,6 +2528,20 @@ class QuotaShare(Base):
                 self.assertEqual(re.findall(r'^q[57]raw=.*$', out, re.M),
                                  [f'{k}raw={v},{r}' for pair in pairs for k, v, r in zip(('q5', 'q7'), pair, (self.r5, self.r7))])
         self.assertEqual([c[1] for c in self.shared_tracker()['changes']], rises)
+
+    def test_a_terminal_without_readings_keeps_the_forecast(self):
+        """第二个终端刚打开、还没有响应时，stdin 没有额度读数。它写的缓存照样带着预测（按这个会话上次见到的读数），否则第一个
+        画面上的「out …」一轮有、一轮没有。读数不是它的，不替它写 raw。"""
+        first, second = 1798541289, 1798541306
+        self.go('S', q5=79, q7=40, start=first)
+        want = self.go('S', q5=80, q7=41, start=first)
+        self.assertNotIn('-', [want['q5out'], want['q7lv']])
+        out = self.raw_go('S', start=second)
+        got = dict(zip(FIELDS, self.fields(out)))
+        for k in ('q5lv', 'q5out', 'q5reset', 'q7lv', 'q7reset'):
+            self.assertEqual(got[k], want[k], k)
+        self.assertEqual(re.findall(r'^q[57]raw=.*$', out, re.M), [f'q5raw=80,{self.r5}', f'q7raw=41,{self.r7}'])
+        self.assertEqual(self.shared(), f'{self.r5}\t80\t41\n')
 
     def test_idle_session_follows_the_shared_value_without_a_big_jump(self):
         """问题证据：同窗口各会话显示 24 / 25 / 29 / 30%，空闲会话一醒来跳 17–22 个点进了自己的追踪器。

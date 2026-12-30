@@ -82,8 +82,8 @@
      各会话的近期速率因此一致。第一行格式不变；第二行坏了（形状 / 数值 / 长度）按没有。
 
 输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个读数（键见 FIELDS）；拿不到的整行不写（不用占位符）。
-同一会话开在几个终端里时，最近刷新过的别的进程各有一组 turnid / turn / turnat 与 q5raw / q7raw 写在最前，键名相同；
-本进程的在后。
+同一会话开在几个终端里时，最近刷新过的别的进程的也写：这一问花过钱的 turnid / turn / turnat，以及 q5raw / q7raw，
+都在最前、键名相同；本进程的在后。
 bash 侧按键名取值、不认识的键忽略，所以新增读数只是多一行；首行与它的 TOK_V 不符（别的
 版本写的缓存）则整份不读。各键：
   in / out 总输入、输出    turn 本轮花费（十进制，写法同 rcost）    turnat 它最近一次上涨的时刻    turnid 它属于哪一问（prompt_id）
@@ -777,12 +777,13 @@ def new_state():
     return State({k: v.copy() if isinstance(v, (dict, list)) else v for k, v in EMPTY.items()})
 
 
-def enter_process(st, start, now):
+def enter_process(st, start, now, pid):
     """把来自 stdin 的状态（PROC_KEYS）换成本帧所属进程的，别的进程的停在 st['parked'] 里。同一会话可以同时开在两个
     终端里（第一个还开着就 claude -c）：会话 ID 与日志相同，费用、提问 ID、额度读数却各是各的，混成一份会把两边
     来回切换当成花费和用量。
     start 是进程的启动时刻，同一个进程恒定；None（旧版 Claude Code 不给总时长）一律当同一个进程。
-    没见过的进程按重启或恢复会话算，接着当前那份记。"""
+    没见过的进程按重启或恢复会话算，接着当前那份记；它还没提问（没有 pid）时不带那一问的 ID：那一问是别的进程的，可能还在
+    花钱，按同一个 ID 写进缓存会盖住那边的数。"""
     here, parked = st.get('start'), list(st.get('parked', ()))
     if None not in (here, start) and abs(start - here) > PROC_SKEW:
         left = {k: st.pop(k) for k in PROC_KEYS if k in st}
@@ -791,6 +792,8 @@ def enter_process(st, start, now):
             parked.remove(mine)
         else:
             mine = json.loads(json.dumps(left))        # 两份从此各记各的，不能共用里面的列表
+            if pid is None and 'turn' in mine:
+                mine['turn']['id'] = None
         st.update({'trk': {}}, **{k: mine[k] for k in PROC_KEYS if k in mine})
         parked.append(dict(left, start=here, at=st['at']))
         here = start
@@ -2050,8 +2053,9 @@ def main():
         st['sid'] = sid
     st['ledger_db'] = ledger_key
 
-    start = nums('start')
-    enter_process(st, start[0] if start else None, time.time())
+    start, pid = nums('start'), kv.get('pid')
+    pid = pid if pid and TURN_ID.fullmatch(pid) else None
+    enter_process(st, start[0] if start else None, time.time(), pid)
     scan_budget = ScanBudget()
     caught_up = True
     for p, info in file_stats.items():
@@ -2072,8 +2076,6 @@ def main():
             bill = ccswitch_bill(db, sid, st, turn, now)
         elif not (relay_path or local) and cost is not None:
             bill = stdin_bill(cost)
-    pid = kv.get('pid')
-    pid = pid if pid and TURN_ID.fullmatch(pid) else None
     if bill:
         if bill.total is not None:                   # 本轮花费：没有可信的差额就不输出
             sample = bill.source, now, bill.total, bill.dated, bill.unpriced, bill.uncertain
@@ -2099,8 +2101,10 @@ def main():
             sp = None
     if sp and SP_WINDOW[sp[2]][2]:
         track(st, 'sp', sp[0], now, epoch=sp[1])
-    # 额度先与别的会话合并（账号级共享，见 quota_effective），追踪器与预测都用有效值与有效重置时刻
-    quota = quota_effective(st, kv, now)             # 5h 的追踪器也在里面喂（resets_at 变了 = 新窗口）
+    # 额度先与别的会话合并（账号级共享，见 quota_effective），追踪器与预测都用有效值与有效重置时刻。刚打开、还没有响应的
+    # 进程没有额度读数：按这个会话上次见到的算，否则它写的缓存不带预测，别的进程画面上的「out …」一轮有、一轮没有
+    seen = {} if kv.get('q5') or kv.get('q7') else {k: f'{pct},{resets}' for k, (resets, pct) in st.get('qraw', {}).items()}
+    quota = quota_effective(st, {**kv, **seen}, now)       # 5h 的追踪器也在里面喂（resets_at 变了 = 新窗口）
     save(state_path, st)
 
     if not caught_up:
@@ -2154,7 +2158,7 @@ def main():
         if now - p['at'] >= PROC_LIVE:
             continue
         parked = Turn(p)
-        if parked.spent is not None and p['turn']['ep'] == source:
+        if parked.spent and p['turn']['ep'] == source:
             lines += [f'turnid={parked.id}', f'turn={ledger_amount(parked.spent)}', f'turnat={int(parked.rise)}']
         lines += [f'{k}raw={pct},{resets}' for k, (resets, pct) in p.get('qraw', {}).items()]
     lines += [f'{f}={d[f]}' for f in FIELDS if d.get(f, '-') != '-']

@@ -41,8 +41,9 @@ basis (subscription / relay, price settings) drops the record and waits for the 
 picked up mid-turn. A message without a price, or an uncertain one, added during the current turn hides the
 figure (it would be too low); older ones do not. It is hidden when it rounds to `$0.00`, when the session cost
 is hidden, and when the cache is stale. If one session is open in two terminals (`claude -c` while the first is
-still running), each keeps its own record and shows the figure of its own prompt. With a relay the session cost
-covers both terminals, so whatever the other one spends during your prompt is included.
+still running), each keeps its own record and shows the figure of its own prompt, or none until it has asked
+one. With a relay the session cost covers both terminals, so whatever the other one spends during your prompt is
+included.
 
 ### Manual CC Switch fallback
 

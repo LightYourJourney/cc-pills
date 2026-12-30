@@ -1850,7 +1850,8 @@ class Semantics(unittest.TestCase):
             turn_cache('2.0000', '坏的提问 ID 不切换提问')
 
     def test_two_terminals_on_one_session_keep_showing_their_own_turn(self):
-        """端到端（真助手 + 真渲染）：同一会话开在两个终端里、轮流刷新，不管缓存最后是谁写的，两边的画面各有各的本轮花费。"""
+        """端到端（真助手 + 真渲染）：同一会话开在两个终端里、轮流刷新，不管缓存最后是谁写的，两边的画面各有各的本轮花费。
+        第二个刚打开、还没提问时没有可显示的，也不能让第一个的停在它打开那一刻。"""
         with Sandbox() as sb:
             tp = os.path.join(sb.dir, 't.jsonl')
             with open(tp, 'w') as f:
@@ -1865,7 +1866,10 @@ class Semantics(unittest.TestCase):
                 return re.findall(r'\+\$[0-9.]+', strip(sb.render(sb.stdin('duo', cost=cost, prompt_id=pid))))
 
             refresh(500, 5)
-            refresh(100, 0)
+            for a in (5.5, 6):
+                refresh(500, a, 'one')
+                refresh(100, 0)
+                self.assertEqual((shown(a, 'one'), shown(0, None)), ([f'+${a - 5:.2f}'], []))
             for a, b in ((7, 0.25), (7, 0.5), (8, 0.5)):
                 for cost, start, pid in ((a, 500, 'one'), (b, 100, 'two')):
                     refresh(start, cost, pid)
