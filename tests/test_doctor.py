@@ -519,6 +519,20 @@ class Doctor(unittest.TestCase):
                 fix = r.stdout.split(f'[FAIL] {item}', 1)[1].split('修：', 1)[1].split('\n', 1)[0]
                 self.assertEqual(fix, 'bash install.sh --configure')
 
+    def test_symlinked_settings_are_not_sent_to_configure(self):
+        """settings.json 链接到 dotfiles：--configure 不改写符号链接，照它做必然失败。指向安装器会打印的那一行。"""
+        self.sb.install(settings=False)
+        real = os.path.join(self.sb.d, 'dotfiles.json')
+        with open(real, 'w') as f:
+            f.write('{}')
+        link = os.path.join(self.sb.dest, 'settings.json')
+        os.symlink(real, link)
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL')
+        fix = r.stdout.split('[FAIL] 安装/statusLine', 1)[1].split('修：', 1)[1].split('\n', 1)[0]
+        self.assertNotRegex(fix, r'install\.sh --configure')
+        self.assertIn(f'bash install.sh，把它打印的 statusLine 那一行加进 {link}', fix)
+
     def test_corrupt_settings_is_fail(self):
         self.sb.install(settings=False)
         self.sb.write_settings('{ not json')

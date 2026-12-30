@@ -1815,6 +1815,11 @@ class Install(unittest.TestCase):
         self.assertNotIn('Errno', r.stderr)
         with open(real) as f:
             self.assertEqual(f.read(), '{}')
+        # 照它说的去掉 --configure：给出要手工加的那一行，不再叫人回去用 --configure
+        r = self.run_sh()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('它是符号链接，--configure 不改写，请手工写入：\n  "statusLine": {', r.stdout)
+        self.assertNotIn('install.sh --configure', r.stdout)
 
     def test_configure_refuses_broken_or_non_object_settings(self):
         """settings.json 损坏或不是 JSON 对象：--configure 拒绝，文件一个字节不变，脚本也不装。"""
