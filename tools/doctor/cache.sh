@@ -282,8 +282,7 @@ elif [[ $gerr == *"not a git repository"* || $gerr == *"must be run in a work tr
   [ "$gcache_link" -gt 0 ] && linknote="（${gcache_link} 个符号链接，渲染不会读取）"
   res SKIP 缓存/git "$DIR 不是 git 仓库；缓存 $gcache_n 个${linknote}"
 else
-  gerr=${gerr%%$'\n'*}; gerr=${gerr//[[:cntrl:]]/}
-  res WARN 缓存/git "git 读不了 ${DIR}：$gerr" \
+  res WARN 缓存/git "git 读不了 ${DIR}：$(first_line "$gerr")" \
     "按 git 的提示处理（所有者不符时：git config --global --add safe.directory <仓库路径>）；在此之前状态栏没有分支与状态"
 fi
 
@@ -480,7 +479,7 @@ if [ "$SLT_OK" = 1 ]; then
       res WARN 缓存/退避 "色板生成上次失败（$(( NOW - ft ))s 前）；当前色板缓存有效，渲染不受影响，后台按 THEME_TTL 重试"
     else
       res WARN 缓存/退避 "色板生成上次失败（$(( NOW - ft ))s 前），且没有可用色板：整行无色，后台按 THEME_TTL 重试" \
-        "手工重跑看报错：python3 \"$DEST/statusline-theme.py\" $C_THEME /tmp/palette.txt $C_CHROMA $C_STYLE ${F_theme_want##*/v} ${F_gauge:-on}"
+        "手工重跑看报错：(cd \"$DEST\" && python3 statusline-theme.py $C_THEME /tmp/palette.txt $C_CHROMA $C_STYLE ${F_theme_want##*/v} ${F_gauge:-on})"
     fi
   fi
 fi
