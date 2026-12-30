@@ -78,7 +78,7 @@ class DailyLog(unittest.TestCase):
         h = self.history(now, zone)
         rows = {k: r for k, r, _ in items}
         quality = {k: q for k, _, q in items}
-        h.retain(rows, {digest(s) for s in sources}, quality)
+        h.retain(rows, {digest(s) for s in sources}, quality, True)
         return h
 
     def disk(self):
@@ -192,7 +192,7 @@ class DailyLog(unittest.TestCase):
             self.retain(keep, ['gone', 'live'])
             h = self.history()                                     # 来源 gone 被删：只有 live 的行在盘上扫到
             rows = {keep[3][0]: keep[3][1]}
-            h.retain(rows, {digest('live')}, {keep[3][0]: keep[3][2]})
+            h.retain(rows, {digest('live')}, {keep[3][0]: keep[3][2]}, True)
             self.assertEqual(set(rows), {k for k, _, _ in keep}, '被删日志的行靠留存补回')
             data = self.disk()
             self.assertEqual(data['deleted'], [digest('gone')])
@@ -247,27 +247,23 @@ class DailyLog(unittest.TestCase):
             self.assertEqual(h.previous['rows'][items[0][0]][1][1], 6, '旧日志不能叠到别人写的基准上')
             self.assertIsNone(h.lid)
             items[2] = self.item(2, out=9)
-            h.retain({k: r for k, r, _ in items}, {digest('s')}, {k: q for k, _, q in items})
+            h.retain({k: r for k, r, _ in items}, {digest('s')}, {k: q for k, _, q in items}, True)
             self.assertFalse((self.root / 'today.log').exists(), '整份重写基准时旧日志一并删掉')
             self.assertTrue(self.mod['sealed']((self.root / 'today.json').read_bytes()))
 
     def test_oversized_log_is_merged_into_a_new_base(self):
-        with self.mod['exclusive'](self.root), mock.patch.dict(self.mod, LOG_MAX=1500):
-            # LOG_MAX 是模块全局：run_path 得到的是副本，函数用自己的 globals，所以直接改它的 globals
-            self.mod['Books'].store.__globals__['LOG_MAX'] = 1500
-            try:
-                items = [self.item(i) for i in range(10)]
+        # LOG_MAX 是模块全局：run_path 得到的是副本，函数用自己的 globals，所以改的是它的 globals
+        with self.mod['exclusive'](self.root), mock.patch.dict(self.mod['Books'].store.__globals__, LOG_MAX=1500):
+            items = [self.item(i) for i in range(10)]
+            self.retain(items, ['s'])
+            bases = set()
+            for n in range(30):
+                items[n % 10] = self.item(n % 10, out=100 + n)
                 self.retain(items, ['s'])
-                bases = set()
-                for n in range(30):
-                    items[n % 10] = self.item(n % 10, out=100 + n)
-                    self.retain(items, ['s'])
-                    bases.add(json.loads((self.root / 'today.json').read_bytes())['lid'])
-                    self.assertLessEqual(len((self.root / 'today.log').read_bytes()) if (self.root / 'today.log').exists() else 0, 1500)
-                self.assertGreater(len(bases), 2, '日志超过阈值要并回基准（换新 lid）')
-                self.assertEqual({k: r for k, r, _ in items}, self.disk()['rows'])
-            finally:
-                self.mod['Books'].store.__globals__['LOG_MAX'] = 256 * 1024
+                bases.add(json.loads((self.root / 'today.json').read_bytes())['lid'])
+                self.assertLessEqual(len((self.root / 'today.log').read_bytes()) if (self.root / 'today.log').exists() else 0, 1500)
+            self.assertGreater(len(bases), 2, '日志超过阈值要并回基准（换新 lid）')
+            self.assertEqual({k: r for k, r, _ in items}, self.disk()['rows'])
 
     def test_new_day_and_zone_change_rewrite_the_base_and_drop_the_log(self):
         with self.mod['exclusive'](self.root):
@@ -302,7 +298,7 @@ class DailyLog(unittest.TestCase):
             self.assertIsNone(again.lid)
             self.assertEqual(again.previous['rows'], data['rows'])
             items[0] = self.item(0, out=123)
-            again.retain({k: r for k, r, _ in items}, {digest('s')}, {k: q for k, _, q in items})
+            again.retain({k: r for k, r, _ in items}, {digest('s')}, {k: q for k, _, q in items}, True)
             raw = (self.root / 'today.json').read_bytes()
             self.assertTrue(self.mod['sealed'](raw))
             self.assertEqual(self.disk()['rows'][items[0][0]][1][2], 123)

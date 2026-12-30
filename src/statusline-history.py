@@ -8,7 +8,7 @@ statusline-tokens.py 用 runpy 加载本脚本：本地计价时，以及别的�
   Books.quote(usage)               → (金额 | None, 是否存疑)；None = 查不到价格
   Books.today(logs, own, partial)  → Today(amount, partial, reliable, state, category)，并更新当日留存
   manage(root, cache, command)     维护账目文件
-usage 是 statusline-tokens.py 的 Usage，这里只按名字取它的字段与 merged / conflicts / quality / used /
+usage 是 statusline-tokens.py 的 Usage，这里只按名字取它的字段与 merged / conflicts / used /
 incomplete，不导入那个脚本。
 
 用法：python3 -I statusline-history.py <账目目录> <缓存目录> <命令>
@@ -193,6 +193,13 @@ def day_row(u):
                -1 if u.stamp is None else u.stamp, int(u.incomplete))
 
 
+def copy_rank(u):
+    """决定副本优先级的字段：[完成块, 输出量, 用量完整, 有模型名, 不缺 1h 明细]。随今日汇总落盘，
+    删掉日志以后也能与剩余副本比较（形状见 daily_ok）。"""
+    return [int(u.stop), u.out or 0, int(not u.incomplete), int(bool(u.model)),
+            int(not (u.write and u.hour is None))]
+
+
 def fork_usage(copies):
     """按稳定顺序合并各分叉的同一消息，平级优先选计费细节完整的副本。copies 是 [(Usage, 来源摘要), …]
     → (合并后的 Usage, 是否冲突, 提供读数的来源)。"""
@@ -200,7 +207,7 @@ def fork_usage(copies):
         u, source = copy
         # 缺了哪些字段也参与排序：前两项相同的副本仍有确定的先后
         lacks = bool(u.write and u.hour is None), u.out is None, u.write is None, u.inp is None, u.read is None
-        return u.quality(), day_row(u), lacks, source
+        return copy_rank(u), day_row(u), lacks, source
 
     copies = sorted(copies, key=priority)
     event = peer = level = None
@@ -629,10 +636,9 @@ class Books:
                     uncertain = (ts, prices[key])
         return (uncertain[1], True) if uncertain else (None, True)
 
-    def retain(self, rows, sources, quality=None, complete=True):
+    def retain(self, rows, sources, quality, complete):
         """Keep deleted sources, replace corrected live files, deduplicate restored copies.
         complete：sources 是全部还在的日志。不全时不在里面的不等于删了，不因此清扫断点。"""
-        quality = {} if quality is None else quality
         if self.previous:
             removed = set()
             old_quality = self.previous.get('quality', {})
@@ -684,7 +690,7 @@ class Books:
         hour = min(hour, write)
         return (inp*pi + out*po + read*pr + (write-hour)*pw + hour*ph) / 1_000_000, uncertain
 
-    def today(self, logs, own, partial=False):
+    def today(self, logs, own, partial):
         """今天所有会话里与当前会话同类别的合计（类别取不到则全部）→ Today，并更新当日留存。
         logs 逐份给出 (来源摘要, 逐条 Usage, 没有 ID 的消息的时刻)，给 None 表示有日志还没追平：返回 pending，
         这一轮不动留存；取 logs 时抛的异常归 error。own 是当前会话主日志的 Usage，只用来定类别。
@@ -736,7 +742,7 @@ class Books:
                 if usage.stamp != first:
                     usage = usage._replace(stamp=first)
                 # 行必须是 list：与 today.json 读回的内容比较，元组会让每轮都重写
-                retained[key], quality[key] = [winner, list(day_row(usage)), conflict], usage.quality()
+                retained[key], quality[key] = [winner, list(day_row(usage)), conflict], copy_rank(usage)
         total = reliable = Decimal(0)
         priced = False
         self.retain(retained, sources, quality, complete)

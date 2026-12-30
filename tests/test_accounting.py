@@ -888,7 +888,7 @@ class LocalAccounting(fixtures.Base):
         """当前会话的类别：今日合计按主日志用量认出来的那个。"""
         root = Path(tempfile.mkdtemp(dir=self.d))
         with runpy.run_path(HISTORY)['books'](root, root / 'cache', self.now, 'UTC') as book:
-            return book.today([], st.messages(main=True)).category
+            return book.today([], st.messages(main=True), False).category
 
     def test_model_category_and_session_category(self):
         def alone(model):
@@ -1397,7 +1397,7 @@ class LocalAccounting(fixtures.Base):
         module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
         with module['exclusive'](root):
             first = self.history(root, self.now, 'UTC', {}, '')[1]
-            first.retain({}, set())
+            first.retain({}, set(), {}, True)
             for _ in range(2):                  # 没有 retain（扫描未追平）的轮次不会丢标记
                 self.assertTrue(self.history(root, self.now, 'Etc/UTC', {}, '')[1].changed_zone)
 

@@ -340,12 +340,12 @@ def prefix_ok_at(path, fs, size, external=False):
     """小日志追加时核对完整旧前缀，大日志每轮轮换核对一个区块。"""
     off = fs['off']
     blocks = fs.get('blocks', [])
-    if not isinstance(blocks, list) or len(blocks) != (off + VERIFY_BLOCK - 1) // VERIFY_BLOCK:
+    if len(blocks) != (off + VERIFY_BLOCK - 1) // VERIFY_BLOCK:
         return False
     if not blocks or (len(blocks) == 1 and size == off):
         return True
     index = fs.get('verify', 0)
-    if not nn_int(index) or index >= len(blocks):
+    if index >= len(blocks):
         return False
     fs['verify'] = (index + 1) % len(blocks)
     with transcript_stream(path, external) as f:
@@ -456,12 +456,6 @@ class Usage(namedtuple('Usage', 'mid stop inp out write read hour model stamp'))
 
     def conflicts(self, other):
         return any(x is not None and y is not None and x != y for x, y in zip(self.counts, other.counts))
-
-    def quality(self):
-        """决定副本优先级的字段：[完成块, 输出量, 用量完整, 有模型名, 不缺 1h 明细]。随今日汇总落盘，
-        删掉日志以后也能与剩余副本比较。"""
-        return [int(self.stop), self.out or 0, int(not self.incomplete), int(bool(self.model)),
-                int(not (self.write and self.hour is None))]
 
 
 def transcript_event(line, priced):
@@ -809,7 +803,7 @@ def checkpoint_matches(path, info, fs, rotation=None):
             or (info.st_size == fs['off'] and fs.get('end_mtime_ns', info.st_mtime_ns) != info.st_mtime_ns)
             or tail_fp(path, fs['off'], external) != fs['fp']):
         return False
-    if external and isinstance(fs.get('blocks'), list) and fs['blocks']:
+    if external and fs.get('blocks'):
         # 借当前会话的轮次推进校验，已追平的外部文件无需单独重写断点。
         fs['verify'] = rotation % len(fs['blocks'])
     return prefix_ok_at(path, fs, info.st_size, external)
@@ -981,7 +975,7 @@ def dated_changes(turn, mids, quote):
     return dated
 
 
-def local_ledger(st, turn, book, source, budget, scan_budget):
+def priced_bill(st, turn, book, source, budget, scan_budget):
     total = Decimal(0)
     unpriced, counted = len(st['nameless']), set()
     uncertain = 0
@@ -1039,7 +1033,7 @@ def local_bill(st, turn, now, kv, scan_budget):
     try:
         with history_module()['books'](data_root(kv), Path(TMP), now, kv.get('zone'), kv.get('prices', ''),
                                        kv.get('dated', '')) as book:
-            return local_ledger(st, turn, book, source, _limit_usd(kv.get('budget')), scan_budget)
+            return priced_bill(st, turn, book, source, _limit_usd(kv.get('budget')), scan_budget)
     except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError,
             ImportError, AttributeError, RecursionError):
         return Bill(source, state='error')
@@ -1908,11 +1902,11 @@ def quota_merge(st, kv, now):
         sr5, sp5, sp7, strack = shared if shared else (None, None, None, None)
         if sr5 is not None and sr5 > now + QUOTA_R5_MAX:     # 「更晚的窗口胜出」会让假窗口一直粘着
             sr5 = sp5 = strack = None
-        seen = st.get('qraw') if isinstance(st.get('qraw'), dict) else {}
+        seen = st.get('qraw', {})
 
         def last_of(k, reset_text):                        # 本会话上次见到的 raw（同一窗口才算）
             v = seen.get(k)
-            if isinstance(v, list) and len(v) == 2 and v[0] == reset_text and isinstance(v[1], str):
+            if v and v[0] == reset_text:
                 try:
                     return quota_trunc(v[1])
                 except (InvalidOperation, ValueError):
@@ -1958,11 +1952,9 @@ def quota_merge(st, kv, now):
         keep = track5 or strack
         if shared is None or (n5r, n5p, n7) != (sr5, sp5, sp7) or keep != strack:
             quota_write(path, n5r, n5p, n7, keep)
-        record = st['qraw'] if isinstance(st.get('qraw'), dict) else {}
         for k in ('q5', 'q7'):
             if raw[k]:
-                record[k] = [raw[k][2], kv[k].split(',')[0].strip()]
-        st['qraw'] = record
+                st.setdefault('qraw', {})[k] = [raw[k][2], kv[k].split(',')[0].strip()]
         if track5:
             st.setdefault('trk', {})['q5'] = track5
     except Exception:
@@ -1991,10 +1983,6 @@ def day_bounds(now):
 
 def num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-
-
-def nn_int(v):
-    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
 def main():
