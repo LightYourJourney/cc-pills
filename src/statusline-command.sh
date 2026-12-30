@@ -1086,7 +1086,9 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
       transcript: ((.transcript_path | strings | select(index("\u0000") == null) | @uri) // "-"),
       sid: ((.session_id | strings | select(test("\\p{Cc}") | not)) // "-"),
       # 提问 ID：只收 [A-Za-z0-9_-]{1,64}（任何别的字符、含换行，整个按没有；首次提问前字段不存在）
-      prompt: ((.prompt_id | strings | select(length >= 1 and length <= 64 and (test("[^A-Za-z0-9_-]") | not))) // "-")
+      prompt: ((.prompt_id | strings | select(length >= 1 and length <= 64 and (test("[^A-Za-z0-9_-]") | not))) // "-"),
+      # 模型名只用来定今日合计的类别（名字含不含 claude），别的字符换成 _ 无妨：pack 里不能有空白与通配符
+      model_id: ((.model | obj | .id | strings | select(length > 0) | gsub("[^A-Za-z0-9._-]"; "_")) // "-")
     };
   def quota($q):                              # → [已用%, 重置倒计时, "已用,resets_at"]
     if $q.percent == null then ["-", "-", "-"]
@@ -1140,10 +1142,10 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
     (if $p.observed != true or $p.miss_at == null or $p.expired or $p.miss_at > $now + 60 or $now - $p.miss_at >= $misslive then "-"
      else "\([($p.misses // 1 | floor), 999] | min) \(if $p.rewritten == null then "-" else ($p.rewritten | hfmt) end)" end),
     # pack：交给 token 助手的 stdin 字段，空格分隔的「键=值」，没有的不写。派生后台时不加引号展开：值只有
-    # 数字写法与逗号、expired、三个周期名和 [A-Za-z0-9_-]（提问 ID），不含空白与通配符。
+    # 数字写法与逗号、expired、三个周期名和 [A-Za-z0-9._-]（提问 ID、模型名），不含空白与通配符。
     # start 是这个 Claude Code 进程的启动时刻，由总时长倒推：同一会话可以同时开在两个终端里，助手靠它分辨读数是谁的
     ([ "cost=\($cost)", "q5=\(if $q5[0] == "expired" then "expired" else $q5[2] end)",
-       "q7=\($q7[2])", "sp=\($sp)", "pid=\($in.prompt)",
+       "q7=\($q7[2])", "sp=\($sp)", "pid=\($in.prompt)", "model=\($in.model_id)",
        "start=\(if $in.lasted == null then "-" else $now - ($in.lasted / 1000 | floor) | if . > 0 then . else "-" end end)" ]
      | map(select(endswith("=-") | not)) | join(" "))
   ] | map(tostring | gsub("[\t\n]"; " ") | gsub("\\p{Cc}"; "")   # 约束 16：按 Unicode 剔除控制字符（含 C1，

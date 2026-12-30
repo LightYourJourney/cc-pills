@@ -6,7 +6,7 @@ statusline-tokens.py 用 runpy 加载本脚本：本地计价时，以及别的�
       配置里的自定义价原文，zone 空 = 沿用已保存的时区。正常退出时清扫日志已删或日界已过的断点。
   Books.day                        预算时区里 (今天开始, 明天开始)
   Books.quote(usage)               → (金额 | None, 是否存疑)；None = 查不到价格
-  Books.today(logs, own, partial)  → Today(amount, partial, reliable, state, category)，并更新当日留存
+  Books.today(logs, own, partial, model)  → Today(amount, partial, reliable, state, category)，并更新当日留存
   manage(root, cache, command)     维护账目文件
 usage 是 statusline-tokens.py 的 Usage，这里只按名字取它的字段与 merged / conflicts / used /
 incomplete，不导入那个脚本。
@@ -690,12 +690,13 @@ class Books:
         hour = min(hour, write)
         return (inp*pi + out*po + read*pr + (write-hour)*pw + hour*ph) / 1_000_000, uncertain
 
-    def today(self, logs, own, partial):
+    def today(self, logs, own, partial, model):
         """今天所有会话里与当前会话同类别的合计（类别取不到则全部）→ Today，并更新当日留存。
         logs 逐份给出 (来源摘要, 逐条 Usage, 没有 ID 的消息的时刻)，给 None 表示有日志还没追平：返回 pending，
-        这一轮不动留存；取 logs 时抛的异常归 error。own 是当前会话主日志的 Usage，只用来定类别。
+        这一轮不动留存；取 logs 时抛的异常归 error。own 是当前会话主日志的 Usage，只用来定类别；
+        里面还定不出来时（没提问、没有响应）看 model，即 Claude Code 说的当前模型名，不知道就是空串。
         partial：调用方已知这批日志不全（不在里面的不当成删了）。"""
-        category = session_category(own)
+        category = session_category(own) or model_category(model)
         try:
             amount, partial, reliable = self.summed(logs, category, partial)
             state = 'pending' if reliable is None else 'incomplete' if amount is None else None

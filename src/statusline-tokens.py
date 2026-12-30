@@ -5,6 +5,7 @@
       statusline-tokens.py --provider-state <cc-switch.db>   诊断探针，见 provider_probe
   cost=<美元>            stdin cost.total_cost_usd（订阅模式的等价价值；中转站无账本时的回落）
   pid=<提问 ID>          stdin prompt_id（只收 [A-Za-z0-9_-]{1,64}，否则按没有；本轮花费的切换依据，见 2）
+  model=<模型名>         stdin model.id（[A-Za-z0-9._-] 以外的字符换成 _）；日志里还没有响应时，今日合计按它定类别
   start=<时刻>           Claude Code 进程的启动时刻（epoch 秒，由 stdin cost.total_duration_ms 倒推）；同一会话开在几个终端里
                          时靠它分辨读数是谁的（见 enter_process），没有就一律当同一个进程
   q5=<已用%>,<resets_at>  5 小时额度（rate_limits.five_hour）；本会话的 5h 窗口已过期时传 q5=expired（见 7）
@@ -975,7 +976,7 @@ def dated_changes(turn, mids, quote):
     return dated
 
 
-def priced_bill(st, turn, book, source, budget, scan_budget):
+def priced_bill(st, turn, book, source, budget, model, scan_budget):
     total = Decimal(0)
     unpriced, counted = len(st['nameless']), set()
     uncertain = 0
@@ -996,7 +997,7 @@ def priced_bill(st, turn, book, source, budget, scan_budget):
     root, own = projects_root(), {tuple(fs['file_id']) for fs in st['files'].values()}
     missed = os.path.islink(root) or any(
         (info.st_dev, info.st_ino) not in own for _, info in project_logs(root, book.day[0], linked=True))
-    today = book.today(day_logs(st, book.day, scan_budget), st.messages(main=True), missed)
+    today = book.today(day_logs(st, book.day, scan_budget), st.messages(main=True), missed, model)
     alert = None
     if today.partial:
         if budget and today.amount is not None and today.amount >= budget:
@@ -1033,7 +1034,7 @@ def local_bill(st, turn, now, kv, scan_budget):
     try:
         with history_module()['books'](data_root(kv), Path(TMP), now, kv.get('zone'), kv.get('prices', ''),
                                        kv.get('dated', '')) as book:
-            return priced_bill(st, turn, book, source, _limit_usd(kv.get('budget')), scan_budget)
+            return priced_bill(st, turn, book, source, _limit_usd(kv.get('budget')), kv.get('model', ''), scan_budget)
     except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError,
             ImportError, AttributeError, RecursionError):
         return Bill(source, state='error')
@@ -2021,9 +2022,10 @@ def main():
     if loaded is not None and (not hashed or loaded.get('sid') == sid):
         st = loaded
     # Claude Code 从会话一开始就给出日志路径，文件要等第一问才建：还没花过钱的按一份空日志算，今日合计与日预算
-    # 照常给。别的情形（日志被删、不是普通文件、不写日志的会话）没有可信的读数，不出数，渲染侧沿用旧缓存。
+    # 照常给。花过钱仍没有日志的是从不写日志的会话：先前给过的 0 作废，照常输出但不给中转站的账单（见下）。
+    # 别的情形（日志被删、不是普通文件、花费未知）没有可信的读数，不出数，渲染侧沿用旧缓存。
     fresh = not os.path.isfile(path)
-    if fresh and (cost != 0 or st['files'] or os.path.lexists(path)):
+    if fresh and (cost is None or st['files'] or os.path.lexists(path)):
         return expire_day(kv)
     file_stats = {} if fresh else {p: os.stat(p) for p in transcript_files(path)}
     # 路径移走但旧文件仍在，或首次接入账本时，旧游标不再代表这次要统计的文件与尾部。
@@ -2051,13 +2053,14 @@ def main():
 
     now = time.time()
     turn, spent, bill = Turn(st), None, None
-    # 按来源分支的只有这一处：挑账单函数。本地计价与 CC Switch 要等日志追平；订阅没追平也给账单，本轮花费
-    # 照常记下金额（下一问的起点才对）。设了中转站而拿不到账单时不回落到 stdin 费用——计价来源不同。
-    if local and caught_up:
+    # 按来源分支的只有这一处：挑账单函数。本地计价与 CC Switch 要等日志追平，花过钱却没有日志的算不出；订阅
+    # 不看日志，本轮花费照常记下金额（下一问的起点才对）。设了中转站而拿不到账单时不回落到 stdin 费用——计价来源不同。
+    logged = caught_up and not (fresh and cost)
+    if local and logged:
         bill = local_bill(st, turn, now, kv, scan_budget)
     else:
         expire_day(kv)
-        if db and caught_up:
+        if db and logged:
             bill = ccswitch_bill(db, sid, st, turn, now)
         elif not (relay_path or local) and cost is not None:
             bill = stdin_bill(cost)
@@ -2065,7 +2068,14 @@ def main():
     pid = pid if pid and TURN_ID.fullmatch(pid) else None
     if bill:
         if bill.total is not None:                   # 本轮花费：没有可信的差额就不输出
-            spent = turn.settle(pid, bill.source, now, bill.total, bill.dated, bill.unpriced, bill.uncertain)
+            sample = bill.source, now, bill.total, bill.dated, bill.unpriced, bill.uncertain
+            spent = turn.settle(pid, *sample)
+            if bill.dated is not None:
+                # 日志、账本算出的总额整个会话只有一份：停着的进程也各记一次，否则它的下一问会从自己上次见到的金额
+                # 算起，把别的进程这段时间花的算进去。stdin 费用各进程各是各的，不替它们记
+                for p in st['parked']:
+                    if 'turn' in p:
+                        Turn(p).settle(p['turn']['id'], *sample)
         if bill.partial:
             st['trk'].pop('day', None)
         if bill.limit is not None:

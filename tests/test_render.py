@@ -1914,6 +1914,10 @@ class Semantics(unittest.TestCase):
                 ('进程启动时刻由总时长倒推', frame(lasted=90999), [*full.values(), f'start={sb.now - 90}']),
                 ('总时长离谱', frame(lasted=1e300), list(full.values())),
                 ('总时长是负数', frame(lasted=-5), list(full.values())),
+                ('模型名里空白与通配符换成 _', {**frame(lasted=90999), 'model': {'id': 'us.claude-x[1m] *é'}},
+                 [*full.values(), 'model=us.claude-x_1m____', f'start={sb.now - 90}']),
+                ('模型名是空串', {**frame(), 'model': {'id': ''}}, list(full.values())),
+                ('模型名不是字符串', {**frame(), 'model': {'id': 5}}, list(full.values())),
                 ('全部缺失', frame(cost=None, short=None, week=None, gate=None, pid=None), []),
             ]
             for i, (name, fields, want) in enumerate(cases):
