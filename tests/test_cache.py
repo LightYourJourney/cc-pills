@@ -1078,9 +1078,9 @@ class RefreshState(unittest.TestCase):
             skip = os.path.join(self.sb.tmp, 'claude-sl-skip-sig')
             if os.path.exists(skip):                  # 时间戳续到现在：重跑只能是因为签名变了
                 with open(skip) as f:
-                    old = f.read().split('\t')[0]
+                    rows = [row.split('\t') for row in f.read().splitlines()]
                 with open(skip, 'w') as f:
-                    f.write(f'{old}\t{int(time.time())}\n')
+                    f.writelines(f'{sig}\t{int(time.time())}\t{asked}\n' for sig, _, asked in rows)
             before = calls()
             subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'sig', 'relay',
                             *(f'{k}={v}' for k, v in pack.items())],
@@ -1090,9 +1090,9 @@ class RefreshState(unittest.TestCase):
         self.assertEqual(run(pack), 1)
         self.assertEqual(run(pack), 0, '什么都没变却又跑了一次 token 助手')
         self.assertEqual(run(dict(pack, start='1798541290')), 0, '进程启动时刻是倒推的，各帧差一秒：不进签名')
+        self.assertEqual(run(dict(pack, pid='p9')), 1, '换了提问却沿用旧结果')
         changes = [(k, dict(pack, **{k: v}), '') for k, v in
-                   (('cost', '1.6'), ('q5', 'expired'), ('q7', f'41,{r7}'), ('sp', f'31,{r7},daily'),
-                    ('pid', 'p2'), ('zz', '2'))]
+                   (('cost', '1.6'), ('q5', 'expired'), ('q7', f'41,{r7}'), ('sp', f'31,{r7},daily'), ('zz', '2'))]
         changes += [(line, pack, line) for line in (
             'warn_at = 60', 'bad_at = 70', 'model_price = custom-x,1,2,3,4,5',
             'model_price_at = 2026-12-14T00:00:00Z,custom-x,1,2,3,4,5', 'daily_budget_usd = 20',
@@ -1102,6 +1102,41 @@ class RefreshState(unittest.TestCase):
                 self.assertEqual(run(changed, extra), 1, '改了却沿用旧结果')
                 self.assertEqual(run(changed, extra), 0)
                 self.assertEqual(run(pack), 1, '改回来却沿用旧结果')
+
+    def test_two_terminals_taking_turns_do_not_restart_the_helper(self):
+        """同一会话开在两个终端里，两边的输入不同、轮流出帧：各和自己那一问上次的比，都没变就都跳过。日志或自己的输入
+        变了照样重算，间隔满了也各算各的。"""
+        env, calls, _ = self.stub_helper()
+        tp = os.path.join(self.sb.dir, 't.jsonl')
+        skip = os.path.join(self.sb.tmp, 'claude-sl-skip-duo')
+
+        def frame(asked, cost):
+            subprocess.run(['bash', SCRIPT, '--refresh', self.sb.repo, tp, 'duo', 'sub', f'cost={cost}', f'pid={asked}'],
+                           env=env, capture_output=True, check=True, timeout=60)
+            return calls()
+
+        def log(text):
+            with open(tp, 'a') as f:
+                f.write(text)
+
+        log('{}\n')
+        self.assertEqual([frame(*x) for x in (('a', 1), ('b', 2), ('a', 1), ('b', 2), ('a', 1))], [1, 2, 2, 2, 2])
+        self.assertEqual([frame(*x) for x in (('a', 1.5), ('b', 2), ('a', 1.5))], [3, 3, 3], '只有自己的输入变了')
+        log('{}\n')
+        self.assertEqual([frame(*x) for x in (('a', 1.5), ('b', 2), ('a', 1.5), ('b', 2))], [4, 5, 5, 5], '日志变了')
+
+        def asked(expire=''):                               # 跳过文件里有哪几问；expire 里的改成一分钟前算的
+            with open(skip) as f:
+                rows = [row.split('\t') for row in f.read().splitlines()]
+            with open(skip, 'w') as f:
+                f.writelines(f'{sig}\t{int(at) - 60 * (who in expire)}\t{who}\n' for sig, at, who in rows)
+            return [who for _, _, who in rows]
+
+        self.assertEqual(asked(expire='a'), ['a', 'b'])
+        self.assertEqual([frame(*x) for x in (('b', 2), ('a', 1.5), ('b', 2), ('a', 1.5))], [5, 6, 6, 6], '只有 a 满了间隔')
+        self.assertEqual(asked(expire='ab'), ['b', 'a'])
+        frame('c', 0)
+        self.assertEqual(asked(), ['c'], '满了间隔的反正要重算，不留')
 
     def test_refresh_forwards_the_pack_untouched(self):
         """--refresh 在 mode 之后的参数原样交给助手：逐项、按序，不认识的键也照转。"""
@@ -1118,7 +1153,7 @@ class RefreshState(unittest.TestCase):
         self.assertEqual(got[5:], pack)
 
     def test_tabs_and_newlines_in_the_arguments_do_not_defeat_the_skip(self):
-        """跳过文件是一行、tab 分隔：会话 ID 或 transcript 路径里的制表符 / 换行写进签名前换成空格，
+        """跳过文件每条一行、tab 分隔：会话 ID 或 transcript 路径里的制表符 / 换行写进签名前换成空格，
         否则读回来永远对不上、每轮都重跑。"""
         env, calls, _ = self.stub_helper()
         for i, ch in enumerate('\t\n'):
@@ -1138,7 +1173,7 @@ class RefreshState(unittest.TestCase):
                     self.assertEqual(len(new), 1, new)
                     with open(os.path.join(self.sb.tmp, new[0]), newline='') as f:
                         line = f.read()
-                    self.assertEqual((line.count('\n'), line.count('\t')), (1, 1), repr(line))
+                    self.assertEqual((line.count('\n'), line.count('\t')), (1, 2), repr(line))
 
     def test_helpers_do_not_use_the_python_a_project_pins(self):
         """python3 可能是 pyenv / asdf / mise 的垫片，按工作目录里钉的版本选解释器。项目钉的版本没装时，

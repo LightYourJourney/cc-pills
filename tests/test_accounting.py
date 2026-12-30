@@ -1335,7 +1335,7 @@ class LocalAccounting(fixtures.Base):
                     self.assertEqual(self.local(start, pid)['turn'], want)
 
     def test_an_idle_terminal_is_not_charged_for_the_other_one(self):
-        """闲着的终端不出帧（没设 refreshInterval）、另一个接着花钱：会话金额是合起来的，闲着的那个的下一问从会话最近的
+        """闲着的进程不出帧（没设 refreshInterval）、另一个接着花钱：会话金额是合起来的，闲着的那个的下一问从会话最近的
         金额算起，不是从它自己上次出帧时见到的。回到同一问则照旧接着算，这期间的历史补记不算进去。"""
         one, two = 'start=1798541289', 'start=1798541306'
         self.local(one)
@@ -1344,12 +1344,48 @@ class LocalAccounting(fixtures.Base):
         self.append_row('m3')
         self.append_row('old', stamp=int(time.time()) - 3600)
         self.assertEqual(self.local(two, 'pid=b')['turn'], '4.0000')
-        self.assertEqual(self.local(one, 'pid=a')['turn'], '8.0000', '同一问：另一个终端花的也是这一问期间花的，补记的不是')
+        self.assertEqual(self.local(one, 'pid=a')['turn'], '8.0000', '同一问：另一个进程花的也是这一问期间花的，补记的不是')
         for mid in ('m4', 'm5'):
             self.append_row(mid)
             self.local(two, 'pid=b')
         self.append_row('m6')
-        self.assertEqual(self.local(one, 'pid=c')['turn'], '4.0000', '下一问：m4、m5 是另一个终端花的')
+        self.assertEqual(self.local(one, 'pid=c')['turn'], '4.0000', '下一问：m4、m5 是另一个进程花的')
+
+    def test_a_parked_turn_from_another_source_is_not_published(self):
+        """中转站换回订阅：停着的进程那份还是中转站的金额，不替它写进缓存，它自己刷新时才按新来源重新起算。"""
+        one, two = 'start=1798541289', 'start=1798541306'
+        self.local(one)
+        self.append_row('m2')
+        self.assertEqual(self.local(one, 'pid=a')['turn'], '4.0000')
+        self.assertIn('turnid=a\n', self.run_tok(self.tp, 'test', 'local=local', two, 'pid=b').stdout)
+        out = self.run_tok(self.tp, 'test', two, 'cost=1', 'pid=b').stdout
+        self.assertNotIn('turnid=a\n', out)
+        self.assertNotIn('rcost=', out)
+
+    def test_a_terminal_idle_for_hours_still_shows_its_next_turn(self):
+        """停了几个小时的进程回来提问：订阅与中转站的本轮花费都照常，不因为停得久就从头记起。停着的多半已经退出，
+        超过 15 分钟没刷新的不再替它写进缓存。"""
+        one, two = 'start=1798541289', 'start=1798541306'
+        for source, spent in (('local=local', '4.0000'), ('x=x', '3.0000')):
+            with self.subTest(source):
+                clock = self.now
+
+                def turns(*args):
+                    argv = [fixtures.PATH, self.tp, source, source, *args]
+                    with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, 'argv', argv), \
+                            mock.patch.object(time, 'time', lambda: clock), mock.patch.object(self.t, 'emit') as emit:
+                        self.t.main()
+                    return re.findall(r'^turnid=(.*)\nturn=(.*)$', '\n'.join(emit.call_args.args[0]), re.M)
+
+                turns(one, 'cost=1')
+                turns(one, 'cost=2', 'pid=a')
+                for wait, seen in ((800, 'ab'), (3600, 'b'), (3600, 'b')):
+                    clock += wait
+                    self.append_row(f'{source}{clock}', stamp=clock)
+                    self.assertEqual(''.join(asked for asked, _ in turns(two, f'cost={clock - self.now}', 'pid=b')), seen)
+                clock += 60
+                self.append_row(source, stamp=clock)
+                self.assertEqual(dict(turns(one, 'cost=5', 'pid=c'))['c'], spent)
 
     def test_a_line_written_just_after_the_last_read_still_counts(self):
         """日志行的时间戳早于落盘：响应夹在上次读日志与上次采样之间时，下一轮要算进本轮，不能当成历史补记。"""

@@ -13,7 +13,7 @@ import unicodedata
 import unittest
 
 from _util import (DISPLAY, EXAMPLE_CONF, LOCALE, RENDERER_FACTS, SCRIPT, STYLES, THEME, Sandbox, color_of,
-                   multibyte_locales, need_system_bash, run_facts, strip, width)
+                   multibyte_locales, need_system_bash, run_facts, strip, tok_line, width)
 
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'golden', 'render.json')
 WIDTHS = (220, 120, 80)
@@ -1786,6 +1786,21 @@ class Semantics(unittest.TestCase):
                     self.assertIn(f'\033[22;38;2;{want}m+$1.84', out, (motion, at))
                     self.assertIn('$36.32 +$1.84', strip(out))
 
+    def test_each_terminal_picks_its_own_turn_from_the_shared_cache(self):
+        """同一会话开在几个终端里：缓存里每个进程一组 turnid / turn / turnat，各取自己那一问的；都不是自己的不显示。"""
+        with Sandbox(conf_extra='motion = on') as sb:
+            groups = [('a', '0.5000', sb.now), ('b', '0.3000', sb.now - 60), ('c', '0.0000', None)]
+            with open(os.path.join(sb.tmp, 'claude-sl-tok-two.cache'), 'w') as f:
+                f.write(tok_line() + ''.join(f'turnid={i}\nturn={v}\n' + (f'turnat={at}\n' if at else '')
+                                             for i, v, at in groups))
+            lit, plain = sb.theme()['L_USD'], sb.theme()['T_SEC']
+            for prompt, want in (('a', (lit, '+$0.50')), ('b', (plain, '+$0.30')), ('c', None), ('d', None)):
+                with self.subTest(prompt):
+                    out = sb.render(sb.stdin('two', prompt_id=prompt), env=frozen_at(sb, sb.now))
+                    if want:
+                        self.assertIn(f'\033[22;38;2;{want[0]}m{want[1]}', out)
+                    self.assertEqual(strip(out).count('+$'), int(want is not None))
+
     def test_prompt_id_flows_from_stdin_to_the_turn_capsule(self):
         """端到端：stdin 的 prompt_id（jq 里取出、只收 [A-Za-z0-9_-]{1,64}）→ --refresh 参数 → 助手的本轮花费 →
         token 缓存 → 同步路径渲染成「+$x.xx」。换提问时要立即重算：签名带上提问 ID，不等 TOK_MIN_GAP（10 秒）。"""
@@ -1833,6 +1848,29 @@ class Semantics(unittest.TestCase):
             # 不合格的提问 ID 按没有：不改动记录里的提问
             sb.render(frame(9.0, prompt_id='bad id!'), env=live)
             turn_cache('2.0000', '坏的提问 ID 不切换提问')
+
+    def test_two_terminals_on_one_session_keep_showing_their_own_turn(self):
+        """端到端（真助手 + 真渲染）：同一会话开在两个终端里、轮流刷新，不管缓存最后是谁写的，两边的画面各有各的本轮花费。"""
+        with Sandbox() as sb:
+            tp = os.path.join(sb.dir, 't.jsonl')
+            with open(tp, 'w') as f:
+                f.write('{}\n')
+
+            def refresh(start, cost, *pid):
+                r = subprocess.run(['bash', SCRIPT, '--refresh', sb.repo, tp, 'duo', 'sub', f'cost={cost}',
+                                    *(f'pid={p}' for p in pid), f'start={sb.now - start}'], env=sb.env, capture_output=True, timeout=60)
+                self.assertEqual((r.returncode, r.stderr), (0, b''))
+
+            def shown(cost, pid):
+                return re.findall(r'\+\$[0-9.]+', strip(sb.render(sb.stdin('duo', cost=cost, prompt_id=pid))))
+
+            refresh(500, 5)
+            refresh(100, 0)
+            for a, b in ((7, 0.25), (7, 0.5), (8, 0.5)):
+                for cost, start, pid in ((a, 500, 'one'), (b, 100, 'two')):
+                    refresh(start, cost, pid)
+                    self.assertEqual(shown(cost, pid), [f'+${cost - (5 if pid == "one" else 0):.2f}'])
+                self.assertEqual(shown(a, 'one'), [f'+${a - 5:.2f}'], '缓存最后是另一个进程写的')
 
     def test_only_well_formed_prompt_ids_reach_the_helper(self):
         """jq 里只收 [A-Za-z0-9_-]{1,64}：别的字符（含空格、换行、非 ASCII）、超长、空串、非字符串，整个按没有——
@@ -3485,6 +3523,20 @@ class QuotaShareRender(unittest.TestCase):
         _, out = self.case(q5=31, q7=61, shared=(30, 66), cache_extra=dict(q5raw='24,1', q7raw='60,1'))
         self.assertIn('5h 31%', out)
         self.assertIn('7d 61%', out)
+
+    def test_a_reading_seen_in_any_terminal_of_the_session_counts_as_seen(self):
+        """同一会话开在几个终端里：缓存里有每个进程上次的 raw。哪一份与本帧相同都算助手见过，用共享值；都不同才用 stdin。"""
+        sb = self.sb
+        rl = sb.stdin('a', q5=24, q7=60)['rate_limits']
+        r5, r7 = rl['five_hour']['resets_at'], rl['seven_day']['resets_at']
+        self.put(r7, f'{r5}\t30\t66\n')
+        with open(os.path.join(sb.tmp, 'claude-sl-tok-a.cache'), 'w') as f:
+            f.write(tok_line() + ''.join(f'q5raw={p5},{r5}\nq7raw={p7},{r7}\n' for p5, p7 in ((24, 60), (28, 64), (30, 66))))
+        for own, want in (((24, 60), (30, 66)), ((28, 64), (30, 66)), ((30, 66), (30, 66)), ((31, 67), (31, 67))):
+            with self.subTest(own):
+                out = strip(sb.render(sb.stdin('a', q5=own[0], q7=own[1]), 220))
+                self.assertIn(f'5h {want[0]}%', out)
+                self.assertIn(f'7d {want[1]}%', out)
 
     def test_cache_without_raw_uses_stdin(self):
         _, out = self.case(q5=24, q7=60, shared=(30, 66), raw=False)

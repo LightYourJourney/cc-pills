@@ -27,7 +27,8 @@
      起点按 pid（stdin 的 prompt_id）切换；规则、采样区间与记录都在 Turn。记录（含区间里还没结算的消息变动）
      存在断点的可选键 st['turn']，同一会话开在几个终端里时各进程各记各的（enter_process）。订阅用 stdin 费用
      （计价来源 stdin），中转站用账本（计价来源 ccswitch）/ 本地计价（计价来源就是计价键）的会话金额。
-     缓存里随 turn 写出 turnid：换提问后、下一次刷新前，渲染侧发现它与 stdin 的 prompt_id 不符就不显示。
+     缓存里随 turn 写出 turnid：换提问后、下一次刷新前，渲染侧发现它与 stdin 的 prompt_id 不符就不显示。缓存整个会话
+     只有一份，所以停着的进程的 turnid / turn / turnat 也各写一组（见下「输出」）。
   3. 主对话 compact 次数（主 transcript 的 system/compact_boundary 且非 sidechain）。
   4. 默认对本会话去重用量按模型逐笔估价，本地自然日合计跨项目按消息 ID 去重，只合计与当前会话同类别
      （Claude / 第三方）的消息。价格、名字规则、类别判断与当日留存都在 statusline-history.py（见其文件头），
@@ -81,6 +82,8 @@
      各会话的近期速率因此一致。第一行格式不变；第二行坏了（形状 / 数值 / 长度）按没有。
 
 输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个读数（键见 FIELDS）；拿不到的整行不写（不用占位符）。
+同一会话开在几个终端里时，最近刷新过的别的进程各有一组 turnid / turn / turnat 与 q5raw / q7raw 写在最前，键名相同；
+本进程的在后。
 bash 侧按键名取值、不认识的键忽略，所以新增读数只是多一行；首行与它的 TOK_V 不符（别的
 版本写的缓存）则整份不读。各键：
   in / out 总输入、输出    turn 本轮花费（十进制，写法同 rcost）    turnat 它最近一次上涨的时刻    turnid 它属于哪一问（prompt_id）
@@ -173,8 +176,8 @@ TRACK = {'q5': (900, 300), 'day': (600, 120), 'sp': (900, 300)}
 # 同一会话开在几个终端里时，各进程来自 stdin 的状态分开记（见 enter_process）
 PROC_KEYS = ('trk', 'turn', 'qraw')
 PROC_SKEW = 5                 # 同一个进程各帧倒推出的启动时刻至多差这么多秒（整秒取整、出帧到运行的延迟）
-PROC_KEEP = 900               # 替停着的进程记多久（秒）：它那份会随日志一直长（主栏 TOK_STALE 同值，那时缓存也已过期）
-PROC_MAX = 8                  # 记得住几个停着的进程
+PROC_MAX = 8                  # 记得住几个停着的进程；停多久都留着
+PROC_LIVE = 900               # 停着的进程这么久（秒）没刷新就不再替它写缓存：多半已经退出，回来时自己会刷新
 # 额度窗口：(窗口秒数, 窗口均速至少需已过的秒数, 是否并用近期速率)
 WINDOW = {'q5': (18000, 1800, True), 'q7': (604800, 86400, False)}
 # 网关花费限额按 period 取窗口（月按 UTC 自然月）；日限额并用近期速率，周 / 月同 7d 只用窗口均速
@@ -207,11 +210,10 @@ KEYS = ('in', 'out', 'cw', 'cr', 'unknown_reads')     # 与 Usage.vals 同序
 # 状态文件的临时名：落在 .claude-sl-* 下，被杀进程的遗留由主栏每日清理收走
 TMP_PREFIX = '.claude-sl-state.'
 # 输出的键（各自一行「键=值」）；bash 侧的 TOK_MAP 要认全这些键，由 tests/test_tokens.py 的契约测试守护
-FIELDS = ('in', 'out', 'turn', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
+FIELDS = ('in', 'out', 'turnid', 'turn', 'turnat', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
           'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0',
           'q5reset', 'q7reset', 'spwindow', 'rdate', 'rglobal', 'runcertain', 'q5eta', 'q7eta', 'deta', 'speta',
-          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate', 'hitpart', 'q5raw', 'q7raw', 'turnat',
-          'turnid')
+          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate', 'hitpart', 'q5raw', 'q7raw')
 
 
 def fmt(n):
@@ -780,8 +782,7 @@ def enter_process(st, start, now):
     终端里（第一个还开着就 claude -c）：会话 ID 与日志相同，费用、提问 ID、额度读数却各是各的，混成一份会把两边
     来回切换当成花费和用量。
     start 是进程的启动时刻，同一个进程恒定；None（旧版 Claude Code 不给总时长）一律当同一个进程。
-    没见过的进程按重启或恢复会话算，接着当前那份记。停太久的只留「见过」这件事：它再回来时从头记起，接着别人那份
-    会把两边金额的差当成花费。"""
+    没见过的进程按重启或恢复会话算，接着当前那份记。"""
     here, parked = st.get('start'), list(st.get('parked', ()))
     if None not in (here, start) and abs(start - here) > PROC_SKEW:
         left = {k: st.pop(k) for k in PROC_KEYS if k in st}
@@ -793,8 +794,7 @@ def enter_process(st, start, now):
         st.update({'trk': {}}, **{k: mine[k] for k in PROC_KEYS if k in mine})
         parked.append(dict(left, start=here, at=st['at']))
         here = start
-    st.update(start=start if here is None else here, at=now, parked=[
-        p if now - p['at'] < PROC_KEEP else {'start': p['start'], 'at': p['at']} for p in parked[-PROC_MAX:]])
+    st.update(start=start if here is None else here, at=now, parked=parked[-PROC_MAX:])
 
 
 def checkpoint_matches(path, info, fs, rotation=None):
@@ -1498,6 +1498,16 @@ class Turn:
     def rise(self):
         return self.st.get('turn', {}).get('rise', 0)
 
+    @property
+    def spent(self):
+        """上次采样时的本轮花费（Decimal）；没有可信的差额返回 None（隐藏）。"""
+        rec = self.st.get('turn')
+        if (rec is None or rec['id'] is None or rec['base'] is None
+                or rec['last_up'] > rec['base_up'] or rec['last_un'] > rec['base_un']):
+            return None
+        spent = Decimal(rec['last']) - Decimal(rec['base'])
+        return spent if spent >= 0 else None
+
     @staticmethod
     def _since(t):
         return max(0, int(t) - TURN_LAG)
@@ -1578,9 +1588,7 @@ class Turn:
                            'last': format(total, 'f'), 'recent': format(recent.quantize(TURN_Q), 'f'), 't': now,
                            'ep': source, 'last_up': unpriced, 'last_un': uncertain, 'base_up': bu, 'base_un': bc,
                            'rise': rise, 'changes': {mid: e for mid, e in changes.items() if e}}
-        if ident is None or base is None or unpriced > bu or uncertain > bc or total < base:
-            return None
-        return total - base
+        return self.spent
 
 
 def hit_totals(st):
@@ -2139,6 +2147,16 @@ def main():
     lines = [f"TOK={kv.get('fmt', '0')}"]
     if hashed:
         lines.append(f'sid={sid}')  # 摘要只用于定位，读数仍按完整 ID 核对归属。
+    # 缓存整个会话只有一份：停着的进程各自的本轮花费（来源与本次相同的）与上次的额度读数写在前面，本进程的随其余
+    # 读数在后，画面各认自己的
+    source = bill.source if bill and bill.total is not None else None
+    for p in st['parked']:
+        if now - p['at'] >= PROC_LIVE:
+            continue
+        parked = Turn(p)
+        if parked.spent is not None and p['turn']['ep'] == source:
+            lines += [f'turnid={parked.id}', f'turn={ledger_amount(parked.spent)}', f'turnat={int(parked.rise)}']
+        lines += [f'{k}raw={pct},{resets}' for k, (resets, pct) in p.get('qraw', {}).items()]
     lines += [f'{f}={d[f]}' for f in FIELDS if d.get(f, '-') != '-']
     # 缓存每行一个字段。多行路径只从会话状态的 JSON 键读取。
     cache_path = '' if '\n' in path or '\r' in path else path

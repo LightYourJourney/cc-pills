@@ -898,24 +898,36 @@ class TurnSpend(Base):
         self.assertEqual(turn(one, 'cost=12', 'pid=c'), '1.5000', '第一个终端的下一问从它自己上次的金额算起')
         self.assertEqual(turn(two, 'cost=0.4', 'pid=b'), '0.4000')
 
+    def test_every_terminal_finds_its_own_turn_in_the_shared_cache(self):
+        """缓存整个会话只有一份：停着的进程各自的本轮花费也写进去，本进程的在最后，画面按提问 ID 各取各的。"""
+        tp = self.write('t.jsonl', [line('a', 1, 1, 'end_turn')])
+        one, two = 1798541289, 1798541306
+
+        def turns(start, *args):
+            out = self.run_tok(tp, 'tn', f'start={start}', *args).stdout
+            self.assertTrue(out.splitlines()[-1].startswith('tp='), out)
+            self.assertEqual(out.count('turnat='), sum(v != '0.0000' for v in re.findall(r'^turn=(.*)$', out, re.M)))
+            return re.findall(r'^turnid=(.*)\nturn=(.*)$', out, re.M)
+
+        turns(one, 'cost=10')
+        self.assertEqual(turns(one, 'cost=10.5', 'pid=a'), [('a', '0.5000')])
+        turns(two, 'cost=0')
+        self.assertEqual(turns(two, 'cost=0.3', 'pid=b'), [('a', '0.5000'), ('b', '0.3000')])
+        self.assertEqual(turns(one, 'cost=11', 'pid=a'), [('b', '0.3000'), ('a', '1.0000')])
+        self.assertEqual(turns(one, 'cost=11', 'pid=c'), [('b', '0.3000'), ('c', '0.0000')])
+
     def test_parked_processes_are_bounded(self):
-        """替停着的进程记账最多 15 分钟（它那份会随日志一直长）、最多记得八个。丢掉之后它再回来要从头记起：
-        接着别的进程那份算，会把两边金额的差当成花费。"""
+        """最多记得八个停着的进程。停多久都留着自己那份，回来接着用：接着别的进程那份算，会把两边金额的差当成花费。"""
         st = self.t.new_state()
         self.t.enter_process(st, 100, 1000)
         st['turn'] = ['a']
         self.t.enter_process(st, 200, 1010)
         self.assertEqual(st['turn'], ['a'], '没见过的进程按重启处理：接着当前那份')
         st['turn'].append('b')                                    # 从此各记各的
-        self.t.enter_process(st, 100, 1000 + 899)
-        self.assertEqual(st['turn'], ['a'])
-        self.t.enter_process(st, 200, 1900)
-        self.t.enter_process(st, 200, 1000 + 899 + 900)
-        self.assertEqual((st['turn'], st['parked']), (['a', 'b'], [{'start': 100, 'at': 1899}]))
-        self.t.enter_process(st, 100, 2800)
-        self.assertNotIn('turn', st)
-        self.assertEqual(st['trk'], {})
-        # 中间谁都没出过帧：没有漏记的，隔多久都接着用
+        for now in (1020, 50000):
+            self.t.enter_process(st, 200, now)
+        self.t.enter_process(st, 100, 99000)
+        self.assertEqual(st.get('turn'), ['a'], '另一个进程一直在用，停了一天的回来仍是自己那份')
         self.t.enter_process(st, 200, 99999)
         self.assertEqual(st['turn'], ['a', 'b'])
         for k in range(12):
@@ -2457,7 +2469,7 @@ class QuotaShare(Base):
         self.r5, self.r7 = now + 2 * 3600 + 600, now + 3 * 86400 + 600
         self.tp = self.write('q.jsonl', [line('a', 1, 1, 'end_turn')])
 
-    def go(self, sid, q5=None, q7=None, r5=None, r7=None, expired5=False, start=None):
+    def raw_go(self, sid, q5=None, q7=None, r5=None, r7=None, expired5=False, start=None):
         args = [] if start is None else [f'start={start}']
         if q5 is not None:
             args.append(f'q5={q5},{r5 or self.r5}')
@@ -2467,7 +2479,10 @@ class QuotaShare(Base):
             args.append(f'q7={q7},{r7 or self.r7}')
         r = self.run_tok(self.tp, sid, *args)
         self.assertEqual(r.stderr, '')
-        return dict(zip(FIELDS, self.fields(r.stdout)))
+        return r.stdout
+
+    def go(self, *args, **kw):
+        return dict(zip(FIELDS, self.fields(self.raw_go(*args, **kw))))
 
     def state(self, sid):
         return super().state(self.t.session_key(sid))
@@ -2494,15 +2509,19 @@ class QuotaShare(Base):
 
     def test_two_terminals_of_one_session_are_two_readers(self):
         """同一会话开在两个终端里，空闲的那个一直报旧读数。两边轮流刷新时旧读数不是「变小了」，新读数也不是「又涨了」：
-        否则共享值来回跳，每次回升都进追踪器，同账号所有会话都误报很快用完。"""
+        否则共享值来回跳，每次回升都进追踪器，同账号所有会话都误报很快用完。两边的读数都写进缓存，本进程的在后：
+        空闲的那边靠它认出自己的旧读数助手见过，改显示共享值。"""
         idle, busy = 1798541289, 1798541306
         self.go('S', q5=30, q7=40, start=idle)
         self.go('S', q5=33, q7=41, start=busy)
         rises = [c[1] for c in self.shared_tracker()['changes']]
         for _ in range(3):
             for start, q5, q7 in ((idle, 30, 40), (busy, 33, 41)):
-                self.go('S', q5=q5, q7=q7, start=start)
+                out = self.raw_go('S', q5=q5, q7=q7, start=start)
                 self.assertEqual(self.shared(), f'{self.r5}\t33\t41\n')
+                pairs = sorted(((30, 40), (33, 41)), key=lambda pair: pair == (q5, q7))
+                self.assertEqual(re.findall(r'^q[57]raw=.*$', out, re.M),
+                                 [f'{k}raw={v},{r}' for pair in pairs for k, v, r in zip(('q5', 'q7'), pair, (self.r5, self.r7))])
         self.assertEqual([c[1] for c in self.shared_tracker()['changes']], rises)
 
     def test_idle_session_follows_the_shared_value_without_a_big_jump(self):

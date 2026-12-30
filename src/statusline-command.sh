@@ -40,7 +40,8 @@
 #                                           没有 5h 时前两项写 -；7d 的 resets_at 充当账号标识。只有后台 python
 #                                           助手持锁（同名 .lock）合并写，同步路径只读第一行、不 fork；可选的第二行是助手共享的 5h 追踪器；见 docs/DECISIONS.md「额度账号级共享」）
 #   并发刷新幂等（同输入同输出 + mv 原子替换）；被 abort 杀掉的刷新进程由下一周期重试补上。
-#   token 缓存仍可读、输入（transcript 属性 / 交给助手的整张参数表，start= 除外 / 共享额度的整数取整）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
+#   token 缓存仍可读、输入（transcript 属性 / 交给助手的整张参数表，start= 除外 / 共享额度的整数取整）与同一问上次刷新时
+#   相同且相距不足 TOK_MIN_GAP 秒时跳过 python。
 #
 # 外观契约
 # --------
@@ -261,7 +262,7 @@ TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1�
 #   s          计价来源没变（订阅 ↔ 中转站、换计价配置）
 #   p          还是同一问
 # 以后加读数只要在这里写明它属于谁：哪些归属失效、怎么判，读缓存处统一处理，不用另列清空名单。
-TOK_MAP=" in:t_in: out:t_out: turn:p_turn:sp comp:comp: q5lv:q5lv:5 q5out:q5out:5 q7lv:q7lv:7 q7out:q7out:7 dlv:dlv:sdb dout:dout:sdb rcost:r_cost:s runpriced:r_unpriced:s rtoday:r_today:sd rlimit:r_limit:sd hit:t_hit: splv:splv:g spout:spout:g msgs:msgs: hit0:t_hit0: q5reset:: q7reset:: spwindow:: rdate:: rglobal:r_global:sd runcertain:r_uncertain:s q5eta:: q7eta:: deta:: speta:: rsource:r_source:s rpartial:r_partial:s rend:: ralert:r_alert:sd rest:r_est:s rgest:r_gest:s rstate:r_state:sd hitpart:t_hitpart: q5raw:: q7raw:: turnat:p_turnat:sp turnid:: "
+TOK_MAP=" in:t_in: out:t_out: turnid:: turn:p_turn:sp turnat:p_turnat:sp comp:comp: q5lv:q5lv:5 q5out:q5out:5 q7lv:q7lv:7 q7out:q7out:7 dlv:dlv:sdb dout:dout:sdb rcost:r_cost:s runpriced:r_unpriced:s rtoday:r_today:sd rlimit:r_limit:sd hit:t_hit: splv:splv:g spout:spout:g msgs:msgs: hit0:t_hit0: q5reset:: q7reset:: spwindow:: rdate:: rglobal:r_global:sd runcertain:r_uncertain:s q5eta:: q7eta:: deta:: speta:: rsource:r_source:s rpartial:r_partial:s rend:: ralert:r_alert:sd rest:r_est:s rgest:r_gest:s rstate:r_state:sd hitpart:t_hitpart: q5raw:: q7raw:: "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -818,8 +819,8 @@ countdown() {
 # 助手以后多要一个 stdin 字段，只改 jq 里的 pack 与助手读取的那一行（跳过签名随参数表自动带上）。
 if [ "${1:-}" = "--refresh" ]; then
   dir=${2:-}; tp=${3:-}; sid=${4:-}; mode=${5:-sub}
-  q7arg=""                                 # 共享额度按包里的 7d 读数定位（见 quota_shared）
-  for v in "${@:6}"; do [[ $v == q7=* ]] && q7arg=${v#q7=}; done
+  q7arg=""; asked=""                       # 共享额度按包里的 7d 读数定位（见 quota_shared）；跳过文件按提问分行
+  for v in "${@:6}"; do case $v in q7=*) q7arg=${v#q7=} ;; pid=*) asked=${v#pid=} ;; esac; done
   printf -v now '%(%s)T' -1
   session_key "$sid"
   # 私有缓存目录：默认位置不存在则创建（0700）；已存在但不是我们的就整轮放弃写缓存。
@@ -943,12 +944,19 @@ if [ "${1:-}" = "--refresh" ]; then
       [ -n "$sq5r" ] && { qdisp "$sq5p"; sigr="$sq5r:$QD"; }
       sig+="|q${sigr}:${sigq}"
     fi
-    sig=${sig//$'\t'/ }; sig=${sig//$'\n'/ }        # 跳过文件是一行、tab 分隔，而会话 ID 与路径里可能有这两种字符
+    sig=${sig//$'\t'/ }; sig=${sig//$'\n'/ }        # 跳过文件每条一行、tab 分隔，而会话 ID 与路径里可能有这两种字符
+    # 跳过文件每一问一行：签名、时刻、提问 ID。同一会话开在几个终端里时两边的输入不同、轮流出帧，只和最后一次比就
+    # 每帧都要重算。别的提问只留还在间隔之内的，再久的反正要重算
     skipf="${SLT}/claude-sl-skip-${skey}"
-    lsig=""; lts=0
-    cache_ok "$skipf" && IFS=$'\t' read -r lsig lts < "$skipf"
-    case "$lts" in ''|*[!0-9]*|???????????????????*) lts=0 ;; *) lts=$((10#$lts)) ;; esac
-    not_future "$lts" lts
+    lsig=""; lts=0; others=""
+    if cache_ok "$skipf"; then
+      while IFS=$'\t' read -r s t who; do
+        case "$t" in ''|*[!0-9]*|???????????????????*) t=0 ;; *) t=$((10#$t)) ;; esac
+        not_future "$t" t
+        if [ "$who" = "$asked" ]; then lsig=$s; lts=$t
+        elif [ $((now - t)) -lt "$TOK_MIN_GAP" ]; then others+="$s"$'\t'"$t"$'\t'"$who"$'\n'; fi
+      done < "$skipf"
+    fi
     if [ "$sig" != "$lsig" ] || [ $((now - lts)) -ge "$TOK_MIN_GAP" ] || ! cache_ok "$tokf0"; then
       tok=$(CLAUDE_SL_TMP=$SLT py "${HERE}/statusline-tokens.py" "${args[@]}" 2>/dev/null)
       # 约束 10：输出为空不覆盖旧缓存。新鲜度时间戳：同步路径据此丢弃长期未更新的派生值
@@ -957,7 +965,7 @@ if [ "${1:-}" = "--refresh" ]; then
       # 半截输出把完整的缓存换成了缺项的，12-10），同样不覆盖
       if [[ ${tok##*$'\n'} == tp=* ]] && put "$tokf0" "tok-${skey}" "$tok"; then
         put "${tokf0}.ts" "tokts-${skey}" "$now"
-        put "$skipf" "skip-${skey}" "$sig"$'\t'"$now"
+        put "$skipf" "skip-${skey}" "$others$sig"$'\t'"$now"$'\t'"$asked"
       fi
     fi
   fi
@@ -1237,6 +1245,7 @@ declare -A TK=()                                  # 缓存里读到的「键 →
 tokf="${SLT}/claude-sl-tok-${skey}.cache"
 tok_ok=1
 tok_loaded=0                                     # 读到本版格式的 token 缓存（区分「尚未刷新」与「刷新失败」）
+other=0                                          # 正在读的那组 turnid / turn / turnat 是别的提问的
 # 新鲜度：生产者写 <cache>.ts。超过 TOK_STALE 秒不读派生值（本轮花费、out、等级、hit、io、
 # msgs、comp），只保留 stdin 的额度百分比；没有 .ts 的旧缓存 / 预览假缓存按新鲜处理。
 if [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && { [ -e "${tokf}.ts" ] || [ -L "${tokf}.ts" ]; }; then
@@ -1274,6 +1283,13 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
         q5reset|q7reset|spwindow|q5raw|q7raw) case "$v" in *[!A-Za-z0-9.,+-]*) continue ;; esac ;; # 指数写法可含正负号，仅作字符串比对
         turnid) case "$v" in *[!A-Za-z0-9_-]*) continue ;; esac ;;         # 字符集同 jq 里的提问 ID
         *) case "$v" in 用尽) ;; *[!A-Za-z0-9.\$/]*) continue ;; esac ;;
+      esac
+      # 同一会话开在几个终端里时缓存仍是一份，每个进程各有一组 turnid / turn / turnat 和 q5raw / q7raw（最后刷新的在后）：
+      # 本轮花费只收本帧这一问的；额度的原始读数，有一份与本帧相同就留住它
+      case "$k" in
+        turnid) other=0; [ -z "$promptid" ] || [ "$v" = "$promptid" ] || { other=1; continue; } ;;
+        turn|turnat) [ "$other" = 0 ] || continue ;;
+        q5raw|q7raw) own=${k%raw}arg; [ -n "${!own}" ] && [ "${TK[$k]-}" = "${!own}" ] && continue ;;
       esac
       TK[$k]=$v
     done
