@@ -29,7 +29,7 @@
 #                                           会话键见 session_key：常规 ID 用原名，特殊 ID 为 _x… / _h…，
 #                                           摘要键（_h…）的缓存第二行另有 sid=<完整 ID>；
 #                                           旁的 .cache.ts 是写入时刻，超过 TOK_STALE 秒
-#                                           同步路径丢弃派生项，只保留 stdin 的额度百分比；
+#                                           同步路径丢弃这些读数，只保留 stdin 的额度百分比；
 #                                           窗口、日期、计价来源或提问换了的读数同样丢弃，归属见 TOK_MAP）
 #     $SLT/claude-statusline-<会话键>.json （statusline-tokens.py 的续读断点）与 claude-sl-vol-<会话键>.json
 #                                           （断点里每轮都变的部分，按摘要与前者配对）
@@ -40,7 +40,7 @@
 #                                           没有 5h 时前两项写 -；7d 的 resets_at 充当账号标识。只有后台 python
 #                                           助手持锁（同名 .lock）合并写，同步路径只读第一行、不 fork；可选的第二行是助手共享的 5h 追踪器；见 docs/DECISIONS.md「额度账号级共享」）
 #   并发刷新幂等（同输入同输出 + mv 原子替换）；被 abort 杀掉的刷新进程由下一周期重试补上。
-#   token 缓存仍可读、输入（transcript 属性 / 交给助手的整张参数表 / 共享额度的整数取整）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
+#   token 缓存仍可读、输入（transcript 属性 / 交给助手的整张参数表，start= 除外 / 共享额度的整数取整）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
 #
 # 外观契约
 # --------
@@ -72,7 +72,7 @@
 #   都没有 → 按订阅处理（订阅会话首个 API 响应之前还没有 rate_limits）。
 #   - 订阅：显示 $x——Claude Code 按标价估算的【等价价值】，订阅用户并不为它付费。
 #   - 中转站默认按 Transcript 与本地价格计算；日预算对照所有项目里同类模型（Claude / 第三方）的
-#     今日合计。缺价消息不猜价，今日统计不完整时隐藏预算与预测、今日金额带 ?。网关限额与本地预算独立。
+#     今日合计。缺价消息不猜价，今日合计不完整时隐藏预算与预测、今日金额带 ?。网关限额与本地预算独立。
 #   - 手动回退到 ccswitch：CC Switch 账本 + 尚未入账的尾部（实时），由 statusline-tokens.py 计算。
 #     账本与尾部按会话身份一对一核对，候选归属不明时标 ?。尾部按 CC Switch 的价格表
 #     与计价规则自算。有未计价消息（模型不在价格表）时显示「$x+」下限。另显示今日
@@ -241,7 +241,7 @@ STATUS_STALE=600         # 状态缓存超过此秒数未更新 → 整项隐藏
 STATUS_URL=https://status.claude.com/api/v2/status.json
 THEME_TTL=300            # 色板重算间隔（秒）：跟随 iTerm profile / 系统深浅色切换
 TOK_MIN_GAP=10           # 输入都未变时，token 助手最少间隔（秒）
-TOK_STALE=900            # token 缓存超过此秒数判陈旧：派生项隐藏（宁缺勿假）
+TOK_STALE=900            # token 缓存超过此秒数判陈旧：里面的读数隐藏（宁缺勿假）
 LOCK_STALE=30            # 后台刷新锁超过此秒数视为残锁
 CACHE_MAX_AGE=30         # 默认根内 token / skip / git 缓存、残留临时文件与空/仅含 owner 刷新锁目录的保留天数
                          # （会话状态另外要求记录里的 transcript 已不存在；后台每天清一次）
@@ -1863,8 +1863,8 @@ item git   git GIT "$g" ${gs:+"$gs"}
 item gitst git SEC "${gstatus:+[${gstatus}]}"
 # 模型名缩写链：全名 → 去 "Claude " 前缀与 " (…)" 后缀 → 首词取首字母（Opus 5.5 → O5.5）→ effort 取首字母。
 # 此前只按「两个词」处理，"Claude Opus 5.5 (1M context)" 会被缩成 "COpus 5.5 (1M context)"。
-# 无空格的名字（deepseek-flash[1M]、kimi-k2-0905[256k]）取首个 "-" 段并保留方括号里的
-# 上下文标记：deepseek[1M]；gpt-6.1-sol → gpt。带空格的仍按「首词首字母」缩（Opus 5.5 → O5.5）。
+# 无空格的名字取首个 "-" 段并保留方括号里的上下文标记：kimi-k2-0905[256k] → kimi[256k]，gpt-6.1-sol → gpt
+# （DeepSeek 例外，见下）。带空格的仍按「首词首字母」缩（Opus 5.5 → O5.5）。
 mbase=${model#Claude }; mbase=${mbase% (*)}
 m1=${mbase%% *}; mshort=$mbase
 if [ "$m1" != "$mbase" ]; then

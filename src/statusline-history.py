@@ -1,5 +1,5 @@
 """cc-pills 本地账：内置价与价格记录、单条计价、今日合计与当日留存。没有数据库与常驻进程。
-statusline-tokens.py 只在本地计价与过期清理时用 runpy 加载本脚本（订阅与 CC Switch 模式不加载）。
+statusline-tokens.py 用 runpy 加载本脚本：本地计价时，以及别的计价来源下有 today.json 要清理时。
 
 接口：
   books(root, cache, now, zone='', prices='', dated='')   持锁打开一个配置目录的本地账 → Books；prices / dated 是

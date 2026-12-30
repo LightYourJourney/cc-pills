@@ -1724,7 +1724,7 @@ class Install(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.dest)), sorted(names))
 
     def test_rollback_main_after_user_removed_the_old_panel(self):
-        """装有面板时 update main，按 README 删掉面板脚本后回滚：视为已停用，不装回来也不拒绝；
+        """装有面板时 update main，按安装说明删掉面板脚本后回滚：视为已停用，不装回来也不拒绝；
         面板内容变了、核心脚本缺失或改动、面板是断链仍拒绝。"""
         dest = Path(self.dest)
         core = ('statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py')

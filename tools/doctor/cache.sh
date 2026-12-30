@@ -108,8 +108,8 @@ fi
 
 # token 缓存：只看新鲜度与归属，不读内容
 # 与渲染侧同判据：.ts 内容不是数字、或 .ts 不是本人的普通文件（含悬空符号链接）→ 判陈旧
-# （tok_ok=0，派生项隐藏）。没有 .ts 的旧缓存本轮按「新鲜」处理，但后台刷新会按缓存 mtime
-# 补写 .ts，下一轮就判陈旧并隐藏派生项（3a8679e）；这里报的是刷新前这段静默陈旧。
+# （tok_ok=0，读数隐藏）。没有 .ts 的旧缓存本轮按「新鲜」处理，但后台刷新会按缓存 mtime
+# 补写 .ts，下一轮就判陈旧并隐藏读数（3a8679e）；这里报的是刷新前这段静默陈旧。
 # 陈旧缓存的会话是否仍活跃：它的任一 transcript 在 TOK_STALE 内写过。已结束的会话缓存陈旧是常态
 # （不再刷新），不该报 WARN。合并 tp= 里的主 transcript 与会话状态记录的所有路径（含 subagent）。
 # 两处都读不到路径时按活跃处理。
@@ -237,11 +237,11 @@ else
     res WARN 缓存/token "有 $tok_old_ts 个缓存超过 TOK_STALE=${TOK_STALE}，其会话仍在活跃（transcript 近 ${TOK_STALE}s 内有写入）或无法判断：本轮花费、out、hit、io、msgs 会被隐藏" \
       "回到那个会话让它刷新；若持续不更新，看 数据/stdin 与 缓存/后台刷新"
   elif [ "$tok_no_ts_old" -gt 0 ]; then
-    res WARN 缓存/token "有 $tok_no_ts_old 个缓存没有新鲜度时间戳、且已超过 TOK_STALE：本轮仍沿用旧值，后台刷新按 mtime 回填 .ts 后派生项会被隐藏" \
+    res WARN 缓存/token "有 $tok_no_ts_old 个缓存没有新鲜度时间戳、且已超过 TOK_STALE：本轮仍沿用旧值，后台刷新按 mtime 回填 .ts 后，本轮花费、out、hit、io、msgs 会被隐藏" \
       "让该会话刷新一次即可补写 .ts；持续出现就查后台 token 计算是否在更新缓存"
   elif [ "$tok_malformed" -gt 0 ]; then
     # 排在陈旧之后：升级后已结束会话的旧格式缓存会留很久，不能盖住活跃会话的陈旧告警
-    res WARN 缓存/token "有 $tok_malformed 个缓存不是当前格式（首行应为 TOK=${F_tok_v}；旧版留下的或被截断）：渲染侧整份不读，派生项消失" \
+    res WARN 缓存/token "有 $tok_malformed 个缓存不是当前格式（首行应为 TOK=${F_tok_v}；旧版留下的或被截断）：渲染侧整份不读，本轮花费、out、hit、io、msgs 消失" \
       "回到那个会话让它刷新一次即可重写；已结束的会话留着无害"
   else
     idle_note=""; [ "$tok_idle" -gt 0 ] && idle_note="；其中 $tok_idle 个属已闲置的会话（transcript 超过 TOK_STALE 没写过），缓存陈旧是正常的"

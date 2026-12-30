@@ -92,7 +92,7 @@ class Accounting(fixtures.Base):
         self.assertEqual(self.read()['rcost'], '0.0200')
 
     def test_incomplete_message_is_claimed_only_by_its_identity(self):
-        """缺输出或读取量的消息不按四种用量配账单（缺的数不能当 0 比），只认 session:<id>。"""
+        """缺输出或读取量的消息不按四种用量配账本行（缺的数不能当 0 比），只认 session:<id>。"""
         for key, out_tokens, shown in (('output_tokens', 0, '0.5050'), ('cache_read_input_tokens', 200, '0.5100')):
             with self.subTest(key):
                 self.query('delete from proxy_request_logs')
@@ -250,7 +250,7 @@ class Accounting(fixtures.Base):
         self.put_state('sess', st)
 
     def test_delayed_billing_is_not_new_spend(self):
-        """账本里迟到的旧账单（时间早于上次采样）不是本轮花费：起点平移，本轮花费保持 0。"""
+        """账本里迟到的旧行（时间早于上次采样）不是本轮花费：起点平移，本轮花费保持 0。"""
         self.append(self.row(age=1600))
         self.read_turn('a')
         self.shift_turn_time(300)
@@ -1365,13 +1365,13 @@ class LocalAccounting(fixtures.Base):
         self.assertIn('turn', self.local('pid=c'))
 
     def test_turn_drops_the_record_when_the_price_config_changes(self):
-        """口径变了（换价格配置，本地计价键变）：丢掉记录，等下一次提问。"""
+        """计价来源变了（换价格配置，本地计价键变）：丢掉记录，等下一次提问。"""
         self.local('pid=a')
         self.append_row('m2')
-        self.assertNotIn('turn', self.local('pid=b', 'local=local1'), '口径变了：本轮不显示')
+        self.assertNotIn('turn', self.local('pid=b', 'local=local1'), '来源变了：本轮不显示')
         self.assertEqual(self.state('test')['turn']['ep'], 'local1')
         self.append_row('m3')
-        self.assertEqual(self.local('pid=c', 'local=local1')['turn'], '4.0000', '下一次提问：起点是新口径下上次见到的金额')
+        self.assertEqual(self.local('pid=c', 'local=local1')['turn'], '4.0000', '下一次提问：起点是新来源下上次见到的金额')
 
     def test_zone_switch_with_unfinished_first_scan_keeps_transition_flag(self):
         self.write('cfg/projects/b/other.jsonl', [self.row('b')])

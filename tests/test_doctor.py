@@ -741,7 +741,7 @@ class Doctor(unittest.TestCase):
     def test_subagent_installed_but_unconfigured_offers_both_routes(self):
         """面板脚本已装、settings 没配：修复建议要给两条路——已改用 mod（cc-pills-agent-row）的删掉
         $DEST/subagent-statusline.sh，继续用 bash 面板的才写 subagentStatusLine。只让人写键的话，
-        已装 mod 的人照做就两个面板都启用了（README / DECISIONS 要求二选一）。两条路都要真能变好。"""
+        已装 mod 的人照做就两个面板都启用了（安装说明与 DECISIONS 要求二选一）。两条路都要真能变好。"""
         self.sb.install(subagent=True, settings=False)
         main = {'type': 'command', 'command': f'bash {self.sb.dest}/statusline-command.sh'}
         self.sb.write_settings({'statusLine': main})
@@ -1391,7 +1391,7 @@ class Doctor(unittest.TestCase):
         self.assertIn('闲置', self.sb.detail(r, '缓存/token'))
 
     def test_idle_session_without_ts_passes(self):
-        """无 .ts 的旧缓存同理：会话已闲置时回填后隐藏派生项也无所谓，不报 WARN。"""
+        """无 .ts 的旧缓存同理：会话已闲置时回填后隐藏读数也无所谓，不报 WARN。"""
         self.old_cache_without_ts()
         self.session_state(transcript_age=TOK_STALE + 600)
         r = self.sb.run()
@@ -1445,7 +1445,7 @@ class Doctor(unittest.TestCase):
         self.assertIn('按需', self.sb.detail(r, '缓存/色板'))
 
     def test_old_cache_without_ts_reports_round_then_refresh(self):
-        """无 .ts 的旧缓存本轮仍沿用，但刷新按 mtime 回填 .ts 后下一轮会隐藏派生项。"""
+        """无 .ts 的旧缓存本轮仍沿用，但刷新按 mtime 回填 .ts 后下一轮会隐藏读数。"""
         self.old_cache_without_ts()
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/token'), 'WARN')
@@ -3257,7 +3257,7 @@ class Doctor(unittest.TestCase):
         self.assertIn('非空', self.sb.detail(r, '缓存/锁'))
 
     def test_future_timestamps_match_renderer_staleness(self):
-        """时钟回拨产生的未来时间戳：渲染侧 not_future 按 0（陈旧）处理并隐藏派生项与服务状态，
+        """时钟回拨产生的未来时间戳：渲染侧 not_future 按 0（陈旧）处理并隐藏读数与服务状态，
         doctor 也必须报 WARN，不能报 PASS 或打印负秒数。"""
         env = self.sb.healthy()
         self.sb.enable_status_page()

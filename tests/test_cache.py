@@ -932,7 +932,7 @@ class Hardening(CacheBase):
         self.assertNotIn('↑777M', out, '符号链接被当作 token 缓存读取了')
 
     def test_symlinked_timestamp_is_not_trusted(self):
-        """.ts 是符号链接时不信任（指向的时间戳再新也不算）：派生项隐藏，只留 stdin 的值；
+        """.ts 是符号链接时不信任（指向的时间戳再新也不算）：读数隐藏，只留 stdin 的值；
         换成同内容的普通文件才显示——对照证明隐藏确实来自符号链接。"""
         with Sandbox() as sb:
             sb.write_tok('lnk', turn='9.9000', msgs='517')

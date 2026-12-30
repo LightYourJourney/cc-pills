@@ -328,7 +328,7 @@ class Counting(Base):
         self.assertEqual([out[IDX['in']], out[IDX['out']], out[IDX['msgs']]], ['10', '5', '1'])
 
     def test_symlinked_subagent_directory_is_not_followed(self):
-        """subagents / workflows 目录本身是符号链接时与日统计同口径：整棵不计入。"""
+        """subagents / workflows 目录本身是符号链接时与今日合计同口径：整棵不计入。"""
         tp = self.write('d.jsonl', [line('m1', 10, 5, 'end_turn')])
         outside = self.write('outside-dir/agent-x.jsonl', [line('x1', 100, 100, 'end_turn')])
         os.makedirs(os.path.join(self.d, 'd'), exist_ok=True)
@@ -338,7 +338,7 @@ class Counting(Base):
 
     def test_output_is_versioned_key_value_lines(self):
         """首行是调用方传入的格式版本（版本号只在 bash 一处维护），其后每行「键=值」；
-        拿不到的指标整行不写，不用占位符。"""
+        拿不到的读数整行不写，不用占位符。"""
         tp = self.write('d.jsonl', [line('m1', 1, 1, 'end_turn')])
         out = self.run_tok(tp, 'c4', 'fmt=7').stdout.splitlines()
         self.assertEqual(out[0], 'TOK=7')
@@ -711,16 +711,16 @@ class TurnSpend(Base):
         self.assertEqual(self.step(st, 120, 'a', 9), (1, 120, 'a'))
 
     def test_rule2_basis_change_drops_the_record(self):
-        """口径变了（订阅 ↔ 中转站、换价格配置）：丢掉记录，从头采样。"""
+        """计价来源变了（订阅 ↔ 中转站、换价格配置）：丢掉记录，从头采样。"""
         st = {}
         self.step(st, 100, 'a', 0)
         self.assertEqual(self.step(st, 110, 'a', 3), (3, 110, 'a'))
-        self.assertEqual(self.step(st, 120, 'a', 50, source='ccswitch'), (None, 0, 'a'), '口径换了，两种金额不能相减')
+        self.assertEqual(self.step(st, 120, 'a', 50, source='ccswitch'), (None, 0, 'a'), '来源换了，两种金额不能相减')
         self.assertEqual(self.step(st, 130, 'a', 52, source='ccswitch'), (None, 130, 'a'), '同一次提问内仍不显示')
-        self.assertEqual(self.step(st, 140, 'b', 55, source='ccswitch'), (3, 140, 'b'), '起点是新口径下上次见到的金额')
+        self.assertEqual(self.step(st, 140, 'b', 55, source='ccswitch'), (3, 140, 'b'), '起点是新来源下上次见到的金额')
         self.assertEqual(self.step(st, 150, 'b', 60, source='local1234'), (None, 0, 'b'), '再换一次')
         self.assertEqual(self.step(st, 160, 'c', 61, source='local1234'), (1, 160, 'c'))
-        self.assertEqual(self.step(st, 170, 'c', 0), (0, 0, 'c'), '新口径下金额为 0：以 0 为起点')
+        self.assertEqual(self.step(st, 170, 'c', 0), (0, 0, 'c'), '新来源下金额为 0：以 0 为起点')
 
     def test_rule3_amount_fall_shifts_the_baseline(self):
         """金额回落（重启后重算）：起点随之平移，已算出的本轮花费不变，不出现负数。"""
@@ -754,10 +754,10 @@ class TurnSpend(Base):
     def test_rule6_ledger_rows_counted_last_time_are_subtracted(self):
         """账本行每轮重新读到：重叠的几秒里上次已计入的合计扣掉、下限 0；第一次采样也要记下。"""
         for first in (dict(source='ccswitch'), None):
-            with self.subTest('口径刚换' if first is None else '第一次采样'):
+            with self.subTest('来源刚换' if first is None else '第一次采样'):
                 st = {}
                 if first is None:
-                    self.step(st, 900, 'z', 0)                                 # 旧口径的记录
+                    self.step(st, 900, 'z', 0)                                 # 旧来源的记录
                 rows = [(None, 994, 16), (None, 995, 1), (None, 1000, 2)]
                 self.step(st, 1000, 'a', 19, rows, source='ccswitch')
                 # 补记了 30；重叠区里的 1 + 2 已计入，新发生的只有 4
@@ -1451,7 +1451,7 @@ class Relay(Base):
         self.assertEqual(out[IDX['runpriced']], '1', '查不到价格的模型应计 1 条未计价')
 
     def test_delayed_proxy_replaces_estimate(self):
-        """超过旧的 15 分钟阈值后仍然核对同会话的延迟账单。"""
+        """超过旧的 15 分钟阈值后仍然核对同会话迟到的账本行。"""
         now = int(time.time())
         db = self.make_db(now)
         ts = now - 960
@@ -1683,14 +1683,14 @@ class Relay(Base):
 
     def test_unreadable_db_hides_turn_instead_of_freezing_it(self):
         """库读不了时本轮花费的记录停在上一次账本读数：不能把旧差额当现值输出（bash 侧每轮都
-        刷新 .ts，陈旧判据拦不住它）；也不能改喂 stdin 费用（两种口径不能相减）。"""
+        刷新 .ts，陈旧判据拦不住它）；也不能改喂 stdin 费用（两种来源的金额不能相减）。"""
         now = int(time.time())
         db = self.make_db(now)
         tp = self.write('fz.jsonl', [line('m1', 1, 1, 'end_turn')])
         self.run_tok(tp, 'fz', f'relay={db}', 'pid=a')               # 记下起点（账本金额 30，不是 0：本轮不显示）
         st = self.state('fz')
         self.assertEqual((type(st['turn']['last_un']), st['turn']['last_un']), (int, 0), '没有候选消息时不确定数是整数 0')
-        st['turn']['t'] -= 30                                         # 新账单的时间要落在上次采样之后
+        st['turn']['t'] -= 30                                         # 新账本行的时间要落在上次采样之后
         self.put_state('fz', st)
         with contextlib.closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("insert into proxy_request_logs values('r2', 'fz', 'p', 'claude', 'proxy', "
@@ -2263,7 +2263,7 @@ class DailyLimit(Base):
 
 
 class Bills(Base):
-    """三个计费来源对一次刷新给同一种账单（Bill）；本轮花费、日限额追踪器与缓存只认账单。"""
+    """三个计价来源对一次刷新给同一种账单（Bill）；本轮花费、日限额追踪器与缓存只认账单。"""
 
     def test_every_source_answers_with_the_same_bill(self):
         now = int(time.time())
@@ -2341,7 +2341,7 @@ class Bills(Base):
                 self.assertEqual(self.t.bill_fields(bill._replace(**change), now), want)
 
     def test_unfinished_scan_records_the_stdin_spend_but_never_for_a_relay(self):
-        """订阅的金额来自 stdin，日志没追平也记下（下一问的起点才对）；设了中转站时不拿它结算——口径不同。"""
+        """订阅的金额来自 stdin，日志没追平也记下（下一问的起点才对）；设了中转站时不拿它结算——计价来源不同。"""
         tp = self.write('slow.jsonl', [line(f'm{i}', 1, 1, 'end_turn') for i in range(6)])
         for sid, extra, recorded in (('sub', (), True), ('rel', ('relay=' + os.path.join(self.d, 'no.db'),), False),
                                      ('loc', ('local=local',), False)):

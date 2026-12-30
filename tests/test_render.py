@@ -3036,7 +3036,7 @@ class RelayGauge(unittest.TestCase):
         with Sandbox() as sb:
             tok = dict(rsource='local', rtoday='21', rpartial='day')
             self.check(sb, self.pill(sb, '达', ralert='reached', **tok), 100)
-            pill = self.pill(sb, '能', ralert='possible', env={'daypct': '40', 'PCT': '40'}, **tok)
+            pill = self.pill(sb, '能', ralert='possible', env={'PCT': '40'}, **tok)
             self.assertEqual({bg for _, bg in pill}, {sb.theme()['P_USD']})
 
     def test_breathes_only_when_the_fuller_limit_is_critical(self):
@@ -3488,7 +3488,7 @@ class QuotaShareRender(unittest.TestCase):
         self.assertIn('7d 60%', out)
 
     def test_stale_token_cache_ignores_raw_and_shared_ones_alike(self):
-        """token 缓存过期后派生项与 raw 一并丢弃：缓存没有 raw → 用 stdin。"""
+        """token 缓存过期后读数与 raw 一并丢弃：缓存没有 raw → 用 stdin。"""
         self.case(q5=24, q7=60, shared=(30, 66))
         with open(os.path.join(self.sb.tmp, 'claude-sl-tok-a.cache.ts'), 'w') as f:
             f.write(f'{self.sb.now - 10 * 86400}\n')

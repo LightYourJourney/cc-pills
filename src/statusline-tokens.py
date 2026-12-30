@@ -17,7 +17,7 @@
 环境变量 CLAUDE_SL_TMP：会话状态文件的目录（默认 ${TMPDIR:-/tmp}/claude-sl-<uid>；
 预览与测试用它隔离）
 
-设计原因与沿革见 docs/DECISIONS.md。产出 stdin JSON 直接给不了的指标：
+设计原因与沿革见 docs/DECISIONS.md。产出 stdin JSON 直接给不了的读数：
 
   1. session 累计 总输入/输出 tokens：主 transcript + <sid>/subagents/*.jsonl +
      <sid>/subagents/workflows/*/*.jsonl（与 CC Switch 的会话归属一致，subagent 计入）；
@@ -25,16 +25,16 @@
   2. 本轮花费 turn（12-16，取代 $/h）：从用户发出当前提问起累计的花费 = 当前会话金额 − 本轮起点金额。
      起点按 pid（stdin 的 prompt_id）切换；规则、采样区间与记录都在 Turn。记录（含区间里还没结算的消息变动）
      存在断点的可选键 st['turn']，同一会话开在几个终端里时各进程各记各的（enter_process）。订阅用 stdin 费用
-     （口径 stdin），中转站用账本（口径 ccswitch）/ 本地计价（口径是计价键）的会话金额。
+     （计价来源 stdin），中转站用账本（计价来源 ccswitch）/ 本地计价（计价来源就是计价键）的会话金额。
      缓存里随 turn 写出 turnid：换提问后、下一次刷新前，渲染侧发现它与 stdin 的 prompt_id 不符就不显示。
   3. 主对话 compact 次数（主 transcript 的 system/compact_boundary 且非 sidechain）。
   4. 默认对本会话去重用量按模型逐笔估价，本地自然日合计跨项目按消息 ID 去重，只合计与当前会话同类别
      （Claude / 第三方）的消息。价格、名字规则、类别判断与当日留存都在 statusline-history.py（见其文件头），
      本脚本只给它用量：当前会话的，和当天各份日志的。
      仅在手动回退模式，中转站会话花费 =【CC Switch 账本】+【尚未入账的尾部】。
-     只读取本会话 Claude 账单。先按 session:<message.id> 匹配，再将成功代理请求与
+     只读取本会话的 Claude 账本行。先按 session:<message.id> 匹配，再将成功代理请求与
      四种 token 相同、时间比消息首块早不超过 10 分钟且晚不超过 1 小时的消息按时间顺序一对一匹配。
-     缺少会话归属的候选不抵扣，标 ?。每轮重放最近 30 天的候选，允许迟到账单和删除。
+     缺少会话归属的候选不抵扣，标 ?。每轮重放最近 30 天的候选，允许账本行迟到和被删。
      未入账尾部用 Decimal 按价格表自算（1h 写入按 5m 价格 ×1.6）。与上游用量页可有差异。
      今日分三个口径（2026-10-29 与 CC Switch 4.0.21 check_provider_limits 对齐）：
        global = 本地零点以来全部 Claude 明细（含无头会话）+ 当日汇总 + 本会话尾部；Codex 不计。
@@ -45,10 +45,10 @@
      '_session' 是 CC Switch 给会话日志的哨兵（session_usage.rs），无法可靠归属供应商；
      上游的日限额检查同样不把它算进任何供应商。没有 / 多个 is_current 或限额值无效时
      隐藏日限额项与预测——未知不能当 0。供应商切换时 day 追踪器按 provider_id 重置。
-     三个计费来源（stdin 费用、本地计价、CC Switch 账本）对一次刷新各给一份同样形状的账单（Bill）：本轮花费、
+     三个计价来源（stdin 费用、本地计价、CC Switch 账本）对一次刷新各给一份同样形状的账单（Bill）：本轮花费、
      日限额追踪器与缓存里中转站那组键只读账单，只有选哪个账单函数按来源分支。
-     本轮花费的记录按口径（账单的 source：ccswitch / stdin / 本地计价键，中转站的与 rsource 同一个词）分 ep；
-     中转站模式下没追平或读库失败时不改喂 stdin 费用——两种口径的金额不能相减，口径一变就丢记录、等下一次提问。
+     本轮花费的记录按计价来源（账单的 source：ccswitch / stdin / 本地计价键，中转站的与 rsource 同一个词）分 ep；
+     中转站模式下没追平或读库失败时不改喂 stdin 费用——两种来源的金额不能相减，来源一变就丢记录、等下一次提问。
   5. 额度节奏（5h / 7d / 中转站日限额 / 网关花费限额）：速率取「窗口均速 = 已用 ÷ 窗口已过
      时长」与「近期速率 = 已用量的 EWMA 斜率」中的较大者（偏保守），得预计用完倒计时
      eta = 剩余额度 ÷ 速率；eta 超过距重置时长 left（重置前用不完）时视为没有 eta。
@@ -79,8 +79,8 @@
      共享文件的第二行（可选，JSON）存 5h 追踪器：quota_effective 持锁时读它、用有效值 track、写回并复制进 st['trk']['q5']，
      各会话的近期速率因此一致。第一行格式不变；第二行坏了（形状 / 数值 / 长度）按没有。
 
-输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个 FIELDS 指标；拿不到的指标整行不写（不用占位符）。
-bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一行；首行与它的 TOK_V 不符（别的
+输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个读数（键见 FIELDS）；拿不到的整行不写（不用占位符）。
+bash 侧按键名取值、不认识的键忽略，所以新增读数只是多一行；首行与它的 TOK_V 不符（别的
 版本写的缓存）则整份不读。各键：
   in / out 总输入、输出    turn 本轮花费（十进制，写法同 rcost）    turnat 它最近一次上涨的时刻    turnid 它属于哪一问（prompt_id）
   comp compact 次数    hit 命中率%（一位小数）    msgs 消息数
@@ -97,7 +97,7 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
 末行另有 tp=<主 transcript 路径>：只给诊断工具判断陈旧缓存的会话是否还活跃，不在 FIELDS 里，渲染侧不认。
 （等级 ∈ ok / warn / high / bad，见 5）。transcript 未追平或任何异常时输出空——bash 侧
 保留旧缓存（其约束 10），表现为数字停在上一次的值；超过 TOK_STALE 秒后由 bash 侧丢弃
-派生项、只保留 stdin 的额度百分比。
+这些读数、只保留 stdin 的额度百分比。
 
 ⚠️ 估算值声明：这是客户端估算，不是账单权威值。
 
@@ -280,7 +280,7 @@ def transcript_files(path):
     base = glob.escape(raw)                    # 路径里的 [ ] * ? 不能当通配符（如 CLAUDE_CONFIG_DIR=~/claude[1]）
     # glob 也列出断链、名为 *.jsonl 的目录、符号链接与无权读的文件：打开时一抛异常，整轮没有输出、
     # 游标也不落盘，之后每轮如此，该会话永久不出数（同约束 6 那条「每轮再死一次」）。
-    # 与日统计同口径：只收本人拥有的普通文件，不跟随符号链接（包括 subagents / workflows 目录链接）。
+    # 与今日合计同口径：只收本人拥有的普通文件，不跟随符号链接（包括 subagents / workflows 目录链接）。
     def usable(p):
         try:
             info = os.lstat(p)
@@ -520,7 +520,7 @@ def scan_chunk(path, fs, st, main, priced, day=None):
     raw = raw[:nl + 1] if nl >= 0 else b''
     record_blocks(fs, raw)
 
-    # 本会话的日志：变动交给每个进程的本轮花费；日统计的外部日志不交
+    # 本会话的日志：变动交给每个进程的本轮花费；为今日合计读的外部日志不交
     turns = [Turn(p) for p in (st, *st.get('parked', ()))] if day is None else ()
     for line in raw.split(b'\n'):
         # 只丢坏行。解析完成前不修改状态，否则异常会卡住持久化游标。
@@ -803,7 +803,7 @@ def enter_process(st, start, now):
 
 
 def checkpoint_matches(path, info, fs, rotation=None):
-    """当前会话和日统计共用文件身份、尾部指纹及历史校验。"""
+    """当前会话和今日合计共用文件身份、尾部指纹及历史校验。"""
     external = rotation is not None
     if (fs.get('file_id') != [info.st_dev, info.st_ino] or info.st_size < fs['off']
             or (info.st_size == fs['off'] and fs.get('end_mtime_ns', info.st_mtime_ns) != info.st_mtime_ns)
@@ -923,7 +923,7 @@ def day_logs(st, day, scan_budget):
         yield source, state.messages(), state['nameless']
 
 
-# ── 账单：一个计费来源对这次刷新的完整回答 ──────────────────────────────────
+# ── 账单：一个计价来源对这次刷新的完整回答 ──────────────────────────────────
 # 拿不到的是 None；没有这个概念的来源也给 None / 0。
 #   source       'stdin' / 'ccswitch' / 本地计价键        total 会话花费（None = 没算成）
 #   unpriced     未定价的消息数                           uncertain 存疑的消息数
@@ -1321,7 +1321,7 @@ class CCSwitchLedger:
 # ── 与具体账本无关的匹配和汇总 ─────────────────────────────────────────
 def reconcile(ledger, sid, usages):
     """先按明确身份匹配，再按四种用量分组，时间有序的两端一对一消耗。usages = {mid: Usage}
-    → (尚未入账的 {mid: Usage}, 不确定的消息数)。每轮从同一快照重放，账单延迟写入、删除或换库都不依赖上轮判定。
+    → (尚未入账的 {mid: Usage}, 不确定的消息数)。每轮从同一快照重放，账本行延迟写入、被删或换库都不依赖上轮判定。
     """
     if not usages:
         return {}, 0
@@ -1348,7 +1348,7 @@ def reconcile(ledger, sid, usages):
     tail = {mid: usages[mid] for mid in vague if mid not in exact}
     uncertain = len(tail)                      # 不确定的消息数（本轮花费只看新增的）
     for key, messages in groups.items():
-        # 所有候选的容差相同，先用最早可选账单，给后面的消息留足匹配空间。
+        # 所有候选的容差相同，先用最早可选的账本行，给后面的消息留足匹配空间。
         known = deque(sorted(proxies[key]))
         loose = deque(sorted(unknown[key]))
         previous = None
@@ -1472,7 +1472,7 @@ class Turn:
     起点：
       - 见到新的提问 ID（stdin 的 prompt_id）：起点 = 上次见到的金额，不是当前金额（没设 refreshInterval 时
         第一帧已含首个响应的花费）。
-      - 没有旧记录（金额口径变了也一样，旧记录作废）：当前没有提问 ID 就记下金额；有提问 ID 时只有当前金额
+      - 没有旧记录（计价来源变了也一样，旧记录作废）：当前没有提问 ID 就记下金额；有提问 ID 时只有当前金额
         为 0 才能以 0 为起点，否则本轮不显示、等下一次提问（中途接手的会话无法归属）。
       - 金额回落：只有总额的来源（stdin，重启后重算）起点随之平移，已算出的本轮花费不变；带明细的来源（估算
         被改低）起点不动，本轮花费跟着降。
@@ -1485,7 +1485,7 @@ class Turn:
     算起）。
 
     记录在 st['turn']（没有就是还没采过样），直接改 st，随断点落盘：
-      id 提问 ID  base 起点金额（None = 无法归属）  last 上次见到的金额  t 上次采样时刻  ep 金额口径
+      id 提问 ID  base 起点金额（None = 无法归属）  last 上次见到的金额  t 上次采样时刻  ep 计价来源
       recent 账本行里时刻落在采样前 TURN_LAG 秒内、已计入 last 的合计
       rise 本轮花费最近一次上涨的采样时刻（0 = 没涨过；主栏据此让正在花钱的会话亮起来）
       last_up / last_un 上次见到的未定价 / 不确定消息数  base_up / base_un 本轮起点时的计数
@@ -1526,7 +1526,7 @@ class Turn:
 
     def settle(self, pid, source, now, total, dated=None, unpriced=0, uncertain=0):
         """记下一次采样 → 本轮花费（Decimal）；没有可信的差额返回 None（隐藏）。
-        total 是当前会话金额（不是可信的美元数时不动记录），source 是它的口径，unpriced / uncertain 是当前
+        total 是当前会话金额（不是可信的美元数时不动记录），source 是它的计价来源，unpriced / uncertain 是当前
         未定价 / 不确定的消息数。dated 是带时间的花费 [(mid | None, 时刻, 金额)]：mid 为 None 是账本行，
         否则是一条未入账消息的一次变动（可为负）；整个为 None 表示只有总额（stdin 费用），差额全算本轮。"""
         if not (total.is_finite() and 0 <= total < TURN_MAX):
@@ -2064,7 +2064,7 @@ def main():
     now = time.time()
     turn, spent, bill = Turn(st), None, None
     # 按来源分支的只有这一处：挑账单函数。本地计价与 CC Switch 要等日志追平；订阅没追平也给账单，本轮花费
-    # 照常记下金额（下一问的起点才对）。设了中转站而拿不到账单时不回落到 stdin 费用——口径不同。
+    # 照常记下金额（下一问的起点才对）。设了中转站而拿不到账单时不回落到 stdin 费用——计价来源不同。
     if local and caught_up:
         bill = local_bill(st, turn, now, kv, scan_budget)
     else:
