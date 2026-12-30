@@ -227,7 +227,9 @@ install)
       2) echo "⚠ statusLine 含脚本名，但无法确认执行关系，或路径不是已安装副本：$DEST/statusline-command.sh$(command_detail "$SL_CMD")"
          echo "$SL_JSON" ;;
       *) # 不建议 /statusline：它让模型另写一份状态栏脚本，可能覆盖刚装好的副本
-         if [ -z "$SL_CMD" ]; then
+         if [ -z "$SL_CMD" ] && [ -L "$SJ" ]; then
+           echo "⚠ settings.json 尚未配置 statusLine。它是符号链接，--configure 不改写，请手工写入："
+         elif [ -z "$SL_CMD" ]; then
            echo "⚠ settings.json 尚未配置 statusLine。运行 bash install.sh --configure 自动写入（先备份），或手工写入："
          else
            echo "⚠ settings.json 的 statusLine 配置的是别的程序（未改动）$(command_detail "$SL_CMD")。要换成 cc-pills，请手工改成："

@@ -92,7 +92,7 @@ class Accounting(fixtures.Base):
         self.assertEqual(self.read()['rcost'], '0.0200')
 
     def test_incomplete_message_is_claimed_only_by_its_identity(self):
-        """缺输出或读取量的消息不按四种用量配账单（缺的数不能当 0 比），只认 session:<id>。"""
+        """缺输出或读取量的消息不按四种用量配账本行（缺的数不能当 0 比），只认 session:<id>。"""
         for key, out_tokens, shown in (('output_tokens', 0, '0.5050'), ('cache_read_input_tokens', 200, '0.5100')):
             with self.subTest(key):
                 self.query('delete from proxy_request_logs')
@@ -250,7 +250,7 @@ class Accounting(fixtures.Base):
         self.put_state('sess', st)
 
     def test_delayed_billing_is_not_new_spend(self):
-        """账本里迟到的旧账单（时间早于上次采样）不是本轮花费：起点平移，本轮花费保持 0。"""
+        """账本里迟到的旧行（时间早于上次采样）不是本轮花费：起点平移，本轮花费保持 0。"""
         self.append(self.row(age=1600))
         self.read_turn('a')
         self.shift_turn_time(300)
@@ -426,13 +426,48 @@ class LocalAccounting(fixtures.Base):
         # 第一问从 0 起算，哪怕第一次见到它时首个响应已经写进日志
         self.write('cfg/projects/a/new.jsonl', [self.row('n')])
         self.assertEqual(run('new', 'cost=4', 'pid=p1')['turn'], '4.0000')
-        # 没有可信读数的不出数（渲染侧沿用旧缓存）：日志被删、已经花过钱却没有日志、花费未知、断链
+        # 没有可信读数的不出数（渲染侧沿用旧缓存）：日志被删、花费未知、断链
         os.unlink(new)
         self.assertEqual(run('new', 'cost=0'), {}, '日志被删')
-        self.assertEqual(run('spent', 'cost=4'), {}, '已经花过钱')
+        self.assertEqual(run('new', 'cost=8'), {}, '日志被删，又花了钱')
         self.assertEqual(run('unknown'), {}, '花费未知')
         os.symlink(os.path.join(self.d, 'nowhere'), new)
         self.assertEqual(run('link', 'cost=0'), {}, '断链')
+
+    def test_spending_without_ever_a_log_withdraws_the_zero(self):
+        """从不写日志的会话（CLAUDE_CODE_SKIP_PROMPT_HISTORY=1）：提问之前按空日志给过 0。花了钱就算不出花费，要写一份
+        不带金额的缓存换掉那个 0（渲染侧回落到 $x*）；什么都不输出的话，旧缓存里的 0 会一直显示下去。"""
+        path = os.path.join(self.d, 'cfg/projects/a/never.jsonl')
+        sources = {'local': 'local=local', 'ccswitch': 'relay=' + fixtures.Relay.make_db(self, self.now), 'stdin': 'x=x'}
+        for name, source in sources.items():
+            def run(sid, *args):
+                out = self.run_tok(path, sid, source, 'budget=5', *args).stdout
+                return dict(l.split('=', 1) for l in out.splitlines())
+
+            for sid in (name, name + '-first-seen-late'):
+                with self.subTest(sid):
+                    if sid == name:
+                        self.assertEqual(run(sid, 'cost=0').get('rcost'), None if name == 'stdin' else '0.0000')
+                    got = run(sid, 'cost=7', 'pid=p1')
+                    self.assertEqual(got.get('tp'), path, '末行是 tp= 的完整输出才会覆盖旧缓存')
+                    self.assertFalse({'rcost', 'rtoday', 'rlimit', 'rsource', 'in', 'out', 'msgs'} & got.keys(), got)
+                    self.assertEqual(got.get('turn'), '7.0000' if sid == 'stdin' else None, '订阅的金额不靠日志')
+
+    def test_a_new_session_is_compared_with_the_total_of_its_own_category(self):
+        """会话还没有自己的消息：类别按 stdin 的模型定，不拿 Claude 与第三方的总和去比日预算。日志里有了就以日志为准。"""
+        self.write('cfg/projects/b/other.jsonl', [self.row('d', 'custom-x')])
+        asked = self.write('cfg/projects/a/asked.jsonl', ['{"type":"user","message":{"role":"user","content":"hi"}}'])
+        new = os.path.join(self.d, 'cfg/projects/a/new.jsonl')
+        both, claude, third = ('6.0000', True), ('4.0000', False), ('2.0000', False)
+        for name, path, model, want in (
+                ('还没有日志', new, 'claude-opus-5-5', claude), ('还没有日志', new, 'custom-x', third),
+                ('已提问、没有响应', asked, 'claude-opus-5-5', claude), ('模型名取不到', new, None, both),
+                ('日志里已有消息', self.tp, 'custom-x', claude)):
+            with self.subTest(name, model=model):
+                args = ['local=local', self.CUSTOM, 'budget=5', 'cost=0'] + [f'model={model}'] * bool(model)
+                out = self.run_tok(path, f's-{model}-{os.path.basename(path)}', *args).stdout
+                got = dict(l.split('=', 1) for l in out.splitlines())
+                self.assertEqual((got['rtoday'], got.get('dout') == '用尽'), want)
 
     def test_partial_day_drops_the_day_rate_tracker(self):
         """今日不完整时合计偏低：丢掉日限额的追踪器，补齐后的差额不当成增速。"""
@@ -888,7 +923,7 @@ class LocalAccounting(fixtures.Base):
         """当前会话的类别：今日合计按主日志用量认出来的那个。"""
         root = Path(tempfile.mkdtemp(dir=self.d))
         with runpy.run_path(HISTORY)['books'](root, root / 'cache', self.now, 'UTC') as book:
-            return book.today([], st.messages(main=True)).category
+            return book.today([], st.messages(main=True), False, '').category
 
     def test_model_category_and_session_category(self):
         def alone(model):
@@ -1299,6 +1334,59 @@ class LocalAccounting(fixtures.Base):
                 with self.subTest(mid, pid=pid):
                     self.assertEqual(self.local(start, pid)['turn'], want)
 
+    def test_an_idle_terminal_is_not_charged_for_the_other_one(self):
+        """闲着的进程不出帧（没设 refreshInterval）、另一个接着花钱：会话金额是合起来的，闲着的那个的下一问从会话最近的
+        金额算起，不是从它自己上次出帧时见到的。回到同一问则照旧接着算，这期间的历史补记不算进去。"""
+        one, two = 'start=1798541289', 'start=1798541306'
+        self.local(one)
+        self.append_row('m2')
+        self.assertEqual(self.local(one, 'pid=a')['turn'], '4.0000')
+        self.append_row('m3')
+        self.append_row('old', stamp=int(time.time()) - 3600)
+        self.assertEqual(self.local(two, 'pid=b')['turn'], '4.0000')
+        self.assertEqual(self.local(one, 'pid=a')['turn'], '8.0000', '同一问：另一个进程花的也是这一问期间花的，补记的不是')
+        for mid in ('m4', 'm5'):
+            self.append_row(mid)
+            self.local(two, 'pid=b')
+        self.append_row('m6')
+        self.assertEqual(self.local(one, 'pid=c')['turn'], '4.0000', '下一问：m4、m5 是另一个进程花的')
+
+    def test_a_parked_turn_from_another_source_is_not_published(self):
+        """中转站换回订阅：停着的进程那份还是中转站的金额，不替它写进缓存，它自己刷新时才按新来源重新起算。"""
+        one, two = 'start=1798541289', 'start=1798541306'
+        self.local(one)
+        self.append_row('m2')
+        self.assertEqual(self.local(one, 'pid=a')['turn'], '4.0000')
+        self.assertIn('turnid=a\n', self.run_tok(self.tp, 'test', 'local=local', two, 'pid=b').stdout)
+        out = self.run_tok(self.tp, 'test', two, 'cost=1', 'pid=b').stdout
+        self.assertNotIn('turnid=a\n', out)
+        self.assertNotIn('rcost=', out)
+
+    def test_a_terminal_idle_for_hours_still_shows_its_next_turn(self):
+        """停了几个小时的进程回来提问：订阅与中转站的本轮花费都照常，不因为停得久就从头记起。停着的多半已经退出，
+        超过 15 分钟没刷新的不再替它写进缓存。"""
+        one, two = 'start=1798541289', 'start=1798541306'
+        for source, spent in (('local=local', '4.0000'), ('x=x', '3.0000')):
+            with self.subTest(source):
+                clock = self.now
+
+                def turns(*args):
+                    argv = [fixtures.PATH, self.tp, source, source, *args]
+                    with mock.patch.dict(os.environ, self.env), mock.patch.object(sys, 'argv', argv), \
+                            mock.patch.object(time, 'time', lambda: clock), mock.patch.object(self.t, 'emit') as emit:
+                        self.t.main()
+                    return re.findall(r'^turnid=(.*)\nturn=(.*)$', '\n'.join(emit.call_args.args[0]), re.M)
+
+                turns(one, 'cost=1')
+                turns(one, 'cost=2', 'pid=a')
+                for wait, seen in ((800, 'ab'), (3600, 'b'), (3600, 'b')):
+                    clock += wait
+                    self.append_row(f'{source}{clock}', stamp=clock)
+                    self.assertEqual(''.join(asked for asked, _ in turns(two, f'cost={clock - self.now}', 'pid=b')), seen)
+                clock += 60
+                self.append_row(source, stamp=clock)
+                self.assertEqual(dict(turns(one, 'cost=5', 'pid=c'))['c'], spent)
+
     def test_a_line_written_just_after_the_last_read_still_counts(self):
         """日志行的时间戳早于落盘：响应夹在上次读日志与上次采样之间时，下一轮要算进本轮，不能当成历史补记。"""
         self.local('pid=a')
@@ -1365,13 +1453,13 @@ class LocalAccounting(fixtures.Base):
         self.assertIn('turn', self.local('pid=c'))
 
     def test_turn_drops_the_record_when_the_price_config_changes(self):
-        """口径变了（换价格配置，本地计价键变）：丢掉记录，等下一次提问。"""
+        """计价来源变了（换价格配置，本地计价键变）：丢掉记录，等下一次提问。"""
         self.local('pid=a')
         self.append_row('m2')
-        self.assertNotIn('turn', self.local('pid=b', 'local=local1'), '口径变了：本轮不显示')
+        self.assertNotIn('turn', self.local('pid=b', 'local=local1'), '来源变了：本轮不显示')
         self.assertEqual(self.state('test')['turn']['ep'], 'local1')
         self.append_row('m3')
-        self.assertEqual(self.local('pid=c', 'local=local1')['turn'], '4.0000', '下一次提问：起点是新口径下上次见到的金额')
+        self.assertEqual(self.local('pid=c', 'local=local1')['turn'], '4.0000', '下一次提问：起点是新来源下上次见到的金额')
 
     def test_zone_switch_with_unfinished_first_scan_keeps_transition_flag(self):
         self.write('cfg/projects/b/other.jsonl', [self.row('b')])
@@ -1397,7 +1485,7 @@ class LocalAccounting(fixtures.Base):
         module = runpy.run_path(str(Path(fixtures.PATH).with_name('statusline-history.py')))
         with module['exclusive'](root):
             first = self.history(root, self.now, 'UTC', {}, '')[1]
-            first.retain({}, set())
+            first.retain({}, set(), {}, True)
             for _ in range(2):                  # 没有 retain（扫描未追平）的轮次不会丢标记
                 self.assertTrue(self.history(root, self.now, 'Etc/UTC', {}, '')[1].changed_zone)
 
@@ -1945,7 +2033,7 @@ class LocalBooks(unittest.TestCase):
 
     def today(self, logs, own=(), now=None, partial=False):
         with self.books(now) as book:
-            return book.today(logs, own, partial)
+            return book.today(logs, own, partial, '')
 
     def record(self):
         return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in (self.d / 'usage').glob('today.*')}

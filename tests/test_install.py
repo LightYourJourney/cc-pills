@@ -1724,7 +1724,7 @@ class Install(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.dest)), sorted(names))
 
     def test_rollback_main_after_user_removed_the_old_panel(self):
-        """装有面板时 update main，按 README 删掉面板脚本后回滚：视为已停用，不装回来也不拒绝；
+        """装有面板时 update main，按安装说明删掉面板脚本后回滚：视为已停用，不装回来也不拒绝；
         面板内容变了、核心脚本缺失或改动、面板是断链仍拒绝。"""
         dest = Path(self.dest)
         core = ('statusline-command.sh', 'statusline-tokens.py', 'statusline-theme.py')
@@ -1815,6 +1815,11 @@ class Install(unittest.TestCase):
         self.assertNotIn('Errno', r.stderr)
         with open(real) as f:
             self.assertEqual(f.read(), '{}')
+        # 照它说的去掉 --configure：给出要手工加的那一行，不再叫人回去用 --configure
+        r = self.run_sh()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('它是符号链接，--configure 不改写，请手工写入：\n  "statusLine": {', r.stdout)
+        self.assertNotIn('install.sh --configure', r.stdout)
 
     def test_configure_refuses_broken_or_non_object_settings(self):
         """settings.json 损坏或不是 JSON 对象：--configure 拒绝，文件一个字节不变，脚本也不装。"""

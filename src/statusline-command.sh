@@ -29,7 +29,7 @@
 #                                           会话键见 session_key：常规 ID 用原名，特殊 ID 为 _x… / _h…，
 #                                           摘要键（_h…）的缓存第二行另有 sid=<完整 ID>；
 #                                           旁的 .cache.ts 是写入时刻，超过 TOK_STALE 秒
-#                                           同步路径丢弃派生项，只保留 stdin 的额度百分比；
+#                                           同步路径丢弃这些读数，只保留 stdin 的额度百分比；
 #                                           窗口、日期、计价来源或提问换了的读数同样丢弃，归属见 TOK_MAP）
 #     $SLT/claude-statusline-<会话键>.json （statusline-tokens.py 的续读断点）与 claude-sl-vol-<会话键>.json
 #                                           （断点里每轮都变的部分，按摘要与前者配对）
@@ -40,7 +40,8 @@
 #                                           没有 5h 时前两项写 -；7d 的 resets_at 充当账号标识。只有后台 python
 #                                           助手持锁（同名 .lock）合并写，同步路径只读第一行、不 fork；可选的第二行是助手共享的 5h 追踪器；见 docs/DECISIONS.md「额度账号级共享」）
 #   并发刷新幂等（同输入同输出 + mv 原子替换）；被 abort 杀掉的刷新进程由下一周期重试补上。
-#   token 缓存仍可读、输入（transcript 属性 / 交给助手的整张参数表 / 共享额度的整数取整）都没变且距上次不足 TOK_MIN_GAP 秒时跳过 python。
+#   token 缓存仍可读、输入（transcript 属性 / 交给助手的整张参数表，start= 除外 / 共享额度的整数取整）与同一问上次刷新时
+#   相同且相距不足 TOK_MIN_GAP 秒时跳过 python。
 #
 # 外观契约
 # --------
@@ -72,7 +73,7 @@
 #   都没有 → 按订阅处理（订阅会话首个 API 响应之前还没有 rate_limits）。
 #   - 订阅：显示 $x——Claude Code 按标价估算的【等价价值】，订阅用户并不为它付费。
 #   - 中转站默认按 Transcript 与本地价格计算；日预算对照所有项目里同类模型（Claude / 第三方）的
-#     今日合计。缺价消息不猜价，今日统计不完整时隐藏预算与预测、今日金额带 ?。网关限额与本地预算独立。
+#     今日合计。缺价消息不猜价，今日合计不完整时隐藏预算与预测、今日金额带 ?。网关限额与本地预算独立。
 #   - 手动回退到 ccswitch：CC Switch 账本 + 尚未入账的尾部（实时），由 statusline-tokens.py 计算。
 #     账本与尾部按会话身份一对一核对，候选归属不明时标 ?。尾部按 CC Switch 的价格表
 #     与计价规则自算。有未计价消息（模型不在价格表）时显示「$x+」下限。另显示今日
@@ -241,7 +242,7 @@ STATUS_STALE=600         # 状态缓存超过此秒数未更新 → 整项隐藏
 STATUS_URL=https://status.claude.com/api/v2/status.json
 THEME_TTL=300            # 色板重算间隔（秒）：跟随 iTerm profile / 系统深浅色切换
 TOK_MIN_GAP=10           # 输入都未变时，token 助手最少间隔（秒）
-TOK_STALE=900            # token 缓存超过此秒数判陈旧：派生项隐藏（宁缺勿假）
+TOK_STALE=900            # token 缓存超过此秒数判陈旧：里面的读数隐藏（宁缺勿假）
 LOCK_STALE=30            # 后台刷新锁超过此秒数视为残锁
 CACHE_MAX_AGE=30         # 默认根内 token / skip / git 缓存、残留临时文件与空/仅含 owner 刷新锁目录的保留天数
                          # （会话状态另外要求记录里的 transcript 已不存在；后台每天清一次）
@@ -261,7 +262,7 @@ TOK_V=7                  # token 缓存格式版本：键的含义变了就 +1�
 #   s          计价来源没变（订阅 ↔ 中转站、换计价配置）
 #   p          还是同一问
 # 以后加读数只要在这里写明它属于谁：哪些归属失效、怎么判，读缓存处统一处理，不用另列清空名单。
-TOK_MAP=" in:t_in: out:t_out: turn:p_turn:sp comp:comp: q5lv:q5lv:5 q5out:q5out:5 q7lv:q7lv:7 q7out:q7out:7 dlv:dlv:sdb dout:dout:sdb rcost:r_cost:s runpriced:r_unpriced:s rtoday:r_today:sd rlimit:r_limit:sd hit:t_hit: splv:splv:g spout:spout:g msgs:msgs: hit0:t_hit0: q5reset:: q7reset:: spwindow:: rdate:: rglobal:r_global:sd runcertain:r_uncertain:s q5eta:: q7eta:: deta:: speta:: rsource:r_source:s rpartial:r_partial:s rend:: ralert:r_alert:sd rest:r_est:s rgest:r_gest:s rstate:r_state:sd hitpart:t_hitpart: q5raw:: q7raw:: turnat:p_turnat:sp turnid:: "
+TOK_MAP=" in:t_in: out:t_out: turnid:: turn:p_turn:sp turnat:p_turnat:sp comp:comp: q5lv:q5lv:5 q5out:q5out:5 q7lv:q7lv:7 q7out:q7out:7 dlv:dlv:sdb dout:dout:sdb rcost:r_cost:s runpriced:r_unpriced:s rtoday:r_today:sd rlimit:r_limit:sd hit:t_hit: splv:splv:g spout:spout:g msgs:msgs: hit0:t_hit0: q5reset:: q7reset:: spwindow:: rdate:: rglobal:r_global:sd runcertain:r_uncertain:s q5eta:: q7eta:: deta:: speta:: rsource:r_source:s rpartial:r_partial:s rend:: ralert:r_alert:sd rest:r_est:s rgest:r_gest:s rstate:r_state:sd hitpart:t_hitpart: q5raw:: q7raw:: "
 # 全部缓存 / 锁 / 状态文件的根。显式 CLAUDE_SL_TMP（预览 / 测试）由调用方负责隔离；
 # 否则用每用户私有目录 $TMPDIR/claude-sl-<uid>（0700），不再落到共享 /tmp。
 # 根必须是本人拥有的真实目录：符号链接（哪怕是本人建的）一律不跟随。
@@ -818,8 +819,8 @@ countdown() {
 # 助手以后多要一个 stdin 字段，只改 jq 里的 pack 与助手读取的那一行（跳过签名随参数表自动带上）。
 if [ "${1:-}" = "--refresh" ]; then
   dir=${2:-}; tp=${3:-}; sid=${4:-}; mode=${5:-sub}
-  q7arg=""                                 # 共享额度按包里的 7d 读数定位（见 quota_shared）
-  for v in "${@:6}"; do [[ $v == q7=* ]] && q7arg=${v#q7=}; done
+  q7arg=""; asked=""                       # 共享额度按包里的 7d 读数定位（见 quota_shared）；跳过文件按提问分行
+  for v in "${@:6}"; do case $v in q7=*) q7arg=${v#q7=} ;; pid=*) asked=${v#pid=} ;; esac; done
   printf -v now '%(%s)T' -1
   session_key "$sid"
   # 私有缓存目录：默认位置不存在则创建（0700）；已存在但不是我们的就整轮放弃写缓存。
@@ -943,12 +944,19 @@ if [ "${1:-}" = "--refresh" ]; then
       [ -n "$sq5r" ] && { qdisp "$sq5p"; sigr="$sq5r:$QD"; }
       sig+="|q${sigr}:${sigq}"
     fi
-    sig=${sig//$'\t'/ }; sig=${sig//$'\n'/ }        # 跳过文件是一行、tab 分隔，而会话 ID 与路径里可能有这两种字符
+    sig=${sig//$'\t'/ }; sig=${sig//$'\n'/ }        # 跳过文件每条一行、tab 分隔，而会话 ID 与路径里可能有这两种字符
+    # 跳过文件每一问一行：签名、时刻、提问 ID。同一会话开在几个终端里时两边的输入不同、轮流出帧，只和最后一次比就
+    # 每帧都要重算。别的提问只留还在间隔之内的，再久的反正要重算
     skipf="${SLT}/claude-sl-skip-${skey}"
-    lsig=""; lts=0
-    cache_ok "$skipf" && IFS=$'\t' read -r lsig lts < "$skipf"
-    case "$lts" in ''|*[!0-9]*|???????????????????*) lts=0 ;; *) lts=$((10#$lts)) ;; esac
-    not_future "$lts" lts
+    lsig=""; lts=0; others=""
+    if cache_ok "$skipf"; then
+      while IFS=$'\t' read -r s t who; do
+        case "$t" in ''|*[!0-9]*|???????????????????*) t=0 ;; *) t=$((10#$t)) ;; esac
+        not_future "$t" t
+        if [ "$who" = "$asked" ]; then lsig=$s; lts=$t
+        elif [ $((now - t)) -lt "$TOK_MIN_GAP" ]; then others+="$s"$'\t'"$t"$'\t'"$who"$'\n'; fi
+      done < "$skipf"
+    fi
     if [ "$sig" != "$lsig" ] || [ $((now - lts)) -ge "$TOK_MIN_GAP" ] || ! cache_ok "$tokf0"; then
       tok=$(CLAUDE_SL_TMP=$SLT py "${HERE}/statusline-tokens.py" "${args[@]}" 2>/dev/null)
       # 约束 10：输出为空不覆盖旧缓存。新鲜度时间戳：同步路径据此丢弃长期未更新的派生值
@@ -957,7 +965,7 @@ if [ "${1:-}" = "--refresh" ]; then
       # 半截输出把完整的缓存换成了缺项的，12-10），同样不覆盖
       if [[ ${tok##*$'\n'} == tp=* ]] && put "$tokf0" "tok-${skey}" "$tok"; then
         put "${tokf0}.ts" "tokts-${skey}" "$now"
-        put "$skipf" "skip-${skey}" "$sig"$'\t'"$now"
+        put "$skipf" "skip-${skey}" "$others$sig"$'\t'"$now"$'\t'"$asked"
       fi
     fi
   fi
@@ -1086,7 +1094,9 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
       transcript: ((.transcript_path | strings | select(index("\u0000") == null) | @uri) // "-"),
       sid: ((.session_id | strings | select(test("\\p{Cc}") | not)) // "-"),
       # 提问 ID：只收 [A-Za-z0-9_-]{1,64}（任何别的字符、含换行，整个按没有；首次提问前字段不存在）
-      prompt: ((.prompt_id | strings | select(length >= 1 and length <= 64 and (test("[^A-Za-z0-9_-]") | not))) // "-")
+      prompt: ((.prompt_id | strings | select(length >= 1 and length <= 64 and (test("[^A-Za-z0-9_-]") | not))) // "-"),
+      # 模型名只用来定今日合计的类别（名字含不含 claude），别的字符换成 _ 无妨：pack 里不能有空白与通配符
+      model_id: ((.model | obj | .id | strings | select(length > 0) | gsub("[^A-Za-z0-9._-]"; "_")) // "-")
     };
   def quota($q):                              # → [已用%, 重置倒计时, "已用,resets_at"]
     if $q.percent == null then ["-", "-", "-"]
@@ -1140,10 +1150,10 @@ fields=$(jq -rs --argjson now "$now" --argjson warn "$CTX_WARN" --argjson bad "$
     (if $p.observed != true or $p.miss_at == null or $p.expired or $p.miss_at > $now + 60 or $now - $p.miss_at >= $misslive then "-"
      else "\([($p.misses // 1 | floor), 999] | min) \(if $p.rewritten == null then "-" else ($p.rewritten | hfmt) end)" end),
     # pack：交给 token 助手的 stdin 字段，空格分隔的「键=值」，没有的不写。派生后台时不加引号展开：值只有
-    # 数字写法与逗号、expired、三个周期名和 [A-Za-z0-9_-]（提问 ID），不含空白与通配符。
+    # 数字写法与逗号、expired、三个周期名和 [A-Za-z0-9._-]（提问 ID、模型名），不含空白与通配符。
     # start 是这个 Claude Code 进程的启动时刻，由总时长倒推：同一会话可以同时开在两个终端里，助手靠它分辨读数是谁的
     ([ "cost=\($cost)", "q5=\(if $q5[0] == "expired" then "expired" else $q5[2] end)",
-       "q7=\($q7[2])", "sp=\($sp)", "pid=\($in.prompt)",
+       "q7=\($q7[2])", "sp=\($sp)", "pid=\($in.prompt)", "model=\($in.model_id)",
        "start=\(if $in.lasted == null then "-" else $now - ($in.lasted / 1000 | floor) | if . > 0 then . else "-" end end)" ]
      | map(select(endswith("=-") | not)) | join(" "))
   ] | map(tostring | gsub("[\t\n]"; " ") | gsub("\\p{Cc}"; "")   # 约束 16：按 Unicode 剔除控制字符（含 C1，
@@ -1235,6 +1245,7 @@ declare -A TK=()                                  # 缓存里读到的「键 →
 tokf="${SLT}/claude-sl-tok-${skey}.cache"
 tok_ok=1
 tok_loaded=0                                     # 读到本版格式的 token 缓存（区分「尚未刷新」与「刷新失败」）
+other=0                                          # 正在读的那组 turnid / turn / turnat 是别的提问的
 # 新鲜度：生产者写 <cache>.ts。超过 TOK_STALE 秒不读派生值（本轮花费、out、等级、hit、io、
 # msgs、comp），只保留 stdin 的额度百分比；没有 .ts 的旧缓存 / 预览假缓存按新鲜处理。
 if [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && { [ -e "${tokf}.ts" ] || [ -L "${tokf}.ts" ]; }; then
@@ -1272,6 +1283,13 @@ if [ "$tok_ok" = 1 ] && [ "$SLT_OK" = 1 ] && [ -n "$sid" ] && cache_ok "$tokf"; 
         q5reset|q7reset|spwindow|q5raw|q7raw) case "$v" in *[!A-Za-z0-9.,+-]*) continue ;; esac ;; # 指数写法可含正负号，仅作字符串比对
         turnid) case "$v" in *[!A-Za-z0-9_-]*) continue ;; esac ;;         # 字符集同 jq 里的提问 ID
         *) case "$v" in 用尽) ;; *[!A-Za-z0-9.\$/]*) continue ;; esac ;;
+      esac
+      # 同一会话开在几个终端里时缓存仍是一份，每个进程各有一组 turnid / turn / turnat 和 q5raw / q7raw（最后刷新的在后）：
+      # 本轮花费只收本帧这一问的；额度的原始读数，有一份与本帧相同就留住它
+      case "$k" in
+        turnid) other=0; [ -z "$promptid" ] || [ "$v" = "$promptid" ] || { other=1; continue; } ;;
+        turn|turnat) [ "$other" = 0 ] || continue ;;
+        q5raw|q7raw) own=${k%raw}arg; [ -n "${!own}" ] && [ "${TK[$k]-}" = "${!own}" ] && continue ;;
       esac
       TK[$k]=$v
     done
@@ -1333,8 +1351,8 @@ else
   cost_key
   [ "${TK[rsource]-}" = "$COST_KEY" ] || STALE+=s
 fi
-# 本轮花费属于某一问：换了提问而后台还没刷新时，缓存里是上一问的。stdin 没有 prompt_id 时无从核对
-[ -z "$promptid" ] || [ "${TK[turnid]-}" = "$promptid" ] || STALE+=p
+# 本轮花费属于某一问：换了提问而后台还没刷新时，缓存里是上一问的；进程还没提过问时（没有 prompt_id）没有本轮
+[ "${TK[turnid]-}" = "$promptid" ] || STALE+=p
 for m in $TOK_MAP; do                            # 失效的与没读到的一律清空
   [[ $m == *:: ]] && continue                    # 只用于核对的键不落变量
   v=${m#*:}
@@ -1863,8 +1881,8 @@ item git   git GIT "$g" ${gs:+"$gs"}
 item gitst git SEC "${gstatus:+[${gstatus}]}"
 # 模型名缩写链：全名 → 去 "Claude " 前缀与 " (…)" 后缀 → 首词取首字母（Opus 5.5 → O5.5）→ effort 取首字母。
 # 此前只按「两个词」处理，"Claude Opus 5.5 (1M context)" 会被缩成 "COpus 5.5 (1M context)"。
-# 无空格的名字（deepseek-flash[1M]、kimi-k2-0905[256k]）取首个 "-" 段并保留方括号里的
-# 上下文标记：deepseek[1M]；gpt-6.1-sol → gpt。带空格的仍按「首词首字母」缩（Opus 5.5 → O5.5）。
+# 无空格的名字取首个 "-" 段并保留方括号里的上下文标记：kimi-k2-0905[256k] → kimi[256k]，gpt-6.1-sol → gpt
+# （DeepSeek 例外，见下）。带空格的仍按「首词首字母」缩（Opus 5.5 → O5.5）。
 mbase=${model#Claude }; mbase=${mbase% (*)}
 m1=${mbase%% *}; mshort=$mbase
 if [ "$m1" != "$mbase" ]; then

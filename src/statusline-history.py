@@ -1,14 +1,14 @@
 """cc-pills 本地账：内置价与价格记录、单条计价、今日合计与当日留存。没有数据库与常驻进程。
-statusline-tokens.py 只在本地计价与过期清理时用 runpy 加载本脚本（订阅与 CC Switch 模式不加载）。
+statusline-tokens.py 用 runpy 加载本脚本：本地计价时，以及别的计价来源下有 today.json 要清理时。
 
 接口：
   books(root, cache, now, zone='', prices='', dated='')   持锁打开一个配置目录的本地账 → Books；prices / dated 是
       配置里的自定义价原文，zone 空 = 沿用已保存的时区。正常退出时清扫日志已删或日界已过的断点。
   Books.day                        预算时区里 (今天开始, 明天开始)
   Books.quote(usage)               → (金额 | None, 是否存疑)；None = 查不到价格
-  Books.today(logs, own, partial)  → Today(amount, partial, reliable, state, category)，并更新当日留存
+  Books.today(logs, own, partial, model)  → Today(amount, partial, reliable, state, category)，并更新当日留存
   manage(root, cache, command)     维护账目文件
-usage 是 statusline-tokens.py 的 Usage，这里只按名字取它的字段与 merged / conflicts / quality / used /
+usage 是 statusline-tokens.py 的 Usage，这里只按名字取它的字段与 merged / conflicts / used /
 incomplete，不导入那个脚本。
 
 用法：python3 -I statusline-history.py <账目目录> <缓存目录> <命令>
@@ -18,8 +18,8 @@ incomplete，不导入那个脚本。
   内置价三张表：Claude（2026-12-14 核对）、之后的新型号（Opus 5.6 与 Sonnet 5.6，2026-12-29 核对）与 DeepSeek 官方价
   （2026-12-16 核对，UTC 工作日高峰 / 平时分价，见 DEEPSEEK_PRICES），各记各的核对日。自定义价优先，按首次检测到的
   时刻生效；找不到适用价时用最早可查的价并标存疑，认不出模型名不猜。
-  今日只合计与当前会话同类别（Claude / 第三方）的消息，类别取主日志里最近一条有真实模型名的消息，取不到则
-  全部合计；today.json 仍存全部消息（12-16 用户裁定）。同一消息的多份副本合并后只算一次，归首个事件那天；
+  今日只合计与当前会话同类别（Claude / 第三方）的消息，类别取主日志里最近一条有真实模型名的消息，还没有消息时取
+  Claude Code 当前的模型，都取不到则全部合计；today.json 仍存全部消息（12-16 用户裁定）。同一消息的多份副本合并后只算一次，归首个事件那天；
   日志删掉后当天仍按留存计。
 
 磁盘文件（账目目录要求本人、0700；文件 0600）：
@@ -193,6 +193,13 @@ def day_row(u):
                -1 if u.stamp is None else u.stamp, int(u.incomplete))
 
 
+def copy_rank(u):
+    """决定副本优先级的字段：[完成块, 输出量, 用量完整, 有模型名, 不缺 1h 明细]。随今日汇总落盘，
+    删掉日志以后也能与剩余副本比较（形状见 daily_ok）。"""
+    return [int(u.stop), u.out or 0, int(not u.incomplete), int(bool(u.model)),
+            int(not (u.write and u.hour is None))]
+
+
 def fork_usage(copies):
     """按稳定顺序合并各分叉的同一消息，平级优先选计费细节完整的副本。copies 是 [(Usage, 来源摘要), …]
     → (合并后的 Usage, 是否冲突, 提供读数的来源)。"""
@@ -200,7 +207,7 @@ def fork_usage(copies):
         u, source = copy
         # 缺了哪些字段也参与排序：前两项相同的副本仍有确定的先后
         lacks = bool(u.write and u.hour is None), u.out is None, u.write is None, u.inp is None, u.read is None
-        return u.quality(), day_row(u), lacks, source
+        return copy_rank(u), day_row(u), lacks, source
 
     copies = sorted(copies, key=priority)
     event = peer = level = None
@@ -233,7 +240,7 @@ def model_category(model):
 
 def session_category(own):
     """当前会话的类别 = 它自己主日志的用量 own 里最近一条有用量、有真实模型名的消息（按首个有效事件时间，同时间取
-    后给出的）；取不到返回 None，今日保持全部合计。子任务日志的模型不参与。"""
+    后给出的）；取不到返回 None，由调用处改看 Claude Code 当前的模型。子任务日志的模型不参与。"""
     best = None
     for u in own:
         category = model_category(u.model)
@@ -629,10 +636,9 @@ class Books:
                     uncertain = (ts, prices[key])
         return (uncertain[1], True) if uncertain else (None, True)
 
-    def retain(self, rows, sources, quality=None, complete=True):
+    def retain(self, rows, sources, quality, complete):
         """Keep deleted sources, replace corrected live files, deduplicate restored copies.
         complete：sources 是全部还在的日志。不全时不在里面的不等于删了，不因此清扫断点。"""
-        quality = {} if quality is None else quality
         if self.previous:
             removed = set()
             old_quality = self.previous.get('quality', {})
@@ -684,12 +690,13 @@ class Books:
         hour = min(hour, write)
         return (inp*pi + out*po + read*pr + (write-hour)*pw + hour*ph) / 1_000_000, uncertain
 
-    def today(self, logs, own, partial=False):
+    def today(self, logs, own, partial, model):
         """今天所有会话里与当前会话同类别的合计（类别取不到则全部）→ Today，并更新当日留存。
         logs 逐份给出 (来源摘要, 逐条 Usage, 没有 ID 的消息的时刻)，给 None 表示有日志还没追平：返回 pending，
-        这一轮不动留存；取 logs 时抛的异常归 error。own 是当前会话主日志的 Usage，只用来定类别。
+        这一轮不动留存；取 logs 时抛的异常归 error。own 是当前会话主日志的 Usage，只用来定类别；
+        里面还定不出来时（没提问、没有响应）看 model，即 Claude Code 说的当前模型名，不知道就是空串。
         partial：调用方已知这批日志不全（不在里面的不当成删了）。"""
-        category = session_category(own)
+        category = session_category(own) or model_category(model)
         try:
             amount, partial, reliable = self.summed(logs, category, partial)
             state = 'pending' if reliable is None else 'incomplete' if amount is None else None
@@ -736,7 +743,7 @@ class Books:
                 if usage.stamp != first:
                     usage = usage._replace(stamp=first)
                 # 行必须是 list：与 today.json 读回的内容比较，元组会让每轮都重写
-                retained[key], quality[key] = [winner, list(day_row(usage)), conflict], usage.quality()
+                retained[key], quality[key] = [winner, list(day_row(usage)), conflict], copy_rank(usage)
         total = reliable = Decimal(0)
         priced = False
         self.retain(retained, sources, quality, complete)

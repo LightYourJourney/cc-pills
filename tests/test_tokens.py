@@ -328,7 +328,7 @@ class Counting(Base):
         self.assertEqual([out[IDX['in']], out[IDX['out']], out[IDX['msgs']]], ['10', '5', '1'])
 
     def test_symlinked_subagent_directory_is_not_followed(self):
-        """subagents / workflows 目录本身是符号链接时与日统计同口径：整棵不计入。"""
+        """subagents / workflows 目录本身是符号链接时与今日合计同口径：整棵不计入。"""
         tp = self.write('d.jsonl', [line('m1', 10, 5, 'end_turn')])
         outside = self.write('outside-dir/agent-x.jsonl', [line('x1', 100, 100, 'end_turn')])
         os.makedirs(os.path.join(self.d, 'd'), exist_ok=True)
@@ -338,7 +338,7 @@ class Counting(Base):
 
     def test_output_is_versioned_key_value_lines(self):
         """首行是调用方传入的格式版本（版本号只在 bash 一处维护），其后每行「键=值」；
-        拿不到的指标整行不写，不用占位符。"""
+        拿不到的读数整行不写，不用占位符。"""
         tp = self.write('d.jsonl', [line('m1', 1, 1, 'end_turn')])
         out = self.run_tok(tp, 'c4', 'fmt=7').stdout.splitlines()
         self.assertEqual(out[0], 'TOK=7')
@@ -711,16 +711,16 @@ class TurnSpend(Base):
         self.assertEqual(self.step(st, 120, 'a', 9), (1, 120, 'a'))
 
     def test_rule2_basis_change_drops_the_record(self):
-        """口径变了（订阅 ↔ 中转站、换价格配置）：丢掉记录，从头采样。"""
+        """计价来源变了（订阅 ↔ 中转站、换价格配置）：丢掉记录，从头采样。"""
         st = {}
         self.step(st, 100, 'a', 0)
         self.assertEqual(self.step(st, 110, 'a', 3), (3, 110, 'a'))
-        self.assertEqual(self.step(st, 120, 'a', 50, source='ccswitch'), (None, 0, 'a'), '口径换了，两种金额不能相减')
+        self.assertEqual(self.step(st, 120, 'a', 50, source='ccswitch'), (None, 0, 'a'), '来源换了，两种金额不能相减')
         self.assertEqual(self.step(st, 130, 'a', 52, source='ccswitch'), (None, 130, 'a'), '同一次提问内仍不显示')
-        self.assertEqual(self.step(st, 140, 'b', 55, source='ccswitch'), (3, 140, 'b'), '起点是新口径下上次见到的金额')
+        self.assertEqual(self.step(st, 140, 'b', 55, source='ccswitch'), (3, 140, 'b'), '起点是新来源下上次见到的金额')
         self.assertEqual(self.step(st, 150, 'b', 60, source='local1234'), (None, 0, 'b'), '再换一次')
         self.assertEqual(self.step(st, 160, 'c', 61, source='local1234'), (1, 160, 'c'))
-        self.assertEqual(self.step(st, 170, 'c', 0), (0, 0, 'c'), '新口径下金额为 0：以 0 为起点')
+        self.assertEqual(self.step(st, 170, 'c', 0), (0, 0, 'c'), '新来源下金额为 0：以 0 为起点')
 
     def test_rule3_amount_fall_shifts_the_baseline(self):
         """金额回落（重启后重算）：起点随之平移，已算出的本轮花费不变，不出现负数。"""
@@ -754,10 +754,10 @@ class TurnSpend(Base):
     def test_rule6_ledger_rows_counted_last_time_are_subtracted(self):
         """账本行每轮重新读到：重叠的几秒里上次已计入的合计扣掉、下限 0；第一次采样也要记下。"""
         for first in (dict(source='ccswitch'), None):
-            with self.subTest('口径刚换' if first is None else '第一次采样'):
+            with self.subTest('来源刚换' if first is None else '第一次采样'):
                 st = {}
                 if first is None:
-                    self.step(st, 900, 'z', 0)                                 # 旧口径的记录
+                    self.step(st, 900, 'z', 0)                                 # 旧来源的记录
                 rows = [(None, 994, 16), (None, 995, 1), (None, 1000, 2)]
                 self.step(st, 1000, 'a', 19, rows, source='ccswitch')
                 # 补记了 30；重叠区里的 1 + 2 已计入，新发生的只有 4
@@ -891,38 +891,55 @@ class TurnSpend(Base):
 
         turn(one, 'cost=10')
         self.assertEqual(turn(one, 'cost=10.5', 'pid=a'), '0.5000')
-        self.assertEqual(turn(two, 'cost=0'), '0.5000', '刚恢复、还没提问：与重启相同，仍是上一问的')
+        turn(two, 'cost=0')
         for k in (1, 2, 3):
             self.assertEqual(turn(one + k % 2, 'cost=10.5', 'pid=a'), '0.5000')     # 启动时刻是倒推的，各帧会差一秒
             self.assertEqual(turn(two - k % 2, f'cost=0.{k}', 'pid=b'), f'0.{k}000')
         self.assertEqual(turn(one, 'cost=12', 'pid=c'), '1.5000', '第一个终端的下一问从它自己上次的金额算起')
         self.assertEqual(turn(two, 'cost=0.4', 'pid=b'), '0.4000')
 
+    def test_every_terminal_finds_its_own_turn_in_the_shared_cache(self):
+        """缓存整个会话只有一份：停着的进程各自的本轮花费也写进去，本进程的在最后，画面按提问 ID 各取各的。"""
+        tp = self.write('t.jsonl', [line('a', 1, 1, 'end_turn')])
+        one, two = 1798541289, 1798541306
+
+        def turns(start, *args):
+            out = self.run_tok(tp, 'tn', f'start={start}', *args).stdout
+            self.assertTrue(out.splitlines()[-1].startswith('tp='), out)
+            self.assertEqual(out.count('turnat='), sum(v != '0.0000' for v in re.findall(r'^turn=(.*)$', out, re.M)))
+            return re.findall(r'^turnid=(.*)\nturn=(.*)$', out, re.M)
+
+        turns(one, 'cost=10')
+        self.assertEqual(turns(one, 'cost=10.5', 'pid=a'), [('a', '0.5000')])
+        for cost, spent in ((11, '1.0000'), (17, '7.0000')):
+            self.assertEqual(turns(two, 'cost=0')[1:], [], '刚打开、还没提问：接着记金额，但那一问不是它的')
+            self.assertEqual(turns(one, f'cost={cost}', 'pid=a'), [('a', spent)])
+        self.assertEqual(turns(two, 'cost=0'), [('a', '7.0000')])
+        self.assertEqual(turns(two, 'cost=0.3', 'pid=b'), [('a', '7.0000'), ('b', '0.3000')])
+        self.assertEqual(turns(one, 'cost=18', 'pid=a'), [('b', '0.3000'), ('a', '8.0000')])
+        self.assertEqual(turns(one, 'cost=18', 'pid=c'), [('b', '0.3000'), ('c', '0.0000')])
+        turns(two, 'cost=0.4', 'pid=b')
+        self.assertEqual(turns(two + 60, 'cost=0.5', 'pid=b')[-1], ('b', '0.5000'), '启动时刻倒推得不准：同一问接着算')
+
     def test_parked_processes_are_bounded(self):
-        """替停着的进程记账最多 15 分钟（它那份会随日志一直长）、最多记得八个。丢掉之后它再回来要从头记起：
-        接着别的进程那份算，会把两边金额的差当成花费。"""
+        """最多记得八个停着的进程。停多久都留着自己那份，回来接着用：接着别的进程那份算，会把两边金额的差当成花费。"""
         st = self.t.new_state()
-        self.t.enter_process(st, 100, 1000)
+        self.t.enter_process(st, 100, 1000, 'p')
         st['turn'] = ['a']
-        self.t.enter_process(st, 200, 1010)
+        self.t.enter_process(st, 200, 1010, 'p')
         self.assertEqual(st['turn'], ['a'], '没见过的进程按重启处理：接着当前那份')
         st['turn'].append('b')                                    # 从此各记各的
-        self.t.enter_process(st, 100, 1000 + 899)
-        self.assertEqual(st['turn'], ['a'])
-        self.t.enter_process(st, 200, 1900)
-        self.t.enter_process(st, 200, 1000 + 899 + 900)
-        self.assertEqual((st['turn'], st['parked']), (['a', 'b'], [{'start': 100, 'at': 1899}]))
-        self.t.enter_process(st, 100, 2800)
-        self.assertNotIn('turn', st)
-        self.assertEqual(st['trk'], {})
-        # 中间谁都没出过帧：没有漏记的，隔多久都接着用
-        self.t.enter_process(st, 200, 99999)
+        for now in (1020, 50000):
+            self.t.enter_process(st, 200, now, 'p')
+        self.t.enter_process(st, 100, 99000, 'p')
+        self.assertEqual(st.get('turn'), ['a'], '另一个进程一直在用，停了一天的回来仍是自己那份')
+        self.t.enter_process(st, 200, 99999, 'p')
         self.assertEqual(st['turn'], ['a', 'b'])
         for k in range(12):
-            self.t.enter_process(st, 5000 + 10 * k, 99999 + k)
+            self.t.enter_process(st, 5000 + 10 * k, 99999 + k, 'p')
         self.assertEqual(len(st['parked']), 8)
         # 不知道启动时刻（旧版 Claude Code）：一律当同一个进程
-        self.t.enter_process(st, None, 100020)
+        self.t.enter_process(st, None, 100020, 'p')
         self.assertEqual((st['turn'], len(st['parked'])), (['a', 'b'], 8))
 
     def test_invalid_prompt_ids_are_treated_as_absent(self):
@@ -1451,7 +1468,7 @@ class Relay(Base):
         self.assertEqual(out[IDX['runpriced']], '1', '查不到价格的模型应计 1 条未计价')
 
     def test_delayed_proxy_replaces_estimate(self):
-        """超过旧的 15 分钟阈值后仍然核对同会话的延迟账单。"""
+        """超过旧的 15 分钟阈值后仍然核对同会话迟到的账本行。"""
         now = int(time.time())
         db = self.make_db(now)
         ts = now - 960
@@ -1683,14 +1700,14 @@ class Relay(Base):
 
     def test_unreadable_db_hides_turn_instead_of_freezing_it(self):
         """库读不了时本轮花费的记录停在上一次账本读数：不能把旧差额当现值输出（bash 侧每轮都
-        刷新 .ts，陈旧判据拦不住它）；也不能改喂 stdin 费用（两种口径不能相减）。"""
+        刷新 .ts，陈旧判据拦不住它）；也不能改喂 stdin 费用（两种来源的金额不能相减）。"""
         now = int(time.time())
         db = self.make_db(now)
         tp = self.write('fz.jsonl', [line('m1', 1, 1, 'end_turn')])
         self.run_tok(tp, 'fz', f'relay={db}', 'pid=a')               # 记下起点（账本金额 30，不是 0：本轮不显示）
         st = self.state('fz')
         self.assertEqual((type(st['turn']['last_un']), st['turn']['last_un']), (int, 0), '没有候选消息时不确定数是整数 0')
-        st['turn']['t'] -= 30                                         # 新账单的时间要落在上次采样之后
+        st['turn']['t'] -= 30                                         # 新账本行的时间要落在上次采样之后
         self.put_state('fz', st)
         with contextlib.closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("insert into proxy_request_logs values('r2', 'fz', 'p', 'claude', 'proxy', "
@@ -2263,7 +2280,7 @@ class DailyLimit(Base):
 
 
 class Bills(Base):
-    """三个计费来源对一次刷新给同一种账单（Bill）；本轮花费、日限额追踪器与缓存只认账单。"""
+    """三个计价来源对一次刷新给同一种账单（Bill）；本轮花费、日限额追踪器与缓存只认账单。"""
 
     def test_every_source_answers_with_the_same_bill(self):
         now = int(time.time())
@@ -2341,7 +2358,7 @@ class Bills(Base):
                 self.assertEqual(self.t.bill_fields(bill._replace(**change), now), want)
 
     def test_unfinished_scan_records_the_stdin_spend_but_never_for_a_relay(self):
-        """订阅的金额来自 stdin，日志没追平也记下（下一问的起点才对）；设了中转站时不拿它结算——口径不同。"""
+        """订阅的金额来自 stdin，日志没追平也记下（下一问的起点才对）；设了中转站时不拿它结算——计价来源不同。"""
         tp = self.write('slow.jsonl', [line(f'm{i}', 1, 1, 'end_turn') for i in range(6)])
         for sid, extra, recorded in (('sub', (), True), ('rel', ('relay=' + os.path.join(self.d, 'no.db'),), False),
                                      ('loc', ('local=local',), False)):
@@ -2457,7 +2474,7 @@ class QuotaShare(Base):
         self.r5, self.r7 = now + 2 * 3600 + 600, now + 3 * 86400 + 600
         self.tp = self.write('q.jsonl', [line('a', 1, 1, 'end_turn')])
 
-    def go(self, sid, q5=None, q7=None, r5=None, r7=None, expired5=False, start=None):
+    def raw_go(self, sid, q5=None, q7=None, r5=None, r7=None, expired5=False, start=None):
         args = [] if start is None else [f'start={start}']
         if q5 is not None:
             args.append(f'q5={q5},{r5 or self.r5}')
@@ -2467,7 +2484,10 @@ class QuotaShare(Base):
             args.append(f'q7={q7},{r7 or self.r7}')
         r = self.run_tok(self.tp, sid, *args)
         self.assertEqual(r.stderr, '')
-        return dict(zip(FIELDS, self.fields(r.stdout)))
+        return r.stdout
+
+    def go(self, *args, **kw):
+        return dict(zip(FIELDS, self.fields(self.raw_go(*args, **kw))))
 
     def state(self, sid):
         return super().state(self.t.session_key(sid))
@@ -2494,16 +2514,34 @@ class QuotaShare(Base):
 
     def test_two_terminals_of_one_session_are_two_readers(self):
         """同一会话开在两个终端里，空闲的那个一直报旧读数。两边轮流刷新时旧读数不是「变小了」，新读数也不是「又涨了」：
-        否则共享值来回跳，每次回升都进追踪器，同账号所有会话都误报很快用完。"""
+        否则共享值来回跳，每次回升都进追踪器，同账号所有会话都误报很快用完。两边的读数都写进缓存，本进程的在后：
+        空闲的那边靠它认出自己的旧读数助手见过，改显示共享值。"""
         idle, busy = 1798541289, 1798541306
         self.go('S', q5=30, q7=40, start=idle)
         self.go('S', q5=33, q7=41, start=busy)
         rises = [c[1] for c in self.shared_tracker()['changes']]
         for _ in range(3):
             for start, q5, q7 in ((idle, 30, 40), (busy, 33, 41)):
-                self.go('S', q5=q5, q7=q7, start=start)
+                out = self.raw_go('S', q5=q5, q7=q7, start=start)
                 self.assertEqual(self.shared(), f'{self.r5}\t33\t41\n')
+                pairs = sorted(((30, 40), (33, 41)), key=lambda pair: pair == (q5, q7))
+                self.assertEqual(re.findall(r'^q[57]raw=.*$', out, re.M),
+                                 [f'{k}raw={v},{r}' for pair in pairs for k, v, r in zip(('q5', 'q7'), pair, (self.r5, self.r7))])
         self.assertEqual([c[1] for c in self.shared_tracker()['changes']], rises)
+
+    def test_a_terminal_without_readings_keeps_the_forecast(self):
+        """第二个终端刚打开、还没有响应时，stdin 没有额度读数。它写的缓存照样带着预测（按这个会话上次见到的读数），否则第一个
+        画面上的「out …」一轮有、一轮没有。读数不是它的，不替它写 raw。"""
+        first, second = 1798541289, 1798541306
+        self.go('S', q5=79, q7=40, start=first)
+        want = self.go('S', q5=80, q7=41, start=first)
+        self.assertNotIn('-', [want['q5out'], want['q7lv']])
+        out = self.raw_go('S', start=second)
+        got = dict(zip(FIELDS, self.fields(out)))
+        for k in ('q5lv', 'q5out', 'q5reset', 'q7lv', 'q7reset'):
+            self.assertEqual(got[k], want[k], k)
+        self.assertEqual(re.findall(r'^q[57]raw=.*$', out, re.M), [f'q5raw=80,{self.r5}', f'q7raw=41,{self.r7}'])
+        self.assertEqual(self.shared(), f'{self.r5}\t80\t41\n')
 
     def test_idle_session_follows_the_shared_value_without_a_big_jump(self):
         """问题证据：同窗口各会话显示 24 / 25 / 29 / 30%，空闲会话一醒来跳 17–22 个点进了自己的追踪器。

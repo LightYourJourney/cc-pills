@@ -5,6 +5,7 @@
       statusline-tokens.py --provider-state <cc-switch.db>   诊断探针，见 provider_probe
   cost=<美元>            stdin cost.total_cost_usd（订阅模式的等价价值；中转站无账本时的回落）
   pid=<提问 ID>          stdin prompt_id（只收 [A-Za-z0-9_-]{1,64}，否则按没有；本轮花费的切换依据，见 2）
+  model=<模型名>         stdin model.id（[A-Za-z0-9._-] 以外的字符换成 _）；日志里还没有响应时，今日合计按它定类别
   start=<时刻>           Claude Code 进程的启动时刻（epoch 秒，由 stdin cost.total_duration_ms 倒推）；同一会话开在几个终端里
                          时靠它分辨读数是谁的（见 enter_process），没有就一律当同一个进程
   q5=<已用%>,<resets_at>  5 小时额度（rate_limits.five_hour）；本会话的 5h 窗口已过期时传 q5=expired（见 7）
@@ -17,7 +18,7 @@
 环境变量 CLAUDE_SL_TMP：会话状态文件的目录（默认 ${TMPDIR:-/tmp}/claude-sl-<uid>；
 预览与测试用它隔离）
 
-设计原因与沿革见 docs/DECISIONS.md。产出 stdin JSON 直接给不了的指标：
+设计原因与沿革见 docs/DECISIONS.md。产出 stdin JSON 直接给不了的读数：
 
   1. session 累计 总输入/输出 tokens：主 transcript + <sid>/subagents/*.jsonl +
      <sid>/subagents/workflows/*/*.jsonl（与 CC Switch 的会话归属一致，subagent 计入）；
@@ -25,16 +26,17 @@
   2. 本轮花费 turn（12-16，取代 $/h）：从用户发出当前提问起累计的花费 = 当前会话金额 − 本轮起点金额。
      起点按 pid（stdin 的 prompt_id）切换；规则、采样区间与记录都在 Turn。记录（含区间里还没结算的消息变动）
      存在断点的可选键 st['turn']，同一会话开在几个终端里时各进程各记各的（enter_process）。订阅用 stdin 费用
-     （口径 stdin），中转站用账本（口径 ccswitch）/ 本地计价（口径是计价键）的会话金额。
-     缓存里随 turn 写出 turnid：换提问后、下一次刷新前，渲染侧发现它与 stdin 的 prompt_id 不符就不显示。
+     （计价来源 stdin），中转站用账本（计价来源 ccswitch）/ 本地计价（计价来源就是计价键）的会话金额。
+     缓存里随 turn 写出 turnid：换提问后、下一次刷新前，渲染侧发现它与 stdin 的 prompt_id 不符就不显示。缓存整个会话
+     只有一份，所以停着的进程的 turnid / turn / turnat 也各写一组（见下「输出」）。
   3. 主对话 compact 次数（主 transcript 的 system/compact_boundary 且非 sidechain）。
   4. 默认对本会话去重用量按模型逐笔估价，本地自然日合计跨项目按消息 ID 去重，只合计与当前会话同类别
      （Claude / 第三方）的消息。价格、名字规则、类别判断与当日留存都在 statusline-history.py（见其文件头），
      本脚本只给它用量：当前会话的，和当天各份日志的。
      仅在手动回退模式，中转站会话花费 =【CC Switch 账本】+【尚未入账的尾部】。
-     只读取本会话 Claude 账单。先按 session:<message.id> 匹配，再将成功代理请求与
+     只读取本会话的 Claude 账本行。先按 session:<message.id> 匹配，再将成功代理请求与
      四种 token 相同、时间比消息首块早不超过 10 分钟且晚不超过 1 小时的消息按时间顺序一对一匹配。
-     缺少会话归属的候选不抵扣，标 ?。每轮重放最近 30 天的候选，允许迟到账单和删除。
+     缺少会话归属的候选不抵扣，标 ?。每轮重放最近 30 天的候选，允许账本行迟到和被删。
      未入账尾部用 Decimal 按价格表自算（1h 写入按 5m 价格 ×1.6）。与上游用量页可有差异。
      今日分三个口径（2026-10-29 与 CC Switch 4.0.21 check_provider_limits 对齐）：
        global = 本地零点以来全部 Claude 明细（含无头会话）+ 当日汇总 + 本会话尾部；Codex 不计。
@@ -45,10 +47,10 @@
      '_session' 是 CC Switch 给会话日志的哨兵（session_usage.rs），无法可靠归属供应商；
      上游的日限额检查同样不把它算进任何供应商。没有 / 多个 is_current 或限额值无效时
      隐藏日限额项与预测——未知不能当 0。供应商切换时 day 追踪器按 provider_id 重置。
-     三个计费来源（stdin 费用、本地计价、CC Switch 账本）对一次刷新各给一份同样形状的账单（Bill）：本轮花费、
+     三个计价来源（stdin 费用、本地计价、CC Switch 账本）对一次刷新各给一份同样形状的账单（Bill）：本轮花费、
      日限额追踪器与缓存里中转站那组键只读账单，只有选哪个账单函数按来源分支。
-     本轮花费的记录按口径（账单的 source：ccswitch / stdin / 本地计价键，中转站的与 rsource 同一个词）分 ep；
-     中转站模式下没追平或读库失败时不改喂 stdin 费用——两种口径的金额不能相减，口径一变就丢记录、等下一次提问。
+     本轮花费的记录按计价来源（账单的 source：ccswitch / stdin / 本地计价键，中转站的与 rsource 同一个词）分 ep；
+     中转站模式下没追平或读库失败时不改喂 stdin 费用——两种来源的金额不能相减，来源一变就丢记录、等下一次提问。
   5. 额度节奏（5h / 7d / 中转站日限额 / 网关花费限额）：速率取「窗口均速 = 已用 ÷ 窗口已过
      时长」与「近期速率 = 已用量的 EWMA 斜率」中的较大者（偏保守），得预计用完倒计时
      eta = 剩余额度 ÷ 速率；eta 超过距重置时长 left（重置前用不完）时视为没有 eta。
@@ -79,8 +81,10 @@
      共享文件的第二行（可选，JSON）存 5h 追踪器：quota_effective 持锁时读它、用有效值 track、写回并复制进 st['trk']['q5']，
      各会话的近期速率因此一致。第一行格式不变；第二行坏了（形状 / 数值 / 长度）按没有。
 
-输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个 FIELDS 指标；拿不到的指标整行不写（不用占位符）。
-bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一行；首行与它的 TOK_V 不符（别的
+输出：首行 TOK=<fmt>，使用摘要文件名时第二行为 sid=<完整会话 ID>，其后每行一个读数（键见 FIELDS）；拿不到的整行不写（不用占位符）。
+同一会话开在几个终端里时，最近刷新过的别的进程的也写：这一问花过钱的 turnid / turn / turnat，以及 q5raw / q7raw，
+都在最前、键名相同；本进程的在后。
+bash 侧按键名取值、不认识的键忽略，所以新增读数只是多一行；首行与它的 TOK_V 不符（别的
 版本写的缓存）则整份不读。各键：
   in / out 总输入、输出    turn 本轮花费（十进制，写法同 rcost）    turnat 它最近一次上涨的时刻    turnid 它属于哪一问（prompt_id）
   comp compact 次数    hit 命中率%（一位小数）    msgs 消息数
@@ -97,7 +101,7 @@ bash 侧按键名取值、不认识的键忽略，所以新增指标只是多一
 末行另有 tp=<主 transcript 路径>：只给诊断工具判断陈旧缓存的会话是否还活跃，不在 FIELDS 里，渲染侧不认。
 （等级 ∈ ok / warn / high / bad，见 5）。transcript 未追平或任何异常时输出空——bash 侧
 保留旧缓存（其约束 10），表现为数字停在上一次的值；超过 TOK_STALE 秒后由 bash 侧丢弃
-派生项、只保留 stdin 的额度百分比。
+这些读数、只保留 stdin 的额度百分比。
 
 ⚠️ 估算值声明：这是客户端估算，不是账单权威值。
 
@@ -172,8 +176,8 @@ TRACK = {'q5': (900, 300), 'day': (600, 120), 'sp': (900, 300)}
 # 同一会话开在几个终端里时，各进程来自 stdin 的状态分开记（见 enter_process）
 PROC_KEYS = ('trk', 'turn', 'qraw')
 PROC_SKEW = 5                 # 同一个进程各帧倒推出的启动时刻至多差这么多秒（整秒取整、出帧到运行的延迟）
-PROC_KEEP = 900               # 替停着的进程记多久（秒）：它那份会随日志一直长（主栏 TOK_STALE 同值，那时缓存也已过期）
-PROC_MAX = 8                  # 记得住几个停着的进程
+PROC_MAX = 8                  # 记得住几个停着的进程；停多久都留着
+PROC_LIVE = 900               # 停着的进程这么久（秒）没刷新就不再替它写缓存：多半已经退出，回来时自己会刷新
 # 额度窗口：(窗口秒数, 窗口均速至少需已过的秒数, 是否并用近期速率)
 WINDOW = {'q5': (18000, 1800, True), 'q7': (604800, 86400, False)}
 # 网关花费限额按 period 取窗口（月按 UTC 自然月）；日限额并用近期速率，周 / 月同 7d 只用窗口均速
@@ -206,11 +210,10 @@ KEYS = ('in', 'out', 'cw', 'cr', 'unknown_reads')     # 与 Usage.vals 同序
 # 状态文件的临时名：落在 .claude-sl-* 下，被杀进程的遗留由主栏每日清理收走
 TMP_PREFIX = '.claude-sl-state.'
 # 输出的键（各自一行「键=值」）；bash 侧的 TOK_MAP 要认全这些键，由 tests/test_tokens.py 的契约测试守护
-FIELDS = ('in', 'out', 'turn', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
+FIELDS = ('in', 'out', 'turnid', 'turn', 'turnat', 'comp', 'q5lv', 'q5out', 'q7lv', 'q7out', 'dlv', 'dout',
           'rcost', 'runpriced', 'rtoday', 'rlimit', 'hit', 'splv', 'spout', 'msgs', 'hit0',
           'q5reset', 'q7reset', 'spwindow', 'rdate', 'rglobal', 'runcertain', 'q5eta', 'q7eta', 'deta', 'speta',
-          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate', 'hitpart', 'q5raw', 'q7raw', 'turnat',
-          'turnid')
+          'rsource', 'rpartial', 'rend', 'ralert', 'rest', 'rgest', 'rstate', 'hitpart', 'q5raw', 'q7raw')
 
 
 def fmt(n):
@@ -280,7 +283,7 @@ def transcript_files(path):
     base = glob.escape(raw)                    # 路径里的 [ ] * ? 不能当通配符（如 CLAUDE_CONFIG_DIR=~/claude[1]）
     # glob 也列出断链、名为 *.jsonl 的目录、符号链接与无权读的文件：打开时一抛异常，整轮没有输出、
     # 游标也不落盘，之后每轮如此，该会话永久不出数（同约束 6 那条「每轮再死一次」）。
-    # 与日统计同口径：只收本人拥有的普通文件，不跟随符号链接（包括 subagents / workflows 目录链接）。
+    # 与今日合计同口径：只收本人拥有的普通文件，不跟随符号链接（包括 subagents / workflows 目录链接）。
     def usable(p):
         try:
             info = os.lstat(p)
@@ -340,12 +343,12 @@ def prefix_ok_at(path, fs, size, external=False):
     """小日志追加时核对完整旧前缀，大日志每轮轮换核对一个区块。"""
     off = fs['off']
     blocks = fs.get('blocks', [])
-    if not isinstance(blocks, list) or len(blocks) != (off + VERIFY_BLOCK - 1) // VERIFY_BLOCK:
+    if len(blocks) != (off + VERIFY_BLOCK - 1) // VERIFY_BLOCK:
         return False
     if not blocks or (len(blocks) == 1 and size == off):
         return True
     index = fs.get('verify', 0)
-    if not nn_int(index) or index >= len(blocks):
+    if index >= len(blocks):
         return False
     fs['verify'] = (index + 1) % len(blocks)
     with transcript_stream(path, external) as f:
@@ -457,12 +460,6 @@ class Usage(namedtuple('Usage', 'mid stop inp out write read hour model stamp'))
     def conflicts(self, other):
         return any(x is not None and y is not None and x != y for x, y in zip(self.counts, other.counts))
 
-    def quality(self):
-        """决定副本优先级的字段：[完成块, 输出量, 用量完整, 有模型名, 不缺 1h 明细]。随今日汇总落盘，
-        删掉日志以后也能与剩余副本比较。"""
-        return [int(self.stop), self.out or 0, int(not self.incomplete), int(bool(self.model)),
-                int(not (self.write and self.hour is None))]
-
 
 def transcript_event(line, priced):
     """单行 → Usage、主链压缩标记或 None。订阅模式不解析计费元数据。"""
@@ -520,7 +517,7 @@ def scan_chunk(path, fs, st, main, priced, day=None):
     raw = raw[:nl + 1] if nl >= 0 else b''
     record_blocks(fs, raw)
 
-    # 本会话的日志：变动交给每个进程的本轮花费；日统计的外部日志不交
+    # 本会话的日志：变动交给每个进程的本轮花费；为今日合计读的外部日志不交
     turns = [Turn(p) for p in (st, *st.get('parked', ()))] if day is None else ()
     for line in raw.split(b'\n'):
         # 只丢坏行。解析完成前不修改状态，否则异常会卡住持久化游标。
@@ -780,13 +777,13 @@ def new_state():
     return State({k: v.copy() if isinstance(v, (dict, list)) else v for k, v in EMPTY.items()})
 
 
-def enter_process(st, start, now):
+def enter_process(st, start, now, pid):
     """把来自 stdin 的状态（PROC_KEYS）换成本帧所属进程的，别的进程的停在 st['parked'] 里。同一会话可以同时开在两个
     终端里（第一个还开着就 claude -c）：会话 ID 与日志相同，费用、提问 ID、额度读数却各是各的，混成一份会把两边
     来回切换当成花费和用量。
     start 是进程的启动时刻，同一个进程恒定；None（旧版 Claude Code 不给总时长）一律当同一个进程。
-    没见过的进程按重启或恢复会话算，接着当前那份记。停太久的只留「见过」这件事：它再回来时从头记起，接着别人那份
-    会把两边金额的差当成花费。"""
+    没见过的进程按重启或恢复会话算，接着当前那份记；它还没提问（没有 pid）时不带那一问的 ID：那一问是别的进程的，可能还在
+    花钱，按同一个 ID 写进缓存会盖住那边的数。"""
     here, parked = st.get('start'), list(st.get('parked', ()))
     if None not in (here, start) and abs(start - here) > PROC_SKEW:
         left = {k: st.pop(k) for k in PROC_KEYS if k in st}
@@ -795,21 +792,22 @@ def enter_process(st, start, now):
             parked.remove(mine)
         else:
             mine = json.loads(json.dumps(left))        # 两份从此各记各的，不能共用里面的列表
+            if pid is None and 'turn' in mine:
+                mine['turn']['id'] = None
         st.update({'trk': {}}, **{k: mine[k] for k in PROC_KEYS if k in mine})
         parked.append(dict(left, start=here, at=st['at']))
         here = start
-    st.update(start=start if here is None else here, at=now, parked=[
-        p if now - p['at'] < PROC_KEEP else {'start': p['start'], 'at': p['at']} for p in parked[-PROC_MAX:]])
+    st.update(start=start if here is None else here, at=now, parked=parked[-PROC_MAX:])
 
 
 def checkpoint_matches(path, info, fs, rotation=None):
-    """当前会话和日统计共用文件身份、尾部指纹及历史校验。"""
+    """当前会话和今日合计共用文件身份、尾部指纹及历史校验。"""
     external = rotation is not None
     if (fs.get('file_id') != [info.st_dev, info.st_ino] or info.st_size < fs['off']
             or (info.st_size == fs['off'] and fs.get('end_mtime_ns', info.st_mtime_ns) != info.st_mtime_ns)
             or tail_fp(path, fs['off'], external) != fs['fp']):
         return False
-    if external and isinstance(fs.get('blocks'), list) and fs['blocks']:
+    if external and fs.get('blocks'):
         # 借当前会话的轮次推进校验，已追平的外部文件无需单独重写断点。
         fs['verify'] = rotation % len(fs['blocks'])
     return prefix_ok_at(path, fs, info.st_size, external)
@@ -923,7 +921,7 @@ def day_logs(st, day, scan_budget):
         yield source, state.messages(), state['nameless']
 
 
-# ── 账单：一个计费来源对这次刷新的完整回答 ──────────────────────────────────
+# ── 账单：一个计价来源对这次刷新的完整回答 ──────────────────────────────────
 # 拿不到的是 None；没有这个概念的来源也给 None / 0。
 #   source       'stdin' / 'ccswitch' / 本地计价键        total 会话花费（None = 没算成）
 #   unpriced     未定价的消息数                           uncertain 存疑的消息数
@@ -981,7 +979,7 @@ def dated_changes(turn, mids, quote):
     return dated
 
 
-def local_ledger(st, turn, book, source, budget, scan_budget):
+def priced_bill(st, turn, book, source, budget, model, scan_budget):
     total = Decimal(0)
     unpriced, counted = len(st['nameless']), set()
     uncertain = 0
@@ -1002,7 +1000,7 @@ def local_ledger(st, turn, book, source, budget, scan_budget):
     root, own = projects_root(), {tuple(fs['file_id']) for fs in st['files'].values()}
     missed = os.path.islink(root) or any(
         (info.st_dev, info.st_ino) not in own for _, info in project_logs(root, book.day[0], linked=True))
-    today = book.today(day_logs(st, book.day, scan_budget), st.messages(main=True), missed)
+    today = book.today(day_logs(st, book.day, scan_budget), st.messages(main=True), missed, model)
     alert = None
     if today.partial:
         if budget and today.amount is not None and today.amount >= budget:
@@ -1039,7 +1037,7 @@ def local_bill(st, turn, now, kv, scan_budget):
     try:
         with history_module()['books'](data_root(kv), Path(TMP), now, kv.get('zone'), kv.get('prices', ''),
                                        kv.get('dated', '')) as book:
-            return local_ledger(st, turn, book, source, _limit_usd(kv.get('budget')), scan_budget)
+            return priced_bill(st, turn, book, source, _limit_usd(kv.get('budget')), kv.get('model', ''), scan_budget)
     except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError,
             ImportError, AttributeError, RecursionError):
         return Bill(source, state='error')
@@ -1321,7 +1319,7 @@ class CCSwitchLedger:
 # ── 与具体账本无关的匹配和汇总 ─────────────────────────────────────────
 def reconcile(ledger, sid, usages):
     """先按明确身份匹配，再按四种用量分组，时间有序的两端一对一消耗。usages = {mid: Usage}
-    → (尚未入账的 {mid: Usage}, 不确定的消息数)。每轮从同一快照重放，账单延迟写入、删除或换库都不依赖上轮判定。
+    → (尚未入账的 {mid: Usage}, 不确定的消息数)。每轮从同一快照重放，账本行延迟写入、被删或换库都不依赖上轮判定。
     """
     if not usages:
         return {}, 0
@@ -1348,7 +1346,7 @@ def reconcile(ledger, sid, usages):
     tail = {mid: usages[mid] for mid in vague if mid not in exact}
     uncertain = len(tail)                      # 不确定的消息数（本轮花费只看新增的）
     for key, messages in groups.items():
-        # 所有候选的容差相同，先用最早可选账单，给后面的消息留足匹配空间。
+        # 所有候选的容差相同，先用最早可选的账本行，给后面的消息留足匹配空间。
         known = deque(sorted(proxies[key]))
         loose = deque(sorted(unknown[key]))
         previous = None
@@ -1472,7 +1470,7 @@ class Turn:
     起点：
       - 见到新的提问 ID（stdin 的 prompt_id）：起点 = 上次见到的金额，不是当前金额（没设 refreshInterval 时
         第一帧已含首个响应的花费）。
-      - 没有旧记录（金额口径变了也一样，旧记录作废）：当前没有提问 ID 就记下金额；有提问 ID 时只有当前金额
+      - 没有旧记录（计价来源变了也一样，旧记录作废）：当前没有提问 ID 就记下金额；有提问 ID 时只有当前金额
         为 0 才能以 0 为起点，否则本轮不显示、等下一次提问（中途接手的会话无法归属）。
       - 金额回落：只有总额的来源（stdin，重启后重算）起点随之平移，已算出的本轮花费不变；带明细的来源（估算
         被改低）起点不动，本轮花费跟着降。
@@ -1485,7 +1483,7 @@ class Turn:
     算起）。
 
     记录在 st['turn']（没有就是还没采过样），直接改 st，随断点落盘：
-      id 提问 ID  base 起点金额（None = 无法归属）  last 上次见到的金额  t 上次采样时刻  ep 金额口径
+      id 提问 ID  base 起点金额（None = 无法归属）  last 上次见到的金额  t 上次采样时刻  ep 计价来源
       recent 账本行里时刻落在采样前 TURN_LAG 秒内、已计入 last 的合计
       rise 本轮花费最近一次上涨的采样时刻（0 = 没涨过；主栏据此让正在花钱的会话亮起来）
       last_up / last_un 上次见到的未定价 / 不确定消息数  base_up / base_un 本轮起点时的计数
@@ -1502,6 +1500,16 @@ class Turn:
     @property
     def rise(self):
         return self.st.get('turn', {}).get('rise', 0)
+
+    @property
+    def spent(self):
+        """上次采样时的本轮花费（Decimal）；没有可信的差额返回 None（隐藏）。"""
+        rec = self.st.get('turn')
+        if (rec is None or rec['id'] is None or rec['base'] is None
+                or rec['last_up'] > rec['base_up'] or rec['last_un'] > rec['base_un']):
+            return None
+        spent = Decimal(rec['last']) - Decimal(rec['base'])
+        return spent if spent >= 0 else None
 
     @staticmethod
     def _since(t):
@@ -1526,7 +1534,7 @@ class Turn:
 
     def settle(self, pid, source, now, total, dated=None, unpriced=0, uncertain=0):
         """记下一次采样 → 本轮花费（Decimal）；没有可信的差额返回 None（隐藏）。
-        total 是当前会话金额（不是可信的美元数时不动记录），source 是它的口径，unpriced / uncertain 是当前
+        total 是当前会话金额（不是可信的美元数时不动记录），source 是它的计价来源，unpriced / uncertain 是当前
         未定价 / 不确定的消息数。dated 是带时间的花费 [(mid | None, 时刻, 金额)]：mid 为 None 是账本行，
         否则是一条未入账消息的一次变动（可为负）；整个为 None 表示只有总额（stdin 费用），差额全算本轮。"""
         if not (total.is_finite() and 0 <= total < TURN_MAX):
@@ -1583,9 +1591,7 @@ class Turn:
                            'last': format(total, 'f'), 'recent': format(recent.quantize(TURN_Q), 'f'), 't': now,
                            'ep': source, 'last_up': unpriced, 'last_un': uncertain, 'base_up': bu, 'base_un': bc,
                            'rise': rise, 'changes': {mid: e for mid, e in changes.items() if e}}
-        if ident is None or base is None or unpriced > bu or uncertain > bc or total < base:
-            return None
-        return total - base
+        return self.spent
 
 
 def hit_totals(st):
@@ -1908,11 +1914,11 @@ def quota_merge(st, kv, now):
         sr5, sp5, sp7, strack = shared if shared else (None, None, None, None)
         if sr5 is not None and sr5 > now + QUOTA_R5_MAX:     # 「更晚的窗口胜出」会让假窗口一直粘着
             sr5 = sp5 = strack = None
-        seen = st.get('qraw') if isinstance(st.get('qraw'), dict) else {}
+        seen = st.get('qraw', {})
 
         def last_of(k, reset_text):                        # 本会话上次见到的 raw（同一窗口才算）
             v = seen.get(k)
-            if isinstance(v, list) and len(v) == 2 and v[0] == reset_text and isinstance(v[1], str):
+            if v and v[0] == reset_text:
                 try:
                     return quota_trunc(v[1])
                 except (InvalidOperation, ValueError):
@@ -1958,11 +1964,9 @@ def quota_merge(st, kv, now):
         keep = track5 or strack
         if shared is None or (n5r, n5p, n7) != (sr5, sp5, sp7) or keep != strack:
             quota_write(path, n5r, n5p, n7, keep)
-        record = st['qraw'] if isinstance(st.get('qraw'), dict) else {}
         for k in ('q5', 'q7'):
             if raw[k]:
-                record[k] = [raw[k][2], kv[k].split(',')[0].strip()]
-        st['qraw'] = record
+                st.setdefault('qraw', {})[k] = [raw[k][2], kv[k].split(',')[0].strip()]
         if track5:
             st.setdefault('trk', {})['q5'] = track5
     except Exception:
@@ -1991,10 +1995,6 @@ def day_bounds(now):
 
 def num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-
-
-def nn_int(v):
-    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
 def main():
@@ -2033,9 +2033,10 @@ def main():
     if loaded is not None and (not hashed or loaded.get('sid') == sid):
         st = loaded
     # Claude Code 从会话一开始就给出日志路径，文件要等第一问才建：还没花过钱的按一份空日志算，今日合计与日预算
-    # 照常给。别的情形（日志被删、不是普通文件、不写日志的会话）没有可信的读数，不出数，渲染侧沿用旧缓存。
+    # 照常给。花过钱仍没有日志的是从不写日志的会话：先前给过的 0 作废，照常输出但不给中转站的账单（见下）。
+    # 别的情形（日志被删、不是普通文件、花费未知）没有可信的读数，不出数，渲染侧沿用旧缓存。
     fresh = not os.path.isfile(path)
-    if fresh and (cost != 0 or st['files'] or os.path.lexists(path)):
+    if fresh and (cost is None or st['files'] or os.path.lexists(path)):
         return expire_day(kv)
     file_stats = {} if fresh else {p: os.stat(p) for p in transcript_files(path)}
     # 路径移走但旧文件仍在，或首次接入账本时，旧游标不再代表这次要统计的文件与尾部。
@@ -2052,8 +2053,9 @@ def main():
         st['sid'] = sid
     st['ledger_db'] = ledger_key
 
-    start = nums('start')
-    enter_process(st, start[0] if start else None, time.time())
+    start, pid = nums('start'), kv.get('pid')
+    pid = pid if pid and TURN_ID.fullmatch(pid) else None
+    enter_process(st, start[0] if start else None, time.time(), pid)
     scan_budget = ScanBudget()
     caught_up = True
     for p, info in file_stats.items():
@@ -2063,21 +2065,27 @@ def main():
 
     now = time.time()
     turn, spent, bill = Turn(st), None, None
-    # 按来源分支的只有这一处：挑账单函数。本地计价与 CC Switch 要等日志追平；订阅没追平也给账单，本轮花费
-    # 照常记下金额（下一问的起点才对）。设了中转站而拿不到账单时不回落到 stdin 费用——口径不同。
-    if local and caught_up:
+    # 按来源分支的只有这一处：挑账单函数。本地计价与 CC Switch 要等日志追平，花过钱却没有日志的算不出；订阅
+    # 不看日志，本轮花费照常记下金额（下一问的起点才对）。设了中转站而拿不到账单时不回落到 stdin 费用——计价来源不同。
+    logged = caught_up and not (fresh and cost)
+    if local and logged:
         bill = local_bill(st, turn, now, kv, scan_budget)
     else:
         expire_day(kv)
-        if db and caught_up:
+        if db and logged:
             bill = ccswitch_bill(db, sid, st, turn, now)
         elif not (relay_path or local) and cost is not None:
             bill = stdin_bill(cost)
-    pid = kv.get('pid')
-    pid = pid if pid and TURN_ID.fullmatch(pid) else None
     if bill:
         if bill.total is not None:                   # 本轮花费：没有可信的差额就不输出
-            spent = turn.settle(pid, bill.source, now, bill.total, bill.dated, bill.unpriced, bill.uncertain)
+            sample = bill.source, now, bill.total, bill.dated, bill.unpriced, bill.uncertain
+            spent = turn.settle(pid, *sample)
+            if bill.dated is not None:
+                # 日志、账本算出的总额整个会话只有一份：停着的进程也各记一次，否则它的下一问会从自己上次见到的金额
+                # 算起，把别的进程这段时间花的算进去。stdin 费用各进程各是各的，不替它们记
+                for p in st['parked']:
+                    if 'turn' in p:
+                        Turn(p).settle(p['turn']['id'], *sample)
         if bill.partial:
             st['trk'].pop('day', None)
         if bill.limit is not None:
@@ -2093,8 +2101,10 @@ def main():
             sp = None
     if sp and SP_WINDOW[sp[2]][2]:
         track(st, 'sp', sp[0], now, epoch=sp[1])
-    # 额度先与别的会话合并（账号级共享，见 quota_effective），追踪器与预测都用有效值与有效重置时刻
-    quota = quota_effective(st, kv, now)             # 5h 的追踪器也在里面喂（resets_at 变了 = 新窗口）
+    # 额度先与别的会话合并（账号级共享，见 quota_effective），追踪器与预测都用有效值与有效重置时刻。刚打开、还没有响应的
+    # 进程没有额度读数：按这个会话上次见到的算，否则它写的缓存不带预测，别的进程画面上的「out …」一轮有、一轮没有
+    seen = {} if kv.get('q5') or kv.get('q7') else {k: f'{pct},{resets}' for k, (resets, pct) in st.get('qraw', {}).items()}
+    quota = quota_effective(st, {**kv, **seen}, now)       # 5h 的追踪器也在里面喂（resets_at 变了 = 新窗口）
     save(state_path, st)
 
     if not caught_up:
@@ -2141,6 +2151,16 @@ def main():
     lines = [f"TOK={kv.get('fmt', '0')}"]
     if hashed:
         lines.append(f'sid={sid}')  # 摘要只用于定位，读数仍按完整 ID 核对归属。
+    # 缓存整个会话只有一份：停着的进程各自的本轮花费（来源与本次相同的）与上次的额度读数写在前面，本进程的随其余
+    # 读数在后，画面各认自己的
+    source = bill.source if bill and bill.total is not None else None
+    for p in st['parked']:
+        if now - p['at'] >= PROC_LIVE:
+            continue
+        parked = Turn(p)
+        if parked.spent and p['turn']['ep'] == source:
+            lines += [f'turnid={parked.id}', f'turn={ledger_amount(parked.spent)}', f'turnat={int(parked.rise)}']
+        lines += [f'{k}raw={pct},{resets}' for k, (resets, pct) in p.get('qraw', {}).items()]
     lines += [f'{f}={d[f]}' for f in FIELDS if d.get(f, '-') != '-']
     # 缓存每行一个字段。多行路径只从会话状态的 JSON 键读取。
     cache_path = '' if '\n' in path or '\r' in path else path

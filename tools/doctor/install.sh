@@ -79,7 +79,9 @@ keycheck() {  # keycheck <settings 键> <脚本名> <缺失时的状态> <文件
        fi ;;
   esac
 }
-keycheck statusLine statusline-command.sh FAIL "bash install.sh" "bash install.sh --configure"
+sl_fix="bash install.sh --configure"
+[ -L "$sj" ] && sl_fix="settings.json 是符号链接，--configure 不改写它：运行 bash install.sh，把它打印的 statusLine 那一行加进 $sj"
+keycheck statusLine statusline-command.sh FAIL "bash install.sh" "$sl_fix"
 
 # 面板脚本没装：建议 --with-subagent 或改用 mod；已配置别的程序则不算故障。
 # 面板脚本装了但没配：已改用 mod 的删掉脚本，继续用 bash 面板的才写键。

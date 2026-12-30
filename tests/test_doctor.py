@@ -449,6 +449,11 @@ class Doctor(unittest.TestCase):
         self.assertIn('无法运行', self.sb.detail(r, '缓存/后台刷新'))
         r = run(self.sb.dest, 'echo "Python 3.7.9"; exit 0')
         self.assertIn('3.7.9 低于最低', self.sb.detail(r, '环境/python3'))
+        # 安装目录还没建：与安装器一样退到家目录问，仍与运行诊断时所在的目录无关
+        env['CLAUDE_CONFIG_DIR'] = os.path.join(self.sb.d, 'not-yet')
+        for where, want in ((proj, 'PASS'), (self.sb.home, 'FAIL')):
+            r = run(where, missing)
+            self.assertEqual(self.sb.status(r, '环境/python3'), want, r.stdout)
 
     def test_low_bash_is_reported(self):
         """PATH 里是 3.2 时必须报出来。本机若另装了 ≥4.2 的 bash，脚本的换壳守卫能接管，
@@ -513,6 +518,20 @@ class Doctor(unittest.TestCase):
                 self.assertEqual(self.sb.status(r, item), 'FAIL')
                 fix = r.stdout.split(f'[FAIL] {item}', 1)[1].split('修：', 1)[1].split('\n', 1)[0]
                 self.assertEqual(fix, 'bash install.sh --configure')
+
+    def test_symlinked_settings_are_not_sent_to_configure(self):
+        """settings.json 链接到 dotfiles：--configure 不改写符号链接，照它做必然失败。指向安装器会打印的那一行。"""
+        self.sb.install(settings=False)
+        real = os.path.join(self.sb.d, 'dotfiles.json')
+        with open(real, 'w') as f:
+            f.write('{}')
+        link = os.path.join(self.sb.dest, 'settings.json')
+        os.symlink(real, link)
+        r = self.sb.run()
+        self.assertEqual(self.sb.status(r, '安装/statusLine'), 'FAIL')
+        fix = r.stdout.split('[FAIL] 安装/statusLine', 1)[1].split('修：', 1)[1].split('\n', 1)[0]
+        self.assertNotRegex(fix, r'install\.sh --configure')
+        self.assertIn(f'bash install.sh，把它打印的 statusLine 那一行加进 {link}', fix)
 
     def test_corrupt_settings_is_fail(self):
         self.sb.install(settings=False)
@@ -741,7 +760,7 @@ class Doctor(unittest.TestCase):
     def test_subagent_installed_but_unconfigured_offers_both_routes(self):
         """面板脚本已装、settings 没配：修复建议要给两条路——已改用 mod（cc-pills-agent-row）的删掉
         $DEST/subagent-statusline.sh，继续用 bash 面板的才写 subagentStatusLine。只让人写键的话，
-        已装 mod 的人照做就两个面板都启用了（README / DECISIONS 要求二选一）。两条路都要真能变好。"""
+        已装 mod 的人照做就两个面板都启用了（安装说明与 DECISIONS 要求二选一）。两条路都要真能变好。"""
         self.sb.install(subagent=True, settings=False)
         main = {'type': 'command', 'command': f'bash {self.sb.dest}/statusline-command.sh'}
         self.sb.write_settings({'statusLine': main})
@@ -1391,7 +1410,7 @@ class Doctor(unittest.TestCase):
         self.assertIn('闲置', self.sb.detail(r, '缓存/token'))
 
     def test_idle_session_without_ts_passes(self):
-        """无 .ts 的旧缓存同理：会话已闲置时回填后隐藏派生项也无所谓，不报 WARN。"""
+        """无 .ts 的旧缓存同理：会话已闲置时回填后隐藏读数也无所谓，不报 WARN。"""
         self.old_cache_without_ts()
         self.session_state(transcript_age=TOK_STALE + 600)
         r = self.sb.run()
@@ -1413,6 +1432,24 @@ class Doctor(unittest.TestCase):
         self.assertIn('不能上色', self.sb.detail(r, '缓存/色板'))
         self.assertEqual(self.sb.status(r, '缓存/退避'), 'WARN', r.stdout)
         self.assertIn('没有可用色板', self.sb.detail(r, '缓存/退避'))
+
+    def test_palette_rerun_advice_works_in_any_folder(self):
+        """「手工重跑看报错」给的命令照抄就能用：在钉了没装的 python 的项目里，看到的也是色板助手的输出，不是垫片的报错。"""
+        self.sb.install()
+        self.sb.make_cache()
+        with open(os.path.join(self.sb.cache, 'claude-sl-theme-term-other.cache.fail'), 'w') as f:
+            f.write(f'{int(time.time())}\n')
+        r = self.sb.run()
+        self.assertIn('手工重跑看报错：', r.stdout)
+        command = r.stdout.split('手工重跑看报错：', 1)[1].splitlines()[0]
+        self.assertIn('/tmp/palette.txt', command)
+        b, proj, out = self.sb.minimal_path(), os.path.join(self.sb.d, 'proj'), os.path.join(self.sb.d, 'palette.txt')
+        os.makedirs(proj)
+        self.sb.fake(b, 'python3', f'#!/bin/sh\nif [ "$(pwd -P)" = "{os.path.realpath(proj)}" ]; then '
+                                   f'echo "version 3.12.1 is not installed" >&2; exit 1; fi\nexec "{sys.executable}" "$@"\n')
+        r = subprocess.run([BASE_BASH, '-c', command.replace('/tmp/palette.txt', out)], cwd=proj,
+                           env=dict(self.sb.env, PATH=b), capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, os.path.isfile(out)), (0, True), r.stdout + r.stderr)
 
     def test_future_palette_time_passes_and_symlinked_backoff_warns(self):
         """色板时间戳在未来不算故障，说明里点出时钟回拨；退避文件是符号链接时渲染不读它，WARN。"""
@@ -1445,7 +1482,7 @@ class Doctor(unittest.TestCase):
         self.assertIn('按需', self.sb.detail(r, '缓存/色板'))
 
     def test_old_cache_without_ts_reports_round_then_refresh(self):
-        """无 .ts 的旧缓存本轮仍沿用，但刷新按 mtime 回填 .ts 后下一轮会隐藏派生项。"""
+        """无 .ts 的旧缓存本轮仍沿用，但刷新按 mtime 回填 .ts 后下一轮会隐藏读数。"""
         self.old_cache_without_ts()
         r = self.sb.run()
         self.assertEqual(self.sb.status(r, '缓存/token'), 'WARN')
@@ -3257,7 +3294,7 @@ class Doctor(unittest.TestCase):
         self.assertIn('非空', self.sb.detail(r, '缓存/锁'))
 
     def test_future_timestamps_match_renderer_staleness(self):
-        """时钟回拨产生的未来时间戳：渲染侧 not_future 按 0（陈旧）处理并隐藏派生项与服务状态，
+        """时钟回拨产生的未来时间戳：渲染侧 not_future 按 0（陈旧）处理并隐藏读数与服务状态，
         doctor 也必须报 WARN，不能报 PASS 或打印负秒数。"""
         env = self.sb.healthy()
         self.sb.enable_status_page()

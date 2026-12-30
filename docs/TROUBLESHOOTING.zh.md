@@ -37,7 +37,7 @@ bash tools/doctor.sh
 | 只有文字、没有胶囊底色 | 刚装好的第一帧就是这样。一直如此再看 `缓存/色板`、`缓存/退避`、`环境/终端` |
 | 胶囊两端是方块或问号 | 终端画不出这几个字形。iTerm2：在 Settings → Profiles → Text 勾选 *Use built-in Powerline glyphs*。其他终端：换用 Nerd Font 字体，或设 `glyphs = ascii` |
 | Claude Code 空闲时倒计时不走 | `statusLine` 里没有 `refreshInterval`，见[定时刷新](CONFIGURATION.zh.md#定时刷新) |
-| 少了 `+$`（本轮花费）、`hit`、`io`、`msgs`、`out` | `缓存/token`（超过 `TOK_STALE` 会丢弃派生项） |
+| 少了 `+$`（本轮花费）、`hit`、`io`、`msgs`、`out` | `缓存/token`（超过 `TOK_STALE` 会丢弃这些读数） |
 | 少了分支 / 目录 | `环境/git`、`缓存/git` |
 | 计算中 / 已过期 / 今日不全 | 等下一次后台刷新，检查日志是否可读、是否缺模型价格。旧缓存过期时不展示过期金额 |
 | 计价异常 | 先看 `安装/配置文件` 是否指出 `budget_timezone`，再检查 `.cc-pills/` 的所有者及 0700 权限，清理前先导出价格 |
